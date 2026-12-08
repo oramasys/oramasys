@@ -24,8 +24,20 @@ and the current preservation work have separate receipts.
    IDs and digests in Orama's dated closure record only after readback.
 3. **Retain install provenance.** Inspect the qualification logs for a fresh
    non-editable install, the Python cell and Core's full PEP 610 commit ID.
-   Identify which run proves each claim. The dated closure record already
-   identifies corroborating merge and PR runs.
+   Identify which run proves each claim. GitHub deletes Actions logs after
+   its retention period, so run links alone will not let later reviewers
+   inspect them. Fetch each relevant job log (`gh run view <run> --job <job>
+   --log`, or `gh api repos/oramasys/oramasys/actions/jobs/<job-id>/logs`)
+   and keep either the full log or a bounded excerpt that shows the install,
+   interpreter version and PEP 610 lines. Record beside each retained log the
+   repository, run ID and attempt, job ID and name, Python cell (3.11 or
+   3.12), commit SHA, retrieval date in UTC and the SHA-256 of the retained
+   bytes. Scrub secrets and absolute local paths before publishing, and
+   digest the scrubbed copy, noting any redaction. Store the logs and this
+   record as additional assets on the step 2 prerelease, the repository's
+   durable evidence location, and check them by redownload and digest.
+   The dated closure record already identifies corroborating merge and PR
+   runs.
    [Merge CI](https://github.com/oramasys/oramasys/actions/runs/39072373596)
    · [PR CI](https://github.com/oramasys/oramasys/actions/runs/39074960305)
 4. **Reconcile effective main protection.** The December 7 read of branch
