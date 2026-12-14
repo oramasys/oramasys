@@ -31,3 +31,10 @@ Telos/Phylax adapters (C3a), transactional outbox (C3b), isolated-worker
 IC-1–IC-29 conformance (C3c), and security/operational closure (C3d).
 Expiry-worker tests alone do not close the controller deliverable.
 These ratified scope decisions do not release the current publication hold.
+
+## December 7 follow-up
+
+The [M1 preservation plan](plans/2026-12-07-m1-evidence-preservation.md)
+owns archive retention, install provenance and effective branch-policy readback.
+Carry the resulting links to Orama's dated closure record. R4/R5 host
+qualification and R6 independent review remain post-M1 release gates.
