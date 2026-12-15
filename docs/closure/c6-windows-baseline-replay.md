@@ -1,0 +1,105 @@
+# Native Windows C6 baseline replay and operator decision
+
+Run on the same RTX 3080 Windows host that produced
+`tasks/c6_run/evidence-2026-11-15/`. Keep that directory and its receipts
+immutable. This plan covers v2 C6 availability. The PT v1 C5a suspend/resume
+rehearsal uses its own source, interpreter receipt, and output directory.
+
+[November 15 PT timeline](https://github.com/diazMelgarejo/Perpetua-Tools/blob/01fd4c1f64d2dda4269fe7b932765f7383141f0b/.agent/memory/working/2026-11-15-qualification-enforcement-c6-and-synthesis-session.md#L6-L20)
+· [Native NTFS evidence detail](https://github.com/diazMelgarejo/Perpetua-Tools/blob/01fd4c1f64d2dda4269fe7b932765f7383141f0b/.agent/memory/semantic/2026-11-15-c6-windows-owner-rights-native-ntfs-evidence.md)
+· [PR #100 measured cells](https://github.com/oramasys/oramasys/pull/100)
+· [Windows qualification handoff](c6-windows-handoff.md)
+
+## 1. Freeze the archived inputs
+
+On the host, inventory the retained JSON, samples, runtime/import receipts,
+launch scripts and reports before preparing an execution. Keep paths, account
+names, raw logs and the private manifest local. Hash retained source evidence
+and record the source for every replay parameter.
+
+| Input | What the retained project records establish |
+| --- | --- |
+| Native runtime | Windows 11 build 26200, PT venv CPython 3.13.14, SQLite 3.53.1, PyNaCl 1.6.2, cffi 2.1.1. Confirm SQLite source ID and executable, linked-library and dependency hashes against the archived runtime receipt. |
+| Filesystem and identity | Local NTFS. Read back the execution identity class, temp/store volume, ACL expectations and relevant environment from the archive. Use a fresh private run root on the same volume. |
+| Tier 1 | Three stdlib NTFS runs. WAL read-only lookup with 300 ms writer hold and 400 first-try outcomes per trial. Use the retained script bytes, launch arguments and controls. |
+| Tier 2 | Import evidence named Oramasys `f33d809` and Phylax `2c11d15`. The three imports and the harness must work natively. Read the exact tree and dependency revisions from each archived receipt. |
+| Tier 3 original | The pre-fix DACL refusal was recorded before measurement. Preserve the refusal as historical evidence. |
+| Tier 3 measured | Post-OWNER RIGHTS fix. Control A with no refresh, then three serial candidates. Each candidate had 256 events, 8 senders, 2,400 sends total, separate refresh every 15 s, and 2 retries. Reported scheduled p95 was 139.2 ms for A and 138.4, 139.1, 136.3 ms for candidates 1–3. Recover the exact measured tree, harness and flags from the archive. |
+
+The Windows handoff's configured workload uses a 0.2 s interval and 50 ms
+retry pauses. Recover the actual values for **each** archived cell. Confirm
+whether `--sends` is per sender in the archived harness. It is per sender in
+the current harness, so eight senders and 2,400 total means `--sends 300`.
+Check interval semantics, seed and fixture settings, startup/warm-up, refresh
+mode, retry pause, scheduling model, dependency revisions and active policy.
+Control B belongs to the full qualification plan. Add it separately when
+approved. The retained November 15 measurement describes A plus three
+candidates.
+
+Before running, have the reviewer sign off on a manifest with one row per
+cell. Include literal executable and argv locally, safe hashes in the shared
+copy, and a disposition of `verified match`, `differs`, or `unknown` for each
+input. A missing interpreter, dirty measured tree, different SQLite source,
+or changed or unknown flags prevent an exact-replay claim. A current uv
+3.13.18 candidate, any switched dependency or policy, or a different account
+class must have a distinct label and manifest. Keep it separate from the
+historical replay.
+
+## 2. Collect an unchanged baseline and then a candidate if authorized
+
+Ask the operator to approve the host, identity class, exact revisions,
+interpreter, evidence destination, finite cell list and execution window
+before launch. If using Antigravity, the preflight agent reads the archive,
+the executor owns the only run session, and the evidence reviewer checks
+the manifest and original receipts. Agents may prepare the gate and the
+evidence. The human operator records the authorization and disposition.
+
+1. Preserve the archive and freeze a new private evidence directory. Keep
+   grant serving off. Capture the runtime receipt and the isolation and
+   filesystem facts before the workload.
+2. Replay the archived Tier 1 and Tier 2 commands when the manifest supports
+   them. Record any failed or incomplete step. Keep the historical DACL
+   refusal as evidence. Use the archived passing, corrected Tier 3 inputs
+   for the measured replay.
+3. Run control A and candidates 1–3 serially, from the frozen command list.
+   Original output filenames remain private and unchanged. Write new JSON,
+   samples JSONL and stderr files separately for each attempt. Verify the
+   sample count and population for each metric. Publish only a redacted
+   readback.
+4. If the operator also approves a current candidate comparison, keep the
+   same workload and give the candidate its own manifest and receipt
+   directory. Report any differences in source, runtime, identity or
+   filesystem. Do not fill missing archived flags with current defaults.
+5. Report scheduled p95 and successful-send p95 separately for every cell.
+   Scheduled latency includes queueing and failed outcomes. Successful-send
+   latency measures actual start to completion among successful sends.
+   Report scheduled p99, outcomes, refresh evidence, error bounds and
+   the existing refusal, identity and isolation checks separately. Record
+   missing evidence and all failed attempts.
+
+## 3. Manual operator decision point
+
+The already approved December 15 native Windows scheduled-p95 policy has
+a **150 ms soft target** and a **200 ms inclusive allowance**. This applies
+per cell, including an approved service-account context.
+
+| Measured scheduled p95 | Operator readback |
+| --- | --- |
+| At or below 150 ms | Target met and within allowance |
+| Above 150 ms through 200 ms | Target missed and within allowance. Record the size of the miss. |
+| Above 200 ms, missing, or invalid | Budget breached or evidence incomplete. Hold qualification. |
+
+At readback, ask the human operator to record **confirm**, **hold**, or
+**amend in a separate dated decision**. Record the operator, UTC timestamp,
+host alias and execution context, manifest digest, per-cell values and
+classification, and receipt hashes. A replay result never changes the
+limit on its own. The December 15 successful-send p95 decision remains
+separate and uses the same Windows target and ceiling. Mac/POSIX p95
+remains 60 ms. Scheduled p99 remains 250 ms.
+
+The November 15 and 28 receipts retain the original criteria and verdicts.
+Evaluating archived numbers against the current policy is a comparison,
+with its own label. Execution approval, real-host qualification, independent
+review, promotion, and serving authorization are separate gates.
+
+[December 15 operator amendments in PT memory](https://github.com/diazMelgarejo/Perpetua-Tools/blob/6754e662dc4491cc9ab6ef3cc9e7889e8ceec5af/.agent/memory/semantic/DECISIONS.md#2026-12-15--c6-native-windows-scheduled-p95-budget-amendment)

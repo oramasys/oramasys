@@ -100,6 +100,10 @@ whole benchmark output; every cell in `results` must pass, and a NaN or non-nume
 unavailable reason, twice, with 50 ms pauses. Unknown worker failures fail the
 cell rather than disappear from its denominator.
 
+For native Windows reproduction, use the [same-host baseline replay
+plan](c6-windows-baseline-replay.md) and its manual operator readback. This
+Mac runbook keeps its own controls and acceptance evidence.
+
 Cold initialization is reported separately as `initial_refresh_ms` and
 `cold_cache_lock_spans`. Steady refresh includes snapshot construction and
 adapter time with raw stage records. Cache write acquisition wait and actual

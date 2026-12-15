@@ -247,4 +247,7 @@ scheduled p95 and successful-send p95 each have a **150 ms target** and a
 scheduled p99 remains 250 ms. Earlier receipts retain the limits used on
 their dates.
 
+Use the [native Windows baseline replay and operator readback plan](closure/c6-windows-baseline-replay.md)
+to assess new evidence per cell.
+
 [Operator decision record](https://github.com/diazMelgarejo/Perpetua-Tools/blob/6754e662dc4491cc9ab6ef3cc9e7889e8ceec5af/.agent/memory/semantic/DECISIONS.md#2026-12-15--c6-native-windows-successful-send-p95-budget-amendment)

@@ -36,6 +36,10 @@ changes for operator approval rather than silently weakening a control.
   errors in 2,400 sends gives a one-sided 95% upper bound about 0.1247%,
   not a population guarantee <=0.1%. Report temporal-correlation limits.
 
+For the same-host comparison, follow the [November 15 baseline replay and
+manual operator decision plan](c6-windows-baseline-replay.md). The archive fixes
+the exact per-cell inputs. The December 15 policy applies to new assessments.
+
 ## Establish Native Facts First
 
 Report verified or unverified status for each fact, without exporting
