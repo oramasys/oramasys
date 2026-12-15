@@ -370,3 +370,45 @@ def test_malformed_policy_bytes_are_refused_status() -> None:
     assert capture.status == "refused"
     assert capture.content_digest is None
     assert capture_policy_bytes(None).status == "absent"
+
+
+def test_private_effective_change_requires_rebinding(tmp_path: Path) -> None:
+    """The public projection can stay constant while the consumed fixture changes."""
+    path = _write_profile(tmp_path, _profile_text())
+    run = run_inert(_env(path), os_name="linux")
+    effective = run.loaded.effective
+    assert effective is not None
+    effective.state_root = "synthetic-alternate"
+    assert consume_mutated_effective(run, effective).refusal == "projection-mismatch"
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write("\n# A distinct fixture load with the same projection.\n")
+    current = load_with_identity(_env(path), os_name="linux")
+    assert current.projection == run.loaded.projection
+    assert consume_bound(run.binding, offered_load=current).refusal == "unobserved-replacement"
+
+
+def test_refused_fixture_or_missing_offer_cannot_bind(tmp_path: Path) -> None:
+    """Explicit absence stays distinct from invalid captures and omitted offers."""
+    path = _write_profile(tmp_path, _profile_text())
+    good = run_inert(_env(path), os_name="linux")
+    assert good.decision.outcome == "bound-inert"
+    assert consume_bound(good.binding).refusal == "missing-binding"
+    assert run_inert(_env(path), os_name="linux", policy_bytes=b"{").decision.refusal == "policy-mismatch"
+    assert run_inert(_env(path), os_name="linux", installed_digest="invalid").decision.refusal == "provenance-mismatch"
+
+
+def test_fixture_os_does_not_replace_runtime_detector(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pass the fixture OS without modifying the process-wide detector."""
+    detector = prof.running_os
+    path = _write_profile(tmp_path, _profile_text())
+    original = Path.open
+
+    def check_detector(self: Path, *args: Any, **kwargs: Any) -> IO[Any]:
+        """Verify the real detector stays installed during fixture loading."""
+        assert prof.running_os is detector
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", check_detector)
+    run = run_inert(_env(path), os_name="windows")
+    assert run.decision.refusal == "load-refused"
+    assert prof.running_os is detector

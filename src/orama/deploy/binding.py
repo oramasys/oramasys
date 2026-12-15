@@ -7,8 +7,9 @@ serving, start a service, or close R5.
 """
 from __future__ import annotations
 
+import json
 import secrets
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Mapping
 
 from . import profile
@@ -62,6 +63,7 @@ class ConsumptionBinding:
     policy: PolicyCapture
     installed: InstalledCapture
     coverage: tuple[str, ...]
+    _effective_bytes: bytes | None = field(repr=False)
     serving: str = "inert"
     capture_status: str = "complete-synthetic"
 
@@ -85,6 +87,13 @@ def new_generation(sequence: int = 1) -> ProcessGeneration:
     return ProcessGeneration(secrets.token_hex(16), sequence)
 
 
+def _effective_bytes(effective: profile.EffectiveNode | None) -> bytes | None:
+    """Snapshot the effective fixture for private in-process equality checks."""
+    if effective is None:
+        return None
+    return json.dumps(asdict(effective), sort_keys=True, allow_nan=False).encode()
+
+
 def bind_loaded_identity(
     loaded: LoadedIdentity,
     *,
@@ -101,9 +110,18 @@ def bind_loaded_identity(
     try:
         public_bytes = canonical_public_bytes(loaded.projection)
         fingerprint = public_fingerprint(public_bytes)
-        capture_status = "refused" if loaded.projection.outcome == "refused" else "complete-synthetic"
+        effective_bytes = _effective_bytes(loaded.effective)
+        capture_status = (
+            "refused"
+            if loaded.projection.outcome == "refused"
+            or effective_bytes is None
+            or policy.status == "refused"
+            or installed.status == "refused"
+            else "complete-synthetic"
+        )
         projection = loaded.projection
-    except ProjectionError:
+    except (ValueError, TypeError):
+        effective_bytes = None
         projection = PublicProjection(
             1, "refused", "refused", None, None, None, "unknown", "capture-failed",
         )
@@ -118,26 +136,9 @@ def bind_loaded_identity(
         policy=policy,
         installed=installed,
         coverage=COVERAGE_SYNTHETIC,
+        _effective_bytes=effective_bytes,
         serving="inert",
         capture_status=capture_status,
-    )
-
-
-def observe_effective(effective: profile.EffectiveNode | None, bound: PublicProjection) -> PublicProjection:
-    """Re-project currently held effective topology against the bound classifications."""
-    if effective is None:
-        return PublicProjection(1, "refused", "refused", None, None, None, bound.role_override, "load-refused")
-    serving = "applicable" if effective.role in profile.SERVER_ROLES else "not-applicable"
-    outcome = "loaded" if effective.source == "profile" else "fallback"
-    return PublicProjection(
-        1,
-        outcome,
-        effective.source,
-        effective.role,
-        serving,
-        effective.public_state,
-        bound.role_override,
-        None,
     )
 
 
@@ -160,6 +161,8 @@ def consume_bound(
     refused = _refuse
     if binding is None:
         return refused("missing-binding")
+    if offered_sequence is not None and type(offered_sequence) is not int:
+        return refused("generation-mismatch")
     if offered_generation is not None and offered_generation != binding.generation.identifier:
         if (
             offered_sequence is not None
@@ -171,7 +174,7 @@ def consume_bound(
         if offered_sequence < binding.generation.sequence:
             return refused("stale-generation")
         return refused("generation-mismatch")
-    if binding.capture_status == "refused" or binding.projection.outcome == "refused":
+    if binding.projection.outcome == "refused":
         code = binding.projection.refusal if binding.projection.refusal in CONSUMPTION_REFUSALS else "load-refused"
         return refused(code or "load-refused")
     if offered_public is not None:
@@ -181,27 +184,33 @@ def consume_bound(
             return refused(error.code if error.code in CONSUMPTION_REFUSALS else "unknown-schema")
         if canonical_public_bytes(parsed) != binding.public_bytes:
             return refused("projection-mismatch")
-    if offered_load is not None:
-        try:
-            current_bytes = canonical_public_bytes(offered_load.projection)
-        except ProjectionError:
-            return refused("capture-failed")
-        if current_bytes != binding.public_bytes:
-            return refused("unobserved-replacement")
-        if offered_load.effective is not None:
-            offered_effective = offered_load.effective
-    if offered_effective is not None:
-        observed = observe_effective(offered_effective, binding.projection)
-        try:
-            observed_bytes = canonical_public_bytes(observed)
-        except ProjectionError:
+    try:
+        if offered_load is not None:
+            if (
+                canonical_public_bytes(offered_load.projection) != binding.public_bytes
+                or _effective_bytes(offered_load.effective) != binding._effective_bytes
+            ):
+                return refused("unobserved-replacement")
+            if offered_effective is None:
+                offered_effective = offered_load.effective
+        if offered_effective is not None and _effective_bytes(offered_effective) != binding._effective_bytes:
             return refused("projection-mismatch")
-        if observed_bytes != binding.public_bytes:
-            return refused("projection-mismatch")
-    if offered_policy is not None and offered_policy != binding.policy:
+    except (ValueError, TypeError):
+        return refused("capture-failed")
+    if binding.policy.status == "refused" or (
+        offered_policy is not None and offered_policy != binding.policy
+    ):
         return refused("policy-mismatch")
-    if offered_installed is not None and offered_installed != binding.installed:
+    if binding.installed.status == "refused" or (
+        offered_installed is not None and offered_installed != binding.installed
+    ):
         return refused("provenance-mismatch")
+    if binding.capture_status == "refused":
+        return refused("capture-failed")
+    if any(value is None for value in (
+        offered_generation, offered_sequence, offered_effective, offered_policy, offered_installed,
+    )):
+        return refused("missing-binding")
     return ConsumptionDecision(
         schema=1,
         outcome="bound-inert",

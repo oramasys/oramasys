@@ -8,9 +8,7 @@ operator decision.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Iterator
 
 from . import profile
 from .binding import (
@@ -42,17 +40,6 @@ class InertRun:
     grant_flag_present: bool
 
 
-@contextmanager
-def _pinned_os(os_name: str) -> Iterator[None]:
-    """Pin the profile OS seam to a fixture value for this call only."""
-    original = profile.running_os
-    profile.running_os = lambda: os_name
-    try:
-        yield
-    finally:
-        profile.running_os = original
-
-
 def run_inert(
     env: Mapping[str, str],
     *,
@@ -78,8 +65,7 @@ def run_inert(
     installed = capture_installed_fixture(installed_digest)
     sequence = 1 if prior is None else prior.generation.sequence + 1
     generation = new_generation(sequence)
-    with _pinned_os(os_name):
-        loaded = load_with_identity(captured_env)
+    loaded = load_with_identity(captured_env, os_name=os_name)
     binding = bind_loaded_identity(
         loaded, policy=policy, installed=installed, generation=generation,
     )

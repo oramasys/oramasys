@@ -55,8 +55,8 @@ synthetic entry point.
 | Installed set | `verify_installed_identity` | Separate process observation | `InstalledCapture` fixture digest or `unobserved` | Synthetic digest | `provenance-mismatch` | Bound consumer | Per generation | Omit fixture |
 | Process generation | C7 new | None | Opaque id + sequence; not in public packet | `secrets.token_hex` in-process | `missing-binding`, `generation-mismatch`, `stale-generation` | Bound consumer | New on start/reload | Discard process |
 | Offered public mapping | C7 new | None | Must parse closed schema | Caller | `unknown-field`, `unknown-schema`, `projection-mismatch` | Bound consumer | Per consume | N/A |
-| Mutated `EffectiveNode` | Existing mutable API | Later use unbound | `projection-mismatch` if topology fields diverge from capture | In-process object | `projection-mismatch` | `consume_bound` | Same generation | Reload to re-bind |
-| Replacement of profile bytes after capture | Filesystem | Unobserved | New load vs old binding → `unobserved-replacement` | Second load | `unobserved-replacement` | Bound consumer | Requires new generation to accept | Restore fixture |
+| Mutated `EffectiveNode` | Existing mutable API | Later use unbound | `projection-mismatch` if effective fields diverge from the private snapshot | In-process object | `projection-mismatch` | `consume_bound` | Same generation | Reload to re-bind |
+| Replacement of profile bytes after capture | Filesystem | Unobserved | New load vs private snapshot → `unobserved-replacement` | Second load | `unobserved-replacement` | Bound consumer | Requires new generation to accept | Restore fixture |
 | Host service identity, manager, mounts, ACL, private store | Operator | Unspecified | Pending | — | Do not claim coverage | C8 | — | — |
 
 ## 3. Public versus restricted
@@ -77,3 +77,11 @@ C8 hosts remain unobserved. A synthetic match is `qualification:
 incomplete-synthetic`.
 
 [plan]: Cited as the operator plan dated 2026-12-15; the file is not in this repository.
+
+
+The binding holds a private in-process snapshot of the complete synthetic
+effective result. It never serializes that snapshot into either evidence
+packet. Public projection fingerprints describe equality of public fields.
+Explicit absence is allowed for synthetic policy and installed-set fixtures.
+Malformed captures and omitted offers refuse. The fixture OS is passed
+through the load call without replacing the runtime OS detector.

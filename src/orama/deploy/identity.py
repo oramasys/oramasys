@@ -37,7 +37,9 @@ class LoadedIdentity:
     effective: profile.EffectiveNode | None = field(repr=False)
 
 
-def load_with_identity(env: Mapping[str, str] | None = None) -> LoadedIdentity:
+def load_with_identity(
+    env: Mapping[str, str] | None = None, *, os_name: str | None = None,
+) -> LoadedIdentity:
     """Load once using a private environment snapshot and capture safe fields.
 
     A profile refusal returns a fixed classification without exception text. The
@@ -53,7 +55,8 @@ def load_with_identity(env: Mapping[str, str] | None = None) -> LoadedIdentity:
         if key in source_env
     }
     try:
-        effective = profile.load_effective(captured_env)
+        effective = (profile.load_effective(captured_env) if os_name is None
+                     else profile.load_effective(captured_env, os_name=os_name))
     except profile.ProfileError:
         # Parsing may fail before the override is examined; don't claim an effect.
         override_result = "unknown" if (captured_env.get(profile.ENV_NODE_ROLE) or "").strip() else "absent"

@@ -88,6 +88,9 @@ def _validate_closed_values(data: Mapping[str, Any]) -> None:
     """Refuse values outside the ADR enumerations."""
     if data["schema"] != PUBLIC_SCHEMA or type(data["schema"]) is not int:
         raise ProjectionError("unknown-schema")
+    if any(value is not None and type(value) is not str
+           for key, value in data.items() if key != "schema"):
+        raise ProjectionError("unknown-schema")
     if data["outcome"] not in OUTCOMES:
         raise ProjectionError("unknown-schema")
     if data["source"] not in SOURCES:
