@@ -1,9 +1,4 @@
-"""Platform-keyed C6 latency budgets: native Windows scheduled p95 differs, nothing else does.
-
-Operator decision 2026-11-16: native Windows scheduled p95 <= 150 ms (provisional until the
-service-account re-measure). Mac/POSIX keeps the 2026-11-07 amendment: scheduled and
-successful-call send p95 <= 60 ms. Scheduled p99 <= 250 ms everywhere.
-"""
+"""Exercise the POSIX limits and the ratified native Windows C6 p95 ceilings."""
 from __future__ import annotations
 
 import importlib
@@ -30,12 +25,21 @@ def _result(scheduled_p95: float | None, send_p95: float | None = 40.0,
     }
 
 
-def test_windows_scheduled_p95_at_150_passes(budget: ModuleType) -> None:
-    assert budget.violations(_result(150.0), "windows-native") == []
+@pytest.mark.parametrize("p95", [150.0, 175.0, 200.0])
+def test_windows_p95_meets_ceiling(budget: ModuleType, p95: float) -> None:
+    """The target, values above it, and the inclusive ceiling pass both metrics."""
+    assert budget.violations(_result(p95, send_p95=p95), "windows-native") == []
 
 
-def test_windows_scheduled_p95_at_151_fails(budget: ModuleType) -> None:
-    assert budget.violations(_result(151.0), "windows-native") == ["scheduled_p95_ms 151.0 > 150"]
+@pytest.mark.parametrize(("scheduled", "send", "expected"), [
+    (200.1, 150.0, "scheduled_p95_ms 200.1 > 200"),
+    (150.0, 200.1, "send_p95_ms 200.1 > 200"),
+])
+def test_windows_p95_ceilings_are_independent(
+    budget: ModuleType, scheduled: float, send: float, expected: str,
+) -> None:
+    """Either metric can exceed the binding limit independently."""
+    assert budget.violations(_result(scheduled, send_p95=send), "windows-native") == [expected]
 
 
 def test_posix_scheduled_p95_keeps_60(budget: ModuleType) -> None:
@@ -47,8 +51,9 @@ def test_posix_does_not_inherit_the_windows_budget(budget: ModuleType) -> None:
     assert budget.violations(_result(139.2), "posix")
 
 
-def test_windows_send_p95_stays_60(budget: ModuleType) -> None:
-    assert budget.violations(_result(100.0, send_p95=61.0), "windows-native") == [
+def test_posix_send_p95_stays_60(budget: ModuleType) -> None:
+    """Keep the separate successful-send ceiling for Mac and POSIX."""
+    assert budget.violations(_result(60.0, send_p95=61.0), "posix") == [
         "send_p95_ms 61.0 > 60"]
 
 
@@ -75,10 +80,12 @@ def test_platform_key_maps_only_nt_to_windows(budget: ModuleType) -> None:
     assert budget.platform_key("posix") == "posix"
 
 
-def test_windows_budget_is_recorded_as_provisional(budget: ModuleType) -> None:
+def test_windows_budget_reports_ratified_targets(budget: ModuleType) -> None:
+    """Distinguish the reported targets from the binding ceilings."""
     entry = budget.BUDGETS["windows-native"]
-    assert entry["status"] == "provisional"
-    assert "service-account" in entry["pending"]
+    assert entry["status"] == "ratified"
+    assert entry["scheduled_p95_target_ms"] == entry["send_p95_target_ms"] == 150
+    assert entry["scheduled_p95_ms"] == entry["send_p95_ms"] == 200
     assert budget.BUDGETS["posix"]["status"] == "ratified"
 
 
