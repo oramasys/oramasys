@@ -1,0 +1,79 @@
+# C7 loaded-configuration binding — inventory and contract ledger
+
+**Slice:** software-only synthetic binding. **Not** R5, C8, activation, or a
+host service-manager integration.
+
+**Sources:** [Oramasys v2 migration and release plan (operator plan, 2026-12-15
+baseline)][plan], [loaded-deployment identity ADR](../adr/loaded-deployment-identity.md),
+merged PR #92 `load_with_identity`.
+
+**Owned synthetic entry point:** `orama.deploy.synthetic_runtime:run_inert`.
+
+**Capture-failure effect (this harness only):** refuse qualification; do not
+invent a successful identity; do not start a service. Effect on real process
+startup is an operator decision and is not wired here.
+
+**Serving:** remains off. `ORAMA_GRANT_SERVING` is not set by the harness.
+`serving_permitted` is not used as an enablement path.
+
+Production Core pin `6d75cfe08af95992dddffab13ae3019aa9c41350` and accepted
+generation bytes (`m1-gen2` record
+`661371f533c9a9f3ec1d9de070580ffaef95076db79597d90de22a81290efb17`) are unchanged.
+
+## 1. Boundary inventory
+
+Traced from this checkout. Host-dependent choices are pending the operator.
+
+| Location | Role today | C7 handling |
+| --- | --- | --- |
+| `orama.deploy.profile.load_effective` | Reads at most `MAX_PROFILE_BYTES+1` once, validates version-1 YAML, selects node, applies downgrade-only `ORAMA_NODE_ROLE`. Missing/unreadable/no-match → client fallback. Malformed → `ProfileError`. Returns mutable `EffectiveNode`. | Unchanged legacy loader. |
+| `orama.deploy.identity.load_with_identity` | Snapshots `ORAMA_SERVING_PROFILE`, `ORAMA_NODE_ID`, `ORAMA_NODE_ROLE`; one load; frozen public projection. | Capture source for the binding. |
+| `orama.deploy.profile.main` / `python -m orama.deploy.profile` | CLI `show`/`plan`/`validate` calls `load_effective` then `check_startup`. Not proven as the host service entry. | Legacy caller semantics intact; not the C7 consumer. |
+| `bin/serve` | FastAPI/Uvicorn launcher. Does not load the serving profile. | Not wired. Must stay inert. |
+| `orama.deploy.profile.serving_permitted` / `check_startup` | Consume mutable `EffectiveNode` plus grant flag and D6 matcher. Default matcher never approves. | Unchanged. Mutation of `effective` can still change these callers; C7 consumption is a separate bound API. |
+| `orama.compat.policy.load_policy` | Bounded JSON graph policy; `policy_id` of validated non-secret content. | Synthetic fixture capture via `capture_policy_bytes`. |
+| `scripts/verify_installed_identity.py` / `verify_phylax_pin.py` | Installed wheel/provenance/import observations outside checkout. | Not invoked. Synthetic installed fixture digest only. |
+| `scripts/operator_serving_checks.sh` | Operator collector; preserves unset serving flag. | Out of scope. |
+| Hostname via `platform.node()` | Used when `ORAMA_NODE_ID` is unset. | Host-dependent. Harness tests always supply `ORAMA_NODE_ID`. |
+| Default profile path (`config/serving-profile.yml` relative to checkout) | Fallback path when env unset. | Host/install dependent. Harness supplies `ORAMA_SERVING_PROFILE` as a fixture path. |
+| Interpreter / import provenance / consumer wheel | Verifier-owned. | Marked unobserved except synthetic fixture digest. |
+| Reload / service manager / filesystem ACL | No service reload API in this tree. `Path.open` is byte identity, not pathname/ACL proof. | Reload = new synthetic generation. Filesystem identity `unsupported`. |
+
+## 2. Vertical-slice contract ledger
+
+Each row: configuration input → captured identity → consumer. Old contract is
+PR #92 return-time observation. New contract is bind-then-consume on the
+synthetic entry point.
+
+| Input | Owner | Old contract | New contract | Provenance | Refusal | Caller | Lifecycle | Rollback |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Serving profile bytes | `profile.load_effective` | Parsed into mutable `EffectiveNode`; SHA-256 of raw bytes stored on the effective object | Same load, once; public projection frozen; consumption compares canonical public bytes | Fixture file bytes read by the loader in this process | `load-refused` on malformed/OS/override errors; fallback classified `no-profile` / `unreadable-profile` / `no-matching-node` | `run_inert` | One interval; reload is a new generation | Revert this slice; legacy `load_effective` unchanged |
+| `ORAMA_NODE_ID` | Profile loader | Selects node or hostname | Snapshotted with the load; not present in public output | Caller fixture env | No-match → fallback, not error | `run_inert` | Per load | Unset env; new generation |
+| `ORAMA_NODE_ROLE` | Profile loader | Downgrade-only override | Classified `absent`/`same`/`downgraded`/`ignored`/`unknown` | Caller fixture env | Invalid role → `load-refused` | `run_inert` | Per load | Unset env |
+| `ORAMA_GRANT_SERVING` | Profile serving switch | Enablement only with server role + approval | Observed as present/absent; harness never permits serving | Caller fixture env | Invalid value not evaluated as enablement | `run_inert` | Must remain unset for any real host | Leave unset |
+| Graph policy JSON | `compat.policy` | Independent lint artifact | `PolicyCapture` with `policy_id` of validated non-secret content | In-memory fixture bytes | `policy-mismatch` or capture `refused` | Bound consumer | Per generation | Omit fixture |
+| Installed set | `verify_installed_identity` | Separate process observation | `InstalledCapture` fixture digest or `unobserved` | Synthetic digest | `provenance-mismatch` | Bound consumer | Per generation | Omit fixture |
+| Process generation | C7 new | None | Opaque id + sequence; not in public packet | `secrets.token_hex` in-process | `missing-binding`, `generation-mismatch`, `stale-generation` | Bound consumer | New on start/reload | Discard process |
+| Offered public mapping | C7 new | None | Must parse closed schema | Caller | `unknown-field`, `unknown-schema`, `projection-mismatch` | Bound consumer | Per consume | N/A |
+| Mutated `EffectiveNode` | Existing mutable API | Later use unbound | `projection-mismatch` if topology fields diverge from capture | In-process object | `projection-mismatch` | `consume_bound` | Same generation | Reload to re-bind |
+| Replacement of profile bytes after capture | Filesystem | Unobserved | New load vs old binding → `unobserved-replacement` | Second load | `unobserved-replacement` | Bound consumer | Requires new generation to accept | Restore fixture |
+| Host service identity, manager, mounts, ACL, private store | Operator | Unspecified | Pending | — | Do not claim coverage | C8 | — | — |
+
+## 3. Public versus restricted
+
+| Surface | Contents | Excludes |
+| --- | --- | --- |
+| Public projection v1 | ADR keys only | Generation id, paths, accounts, endpoints, env, raw YAML, notes, hashes of raw profile bytes, credentials |
+| Public consumption decision | `schema`, `outcome` (`bound-inert`/`refused`), `source` (`synthetic-harness`), `refusal` (closed codes or null), `serving` (`inert`), `qualification` (`incomplete-synthetic`/`refused`) | Same exclusions; never `serving: permitted` |
+| Restricted synthetic record | Opaque generation id, sequence, public fingerprint and canonical public bytes, policy digest/status, installed fixture status, coverage, redacted-field list | Credentials, secret values, raw secret-bearing configuration, workstation identifiers, exception text, verifier stderr |
+
+A projection fingerprint establishes equality of public projections only.
+
+## 4. Coverage declared incomplete
+
+Filesystem identity, real service entrypoint, service-manager reload, installed
+wheel/import verifier binding, Phylax pin observation, D6 approval, and both
+C8 hosts remain unobserved. A synthetic match is `qualification:
+incomplete-synthetic`.
+
+[plan]: Cited as the operator plan dated 2026-12-15; the file is not in this repository.

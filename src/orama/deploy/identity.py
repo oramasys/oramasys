@@ -1,9 +1,10 @@
 """Opt-in, loader-bound public topology snapshot; not deployment qualification.
 
 This captures only the profile loader's result at return time. The returned
-effective object is mutable, and the projection is not bound to later use or
-ongoing runtime configuration. It does not observe other loaders, startup checks,
-installed artifacts, policy, filesystem identity, or approval.
+effective object is mutable. C7 binds later synthetic consumption in
+``orama.deploy.binding`` and ``orama.deploy.synthetic_runtime``; that binding is
+not a host service integration, R5 receipt, or serving approval. It does not
+observe real installed artifacts, filesystem identity, or approval.
 """
 from __future__ import annotations
 
