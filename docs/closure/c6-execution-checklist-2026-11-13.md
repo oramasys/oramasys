@@ -35,7 +35,7 @@ and merges operator-held.
 | Inert CI-scale availability smoke | CI rehearsal only | **Done (agent)** | 6/6 sent; not target-filesystem qualification |
 | Target-filesystem Mac 3-pass (256×8, p95≤60 ms) | C6 Mac runbook | **Operator-held** | Agent diagnostics ≠ three operator passes |
 | Native Windows Tier 1–3 qualification | C6 Windows handoff | **Operator/Win-held** | Software slices ≠ native qualification |
-| Native Windows scheduled p95 (December 15 operator amendment) | [Same-host replay and operator decision](c6-windows-baseline-replay.md) | **Policy approved; host replay pending** | 150 ms target, 200 ms inclusive allowance per cell |
+| Native Windows scheduled p95 (December 15 operator amendment) | [Same-host replay and final limits](c6-windows-baseline-replay.md) | **Decision closed; host replay pending** | 150 ms target, 200 ms inclusive allowance per cell |
 | R4–R8 / serving activation | serving-activation-runbook | **Open** | Separate from C6 availability |
 
 ---

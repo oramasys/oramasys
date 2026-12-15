@@ -1,4 +1,4 @@
-# Native Windows C6 baseline replay and operator decision
+# Native Windows C6 baseline replay and final approved limits
 
 Run on the same RTX 3080 Windows host that produced
 `tasks/c6_run/evidence-2026-11-15/`. Keep that directory and its receipts
@@ -45,14 +45,15 @@ or changed or unknown flags prevent an exact-replay claim. A current uv
 class must have a distinct label and manifest. Keep it separate from the
 historical replay.
 
-## 2. Collect an unchanged baseline and then a candidate if authorized
+## 2. Collect the operator-directed unchanged baseline
 
-Ask the operator to approve the host, identity class, exact revisions,
-interpreter, evidence destination, finite cell list and execution window
-before launch. If using Antigravity, the preflight agent reads the archive,
-the executor owns the only run session, and the evidence reviewer checks
-the manifest and original receipts. Agents may prepare the gate and the
-evidence. The human operator records the authorization and disposition.
+The operator has directed this same-host replay. Proceed when the manifest
+matches the archived inputs. Record the host, identity class, revisions,
+interpreter, evidence destination, finite cell list and execution window.
+If using Antigravity, the preflight agent reads the archive, the executor
+owns the only run session, and the evidence reviewer checks the manifest
+and original receipts. If an input cannot be verified, report what is
+missing and leave that attempt unrun.
 
 1. Preserve the archive and freeze a new private evidence directory. Keep
    grant serving off. Capture the runtime receipt and the isolation and
@@ -66,10 +67,10 @@ evidence. The human operator records the authorization and disposition.
    samples JSONL and stderr files separately for each attempt. Verify the
    sample count and population for each metric. Publish only a redacted
    readback.
-4. If the operator also approves a current candidate comparison, keep the
-   same workload and give the candidate its own manifest and receipt
-   directory. Report any differences in source, runtime, identity or
-   filesystem. Do not fill missing archived flags with current defaults.
+4. Keep any separately directed current candidate comparison in its own
+   manifest and receipt directory. Report differences in source, runtime,
+   identity or filesystem. Do not fill missing archived flags with current
+   defaults.
 5. Report scheduled p95 and successful-send p95 separately for every cell.
    Scheduled latency includes queueing and failed outcomes. Successful-send
    latency measures actual start to completion among successful sends.
@@ -77,29 +78,30 @@ evidence. The human operator records the authorization and disposition.
    the existing refusal, identity and isolation checks separately. Record
    missing evidence and all failed attempts.
 
-## 3. Manual operator decision point
+## 3. Apply the final operator decision
 
-The already approved December 15 native Windows scheduled-p95 policy has
-a **150 ms soft target** and a **200 ms inclusive allowance**. This applies
-per cell, including an approved service-account context.
+The operator's December 15 decision is final. Native Windows scheduled p95
+has a **150 ms soft target** and a **200 ms inclusive allowance**. Apply the
+policy per cell, including the documented service-account context. The
+operator decision gate is closed.
 
-| Measured scheduled p95 | Operator readback |
+| Measured scheduled p95 | Evidence disposition |
 | --- | --- |
 | At or below 150 ms | Target met and within allowance |
 | Above 150 ms through 200 ms | Target missed and within allowance. Record the size of the miss. |
 | Above 200 ms, missing, or invalid | Budget breached or evidence incomplete. Hold qualification. |
 
-At readback, ask the human operator to record **confirm**, **hold**, or
-**amend in a separate dated decision**. Record the operator, UTC timestamp,
-host alias and execution context, manifest digest, per-cell values and
-classification, and receipt hashes. A replay result never changes the
-limit on its own. The December 15 successful-send p95 decision remains
-separate and uses the same Windows target and ceiling. Mac/POSIX p95
-remains 60 ms. Scheduled p99 remains 250 ms.
+The evidence reviewer records the manifest digest, UTC time, host alias,
+execution context, per-cell values and classifications, and receipt hashes.
+Antigravity applies the recorded decision and reports the evidence without
+requesting ratification or replay authorization again. A budget breach
+or incomplete evidence holds qualification. The December 15 successful-send
+p95 decision uses the same Windows target and ceiling as a separate check.
+Mac/POSIX p95 remains 60 ms. Scheduled p99 remains 250 ms.
 
 The November 15 and 28 receipts retain the original criteria and verdicts.
 Evaluating archived numbers against the current policy is a comparison,
-with its own label. Execution approval, real-host qualification, independent
-review, promotion, and serving authorization are separate gates.
+with its own label. Real-host qualification, independent review, promotion,
+and serving authorization remain separate gates.
 
 [December 15 operator amendments in PT memory](https://github.com/diazMelgarejo/Perpetua-Tools/blob/6754e662dc4491cc9ab6ef3cc9e7889e8ceec5af/.agent/memory/semantic/DECISIONS.md#2026-12-15--c6-native-windows-scheduled-p95-budget-amendment)

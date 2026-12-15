@@ -101,7 +101,7 @@ unavailable reason, twice, with 50 ms pauses. Unknown worker failures fail the
 cell rather than disappear from its denominator.
 
 For native Windows reproduction, use the [same-host baseline replay
-plan](c6-windows-baseline-replay.md) and its manual operator readback. This
+plan](c6-windows-baseline-replay.md) and its receipt checklist. This
 Mac runbook keeps its own controls and acceptance evidence.
 
 Cold initialization is reported separately as `initial_refresh_ms` and

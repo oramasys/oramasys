@@ -37,8 +37,8 @@ changes for operator approval rather than silently weakening a control.
   not a population guarantee <=0.1%. Report temporal-correlation limits.
 
 For the same-host comparison, follow the [November 15 baseline replay and
-manual operator decision plan](c6-windows-baseline-replay.md). The archive fixes
-the exact per-cell inputs. The December 15 policy applies to new assessments.
+final limits](c6-windows-baseline-replay.md). The archive fixes
+the exact per-cell inputs. The December 15 policy is final and applies to new assessments.
 
 ## Establish Native Facts First
 
