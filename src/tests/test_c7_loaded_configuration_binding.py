@@ -6,7 +6,9 @@ Workstation identifiers must not appear in public or restricted evidence.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 from typing import Any, IO
 
@@ -206,18 +208,36 @@ def test_profile_replacement_before_during_and_after(tmp_path: Path, monkeypatch
     assert before.loaded.projection.role == "primary-server"
     original = Path.open
     reads: list[Path] = []
+    opened_bytes = path.read_bytes()
+    replacement_path = tmp_path / "replacement.yml"
+    replacement_path.write_text(_profile_text(role="client"), encoding="utf-8")
 
     def counted(self: Path, *args: Any, **kwargs: Any) -> IO[Any]:
-        """Count the loader's single read of the fixture path."""
-        if self == path:
-            reads.append(self)
-        return original(self, *args, **kwargs)
+        """Replace the pathname while the loader holds the original bytes."""
+        handle = original(self, *args, **kwargs)
+        if self != path:
+            return handle
+        reads.append(self)
+        # Windows may deny replacing an open path. Emulate a retained handle
+        # there and exercise actual replacement under the open handle on POSIX.
+        if os.name == "nt":
+            with handle:
+                handle = io.BytesIO(handle.read())
+        try:
+            replacement_path.replace(path)
+        except OSError:
+            handle.close()
+            raise
+        return handle
 
-    monkeypatch.setattr(Path, "open", counted)
-    during = run_inert(_env(path), os_name="linux")
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", counted)
+        during = run_inert(_env(path), os_name="linux")
     assert len(reads) == 1
+    assert during.loaded.effective is not None
+    assert during.loaded.effective.profile_sha256 == hashlib.sha256(opened_bytes).hexdigest()
+    assert during.loaded.projection.role == "primary-server"
     assert during.decision.outcome == "bound-inert"
-    path.write_text(_profile_text(role="client"))
     monkeypatch.setattr("orama.deploy.profile.running_os", lambda: "linux")
     replacement = load_with_identity(_env(path))
     decision = consume_bound(
@@ -370,6 +390,20 @@ def test_malformed_policy_bytes_are_refused_status() -> None:
     assert capture.status == "refused"
     assert capture.content_digest is None
     assert capture_policy_bytes(None).status == "absent"
+
+
+def test_policy_digest_failure_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A digest error produces a refused capture without a partial digest."""
+    from orama.compat.policy import GraphPolicy
+
+    def fail_digest(_policy: GraphPolicy) -> str:
+        """Model a policy whose validated fields cannot be serialized."""
+        raise ValueError("serialization failed")
+
+    monkeypatch.setattr(GraphPolicy, "policy_id", property(fail_digest))
+    capture = capture_policy_bytes(POLICY_FIXTURE)
+    assert capture.status == "refused"
+    assert capture.content_digest is None
 
 
 def test_private_effective_change_requires_rebinding(tmp_path: Path) -> None:

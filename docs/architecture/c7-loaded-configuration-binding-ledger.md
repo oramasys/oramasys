@@ -3,11 +3,14 @@
 **Slice:** software-only synthetic binding. **Not** R5, C8, activation, or a
 host service-manager integration.
 
-**Sources:** [Oramasys v2 migration and release plan (operator plan, 2026-12-15
-baseline)][plan], [loaded-deployment identity ADR](../adr/loaded-deployment-identity.md),
+**Sources:** Oramasys v2 migration and release plan (operator plan, 2026-12-15
+baseline), [C7 in the master closure plan on GitHub][closure-plan],
+[loaded-deployment identity ADR](../adr/loaded-deployment-identity.md),
 merged PR #92 `load_with_identity`.
 
 **Owned synthetic entry point:** `orama.deploy.synthetic_runtime:run_inert`.
+The fixtures call it in process. The HTTP API, `bin/serve`, and serving scripts
+have no route to it.
 
 **Capture-failure effect (this harness only):** refuse qualification; do not
 invent a successful identity; do not start a service. Effect on real process
@@ -76,8 +79,6 @@ wheel/import verifier binding, Phylax pin observation, D6 approval, and both
 C8 hosts remain unobserved. A synthetic match is `qualification:
 incomplete-synthetic`.
 
-[plan]: Cited as the operator plan dated 2026-12-15; the file is not in this repository.
-
 
 The binding holds a private in-process snapshot of the complete synthetic
 effective result. It never serializes that snapshot into either evidence
@@ -85,3 +86,5 @@ packet. Public projection fingerprints describe equality of public fields.
 Explicit absence is allowed for synthetic policy and installed-set fixtures.
 Malformed captures and omitted offers refuse. The fixture OS is passed
 through the load call without replacing the runtime OS detector.
+
+[closure-plan]: https://github.com/diazMelgarejo/orama-system/blob/main/docs/v2/MASTER-CLOSURE-AND-IMPLEMENTATION-PLAN-2026-11-06.md

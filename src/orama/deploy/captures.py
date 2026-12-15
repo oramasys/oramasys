@@ -43,12 +43,13 @@ def capture_policy_bytes(raw: bytes | None) -> PolicyCapture:
 
     try:
         policy = GraphPolicy.model_validate_json(raw)
+        digest = policy.policy_id
     except (ValidationError, ValueError, TypeError, UnicodeError):
         return PolicyCapture("refused", None, None, "refused")
     return PolicyCapture(
         "fixture",
         str(policy.policy_schema_version),
-        policy.policy_id,
+        digest,
         "synthetic-fixture",
     )
 
