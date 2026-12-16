@@ -105,6 +105,11 @@ Result: **219 passed, 2 skipped, 0 failed** (about 8 seconds). The two skips:
 - `test_migrations.py:42` skipped: POSIX mode bits (NTFS ACL privacy is covered by a separate Windows test).
 - `test_store.py:121` skipped: IANA timezone data unavailable on this host.
 
+Second run, macOS, CPython 3.13.18, SQLite 3.53.1, pytest 8.4.2, same command with a scratch
+venv interpreter, on the `d620d1b0` tree (this PR changes docs only): **221 passed, 0 skipped,
+0 failed** (about 2 seconds). The counts differ from the Windows run by exactly the two Windows
+skips: the POSIX mode-bits test runs here, and IANA timezone data is available here.
+
 Every test named in the matrix exists and passed in this run. This is a Windows-host unit-test run only; it is not real-host qualification evidence and
 does not qualify any host, serving, SQLite-on-production-storage behavior or the C3d deployment gates.
 
