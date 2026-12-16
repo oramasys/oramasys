@@ -99,6 +99,12 @@ or incomplete evidence holds qualification. The December 15 successful-send
 p95 decision uses the same Windows target and ceiling as a separate check.
 Mac/POSIX p95 remains 60 ms. Scheduled p99 remains 250 ms.
 
+Operator reconfirmation, 2026-12-16: native Windows uses 150 ms target and
+200 ms inclusive ceiling uniformly, for both scheduled p95 and successful-send
+p95, including the service-account context run. The 60 ms Windows
+successful-send figure in the November 16 amendment is historical only and is
+not applied to new runs.
+
 The November 15 and 28 receipts retain the original criteria and verdicts.
 Evaluating archived numbers against the current policy is a comparison,
 with its own label. Real-host qualification, independent review, promotion,

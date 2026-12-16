@@ -110,6 +110,10 @@ cell, confirm the receipt's `invocation.argv_sha256` equals the launcher's
 and p99 values from the raw samples. Report scheduled and successful-send p95
 separately, with outcomes, refresh results and final-error counts.
 
+Judge both scheduled p95 and successful-send p95 against the same native
+Windows budget: 150 ms target, 200 ms inclusive ceiling (operator decision,
+reconfirmed 2026-12-16). Scheduled p99 limit is 250 ms.
+
 Run the native adversarial and ownership tests as the same account:
 
 ```powershell
