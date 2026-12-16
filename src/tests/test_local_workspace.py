@@ -1,8 +1,10 @@
 """Observable workspace contracts shared by the v1/v2 proof of concept."""
 import hashlib
 import importlib
+import ipaddress
 import json
 import socket
+import sys
 
 import pytest
 from fastapi.testclient import TestClient
@@ -29,8 +31,16 @@ def client(monkeypatch):
 
 def test_offline_run_delivers_bound_csv_and_canonical_receipt(client, monkeypatch):
     """Show that an offline run delivers a bound CSV and a canonical receipt."""
-    def forbidden(*args, **kwargs):
-        """Fail the test on any attempted network connection."""
+    real_connect = socket.socket.connect
+
+    def forbidden(self, address, *args, **kwargs):
+        """Fail on any outbound connect; Windows' asyncio self-pipe loopback is exempt."""
+        if sys.platform == "win32" and isinstance(address, tuple):
+            try:
+                if ipaddress.ip_address(address[0]).is_loopback:
+                    return real_connect(self, address, *args, **kwargs)
+            except ValueError:
+                pass
         pytest.fail("Offline task attempted a network connection")
     monkeypatch.setattr(socket.socket, "connect", forbidden)
     response = client.post("/api/workspace/run", json=FIXTURE)
