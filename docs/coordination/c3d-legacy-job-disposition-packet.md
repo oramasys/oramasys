@@ -245,6 +245,12 @@ session per store; do not delete a database that holds `active` leases or
 - Rollback: drain by waiting changes nothing in the file. If reconciliation
   decisions were applied by some external means, restore the section 5.2 step 2
   backup taken before drain started (take one first).
+  Restore command (**OPERATOR-RUN**; the controller is stopped and nothing
+  has `<store-db>` open; target a path that does not exist yet, so move a
+  damaged `<store-db>` and its sidecars aside first, as in section 5.2 step 4):
+  `sqlite3 "<evidence-dir>/<run-id>/controller-pre-quarantine.db" ".backup '<store-db>'"`
+  then re-run the section 4 script and compare counts and `sha256sum` with the
+  pre-drain record.
 
 ### 5.4 Option MIGRATE (not implemented; needs new code)
 
@@ -263,7 +269,11 @@ session per store; do not delete a database that holds `active` leases or
   for a refused older binary; reconciliation tooling for `reconcile` tasks;
   rehearsal on a copy; then renewed review of the new head per the operator
   review procedure (no code change after acceptance without renewed review).
-- Rollback design must be part of that review; none is proposed here.
+- Rollback: MIGRATE is not available in this packet (no migration is
+  implemented or accepted), so its rollback and fallback is the QUARANTINE
+  rollback in section 5.2: the original populated schema-1 store is left
+  untouched until a future migration design is accepted. Any future migration
+  design must ship its own tested rollback before it can be chosen.
 
 ## 6. Decision matrix
 
