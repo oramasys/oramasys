@@ -28,11 +28,13 @@ qualification, an SLO or approval.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import platform
 import sqlite3
 import statistics
+import sys
 import tempfile
 import threading
 import time
@@ -419,6 +421,21 @@ def measure(
         }
 
 
+def invocation_record(orig_argv: list[str] | None = None) -> dict[str, Any]:
+    """Record the exact launch argv so a reviewer can replay and compare it.
+
+    ``sys.orig_argv`` keeps interpreter flags such as ``-I``; ``sys.argv`` alone
+    does not. The digest is SHA-256 over the canonical JSON array (UTF-8, no
+    ASCII escaping, ``(",", ":")`` separators) of ``orig_argv`` exactly as
+    launched. The receipt is private: paths stay in it, shared copies carry the
+    digest only. See docs/closure/c6-windows-baseline-replay.md section 5.
+    """
+    launched = list(orig_argv if orig_argv is not None else getattr(sys, "orig_argv", sys.argv))
+    canonical = json.dumps(launched, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return {"orig_argv": launched, "argv_sha256": hashlib.sha256(canonical).hexdigest(),
+            "argv_digest_format": "sha256(canonical-json(orig_argv)) v1"}
+
+
 def main() -> None:
     """Print machine-readable observations for every requested workload cell."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -451,6 +468,7 @@ def main() -> None:
     print(json.dumps({
         "label": args.label, "python": platform.python_version(), "platform": platform.system(),
         "tempdir": "system temporary directory",
+        "invocation": invocation_record(),
         "results": [measure(events=events, senders=senders, sends=args.sends,
                             send_interval=args.send_interval, refresh_interval=interval, refresher=refresher,
                             retries=args.retries, sample_path=args.samples_jsonl)

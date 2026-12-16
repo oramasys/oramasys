@@ -28,7 +28,7 @@ jobs:
       - name: Exercise real Win32 ownership, protected ACLs and unsafe-ACL refusal
         env:
           PYTHONPATH: src
-        run: python -m pytest -q tests/windows/test_private_store_native.py
+        run: python -m pytest -q tests/windows
       - name: Exercise bounded replacement and lock-cleanup semantics
         env:
           PYTHONPATH: src

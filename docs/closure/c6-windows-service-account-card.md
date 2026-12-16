@@ -1,0 +1,134 @@
+# Windows service-account C6 run: operator command card
+
+One page for the run that is still open after the 2026-12-16 interactive
+replay: native Windows C6 in the service-account context. It restates
+procedure only. Limits, qualification and approvals live in
+[the baseline replay plan](c6-windows-baseline-replay.md),
+[the Windows handoff](c6-windows-handoff.md) and the
+[runbook](c6-qualification-runbook.md). Serving stays off. Nothing here
+qualifies a host.
+
+Placeholders: `<service-account>` (local-only identity), `<windows-host>`,
+`<oramasys-root>` (clean checkout at the manifest revision),
+`<phylax-root>`, `<python>` (the serving interpreter named in the manifest),
+`<run-root>` (fresh private directory on the local NTFS volume, owned by the
+service account), `<evidence-out>` (inside `<run-root>`). Keep real values in
+the private manifest, never in shared text.
+
+## 0. Before you start
+
+1. A signed-off private manifest exists with one row per cell and a
+   `verified match`, `differs` or `unknown` disposition per input.
+2. `<oramasys-root>` and `<phylax-root>` are clean and at the manifest
+   revisions. `ORAMA_GRANT_SERVING` is unset.
+3. `<run-root>` is new, on a local NTFS volume, not a network share or sync
+   folder, and not inside the archive. The archive stays read-only.
+4. Open a PowerShell session as `<service-account>` by the method your
+   operator procedure approves. Do not use `runas` credentials that are
+   typed into a script.
+
+## 1. Record the execution context
+
+```powershell
+$env:ORAMA_GRANT_SERVING = $null
+whoami /user /groups | Out-File "<evidence-out>\context-whoami.txt" -Encoding utf8
+& "<python>" -I "<oramasys-root>\scripts\c6_runtime.py" | Out-File "<evidence-out>\runtime-receipt.json" -Encoding utf8
+```
+
+Keep both files private. Share only a class label (for example
+"service account, non-elevated") and hashes.
+
+## 2. Launch every cell through one launcher that saves argv first
+
+Save once as `<run-root>\launch_cell.py`. It writes the argv record before the
+child starts and runs the child without a PowerShell wrapper, so a stderr line
+cannot abort the cell (the first 2026-12-16 control A launch died that way).
+
+```python
+import hashlib, json, os, subprocess, sys, datetime
+cell, out_dir, *argv = sys.argv[1:]          # argv = full child command
+canon = json.dumps(argv, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+record = {"schema": "c6-argv-v1", "cell_id": cell, "orig_argv": argv,
+          "argv_sha256": hashlib.sha256(canon).hexdigest(),
+          "script_sha256": {str(i): hashlib.sha256(open(a, "rb").read()).hexdigest()
+                            for i, a in enumerate(argv) if a.endswith(".py") and os.path.isfile(a)},
+          "env_delta": {"unset": ["ORAMA_GRANT_SERVING"], "set": ["PYTHONPATH"]},
+          "cwd_class": "oramasys-clone",
+          "launched_utc": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+with open(os.path.join(out_dir, cell + ".argv.json"), "x", encoding="utf-8") as f:
+    json.dump(record, f, indent=2)
+env = {k: v for k, v in os.environ.items() if k != "ORAMA_GRANT_SERVING"}
+with open(os.path.join(out_dir, cell + ".json"), "x", encoding="utf-8") as so, \
+     open(os.path.join(out_dir, cell + ".err.txt"), "x", encoding="utf-8") as se:
+    rc = subprocess.run(argv, stdout=so, stderr=se, env=env).returncode
+with open(os.path.join(out_dir, cell + ".rc.txt"), "x", encoding="utf-8") as f:
+    f.write(str(rc))
+sys.exit(rc)
+```
+
+Run it from `<oramasys-root>` with `PYTHONPATH` set to the checkouts named in
+the manifest. Every output file uses exclusive create, so a rerun needs a new
+cell id. Never overwrite a failed attempt.
+
+## 3. Cells, serially, one at a time
+
+Tier 1 (three runs, distinct cell ids). Take the experiment script path and
+arguments from the manifest, not from memory.
+
+```powershell
+& "<python>" "<run-root>\launch_cell.py" tier1-run1 "<evidence-out>" "<python>" -I "<tier1-script>" "<tier1-volume-dir>"
+```
+
+Tier 2 (new baseline with captured argv, not a replay of November 15). Use a
+saved script, not inline `-c`, so it can be hashed:
+
+```powershell
+& "<python>" "<run-root>\launch_cell.py" tier2-import-check "<evidence-out>" "<python>" -I "<tier2-script>"
+```
+
+Tier 3 control A, then candidates 1 to 3, with the workload fixed by the
+manifest (`--senders 8 --sends 300 --send-interval 0.2 --retries 2
+--refresher separate --events 256`):
+
+```powershell
+& "<python>" "<run-root>\launch_cell.py" controlA "<evidence-out>" "<python>" scripts/benchmark_revocation_availability.py --events 256 --retries 2 --refresher separate --senders 8 --sends 300 --send-interval 0.2 --refresh-interval 0 --label "control A service-account" --samples-jsonl "<evidence-out>\controlA.samples.jsonl"
+& "<python>" "<run-root>\launch_cell.py" candidate1 "<evidence-out>" "<python>" scripts/benchmark_revocation_availability.py --events 256 --retries 2 --refresher separate --senders 8 --sends 300 --send-interval 0.2 --refresh-interval 15 --label "candidate 1 service-account" --samples-jsonl "<evidence-out>\candidate1.samples.jsonl"
+```
+
+Repeat the second form for `candidate2` and `candidate3`. Control B is part of
+the full qualification plan and runs only if the manifest lists it.
+
+## 4. Check and compare
+
+```powershell
+& "<python>" "<oramasys-root>\scripts\c6_latency_budget.py" "<evidence-out>\controlA.json" --platform windows-native
+```
+
+Run the checker on a copy of each result, not on the original. For each Tier 3
+cell, confirm the receipt's `invocation.argv_sha256` equals the launcher's
+`argv_sha256`; a mismatch is `differs`. Recompute the sample count and the p95
+and p99 values from the raw samples. Report scheduled and successful-send p95
+separately, with outcomes, refresh results and final-error counts.
+
+Judge both scheduled p95 and successful-send p95 against the same native
+Windows budget: 150 ms target, 200 ms inclusive ceiling (operator decision,
+reconfirmed 2026-12-16). Scheduled p99 limit is 250 ms.
+
+Run the native adversarial and ownership tests as the same account:
+
+```powershell
+$env:PYTHONPATH = "<oramasys-root>\src"
+& "<python>" -m pytest -q "<oramasys-root>\tests\windows" -rs
+```
+
+Report the pass and skip counts and every skip reason. Skips for an elevated
+token owner or an unsupplied foreign-owner fixture are expected and must be
+stated, not hidden.
+
+## 5. Hand back
+
+Share only: class labels, revisions, hashes (manifest, argv, receipt,
+samples), per-cell numbers and dispositions, and pass or skip counts. Raw
+outputs, argv records with paths, account names and host details stay in
+`<run-root>`. A missing argv record, a dirty tree or an unexplained
+difference leaves that cell `unknown` and blocks any exact-replay claim.
