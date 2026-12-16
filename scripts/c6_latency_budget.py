@@ -1,9 +1,8 @@
 """Check a C6 availability-harness result against the platform-keyed latency budget.
 
-Source of the budgets: docs/revocation-availability-budget-proposal-2026-11-06.md, the
-2026-11-07 operator amendment (scheduled and successful-call send p95 <= 60 ms, scheduled
-p99 <= 250 ms) and the 2026-11-16 operator amendment (native Windows scheduled p95 <= 150 ms,
-provisional until re-measured in the service-account context).
+The 2026-11-07 operator amendment sets the POSIX p95 limits to 60 ms.
+The 2026-12-15 operator amendments set a 150 ms target and a 200 ms inclusive
+ceiling for each native Windows p95 metric. The scheduled p99 limit is 250 ms.
 
 A budget check is evidence for one run. It qualifies nothing: the operator-run passes,
 native Windows qualification and the separate release gates still apply.
@@ -27,13 +26,14 @@ BUDGETS: dict[str, dict[str, Any]] = {
         "pending": "",
     },
     "windows-native": {
-        "scheduled_p95_ms": 150,
-        "send_p95_ms": 60,
+        "scheduled_p95_ms": 200,
+        "send_p95_ms": 200,
         "scheduled_p99_ms": 250,
-        "status": "provisional",
-        "source": "operator decision 2026-11-16; evidence oramasys PR 100 (four runs, "
-                  "scheduled p95 136.3-139.2 ms, p99 162.8-168.5 ms)",
-        "pending": "re-measure in the service-account context before treating as final",
+        "scheduled_p95_target_ms": 150,
+        "send_p95_target_ms": 150,
+        "status": "ratified",
+        "source": "operator amendments 2026-12-15",
+        "pending": "",
     },
 }
 

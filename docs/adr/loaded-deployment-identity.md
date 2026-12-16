@@ -1,8 +1,10 @@
 # Loaded deployment identity
 
-**Status:** reviewed design with a bounded loader-only implementation; actual
-host qualification, binding to later service consumption, and activation remain open.
-See the [qualification handoff](../release12-postmerge-qualification-2026-11-04.md).
+**Status:** reviewed design with a bounded loader-only implementation plus a
+synthetic C7 capture-to-consumption binding. Actual host qualification, real
+service-manager integration, and activation remain open. See the
+[C7 contract ledger](../architecture/c7-loaded-configuration-binding-ledger.md)
+and the [qualification handoff](../release12-postmerge-qualification-2026-11-04.md).
 
 **Baseline:** consumer `9ca04b3fd7176a83403dffe8ec158c84ae794949`.
 
@@ -92,3 +94,19 @@ The dataclass is an in-process observation, not a validator for caller-supplied 
 Existing loader exceptions become the generic `load-refused` without their messages.
 The larger capture/consumption, schema-ingestion and host-binding requirements above remain
 design work. Same-session Terra review is not independent R6 evidence.
+
+## C7 synthetic subset (software only)
+
+`orama.deploy.synthetic_runtime:run_inert` is the named C7 entry point while the
+operator host chain is pending. It loads through `load_with_identity`, derives an
+opaque per-interval generation, binds synthetic policy and installed-fixture
+captures, and refuses consumption when the offered identity, generation, policy
+digest or installed fixture does not match. Public output stays on the closed
+projection schema plus a closed consumption decision (`bound-inert` or
+`refused`, `serving: inert`, `qualification: incomplete-synthetic|refused`).
+Restricted evidence may include the opaque generation id and non-secret policy
+digest; it redacts paths, accounts, endpoints, environment values and raw
+inputs. Capture failure on this harness refuses qualification and does not
+invent an effective configuration. It does not change `load_effective`,
+`serving_permitted`, `bin/serve`, or production pins. Filesystem identity is
+`unsupported`. R5 remains open.

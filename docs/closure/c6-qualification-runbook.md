@@ -92,13 +92,17 @@ re-ratified 2026-11-07; previously 50 ms), scheduled p99 <=250 ms;
 first-try unavailability <=1%; final
 errors <=0.1%; steady refresh p95 <=1000 ms; zero refresh failures and zero
 fail-open in the accompanying adversarial suite. Review all outcomes, not just
-retryable unavailability. (2026-11-16 operator amendment: native Windows
-scheduled p95 is <=150 ms, provisional until the service-account re-measure;
-this Mac runbook keeps 60 ms. Check a result with
+retryable unavailability. For native Windows, see the
+[C6 Windows handoff](c6-windows-handoff.md) for the December 15 amendments
+to both p95 metrics. (This Mac runbook keeps 60 ms. Check a result with
 `python scripts/c6_latency_budget.py <receipt.json> --platform posix`, where the receipt is the
 whole benchmark output; every cell in `results` must pass, and a NaN or non-numeric latency fails.) Retries are limited to the retryable approval-verifier
 unavailable reason, twice, with 50 ms pauses. Unknown worker failures fail the
 cell rather than disappear from its denominator.
+
+For native Windows reproduction, use the [same-host baseline replay
+plan](c6-windows-baseline-replay.md) and its receipt checklist. This
+Mac runbook keeps its own controls and acceptance evidence.
 
 Cold initialization is reported separately as `initial_refresh_ms` and
 `cold_cache_lock_spans`. Steady refresh includes snapshot construction and

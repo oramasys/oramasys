@@ -22,18 +22,23 @@ changes for operator approval rather than silently weakening a control.
 - Workload: 256 complete-from-genesis events, eight senders at five sends
   per second each, 2,400 sends, separate refresh every 15 seconds; two
   retries with 50 ms pauses for the existing retryable refusal only.
-- Both scheduled and successful-call p95 <=60 ms, operator re-ratified
-  2026-11-07 from 50 ms; scheduled p99 <=250 ms; first-attempt
-  unavailability <=1%; final errors <=0.1%; steady refresh p95 <=1,000 ms;
-  zero refresh failures. Test zero fail-open through the adversarial suite,
-  not the performance harness alone.
-- 2026-11-16 operator amendment: native Windows scheduled p95 <=150 ms,
-  provisional until re-measured as the service account. Send p95 stays
-  <=60 ms and scheduled p99 <=250 ms. Mac and POSIX keep 60 ms. See the
-  budget proposal's 2026-11-16 amendment and `scripts/c6_latency_budget.py`.
+- Native Windows C6, including the service-account context, uses a **150 ms
+  target** and **200 ms inclusive ceiling** for each of scheduled and
+  successful-send p95. The operator approved both amendments on 2026-12-15.
+  Use `python scripts/c6_latency_budget.py <receipt.json> --platform windows-native`
+  to check every cell. Mac and POSIX keep 60 ms for both p95 limits.
+- Scheduled p99 remains <=250 ms. First-attempt unavailability <=1%, final
+  errors <=0.1%, steady refresh p95 <=1,000 ms, and zero refresh failures
+  remain required. Use the adversarial suite to test for fail-open behavior.
+- The 2026-11-16 amendment and the November service-account receipt retain
+  their historical 150 ms scheduled p95 and 60 ms successful-send p95 criteria.
 - Error-rate point estimates and statistical bounds are separate. Zero
   errors in 2,400 sends gives a one-sided 95% upper bound about 0.1247%,
   not a population guarantee <=0.1%. Report temporal-correlation limits.
+
+For the same-host comparison, follow the [November 15 baseline replay and
+final limits](c6-windows-baseline-replay.md). The archive fixes
+the exact per-cell inputs. The December 15 policy is final and applies to new assessments.
 
 ## Establish Native Facts First
 

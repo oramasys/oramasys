@@ -344,9 +344,11 @@ def resolve_node(
     env: Mapping[str, str],
     path: Path | None = None,
     sha256: str | None = None,
+    *,
+    os_name: str | None = None,
 ) -> EffectiveNode:
     """Select this node, check the OS, and apply the downgrade-only override."""
-    os_name = running_os()
+    os_name = running_os() if os_name is None else os_name
     wanted = (env.get(ENV_NODE_ID) or _hostname()).strip()
     node = None
     if wanted.isascii():  # casefold would fold e.g. U+017F into "s"
@@ -393,22 +395,25 @@ def _apply_role_override(eff: EffectiveNode, env: Mapping[str, str]) -> Effectiv
     return eff
 
 
-def load_effective(env: Mapping[str, str] | None = None) -> EffectiveNode:
+def load_effective(
+    env: Mapping[str, str] | None = None, *, os_name: str | None = None,
+) -> EffectiveNode:
     """Load the profile and return this node's effective role.
 
     Missing or unreadable profile => client/not-applicable. Malformed => error.
     """
     env = os.environ if env is None else env
     path = Path(env.get(ENV_PROFILE) or default_profile_path())
+    os_name = running_os() if os_name is None else os_name
     try:
         with path.open("rb") as handle:
             raw = handle.read(MAX_PROFILE_BYTES + 1)
     except FileNotFoundError:
-        return _apply_role_override(_fallback("no-profile", path, "no profile file", running_os()), env)
+        return _apply_role_override(_fallback("no-profile", path, "no profile file", os_name), env)
     except (OSError, ValueError) as exc:
         return _apply_role_override(_fallback(
             "unreadable-profile", path,
-            f"profile unreadable: {exc.__class__.__name__}", running_os(),
+            f"profile unreadable: {exc.__class__.__name__}", os_name,
         ), env)
     if len(raw) > MAX_PROFILE_BYTES:
         raise ProfileError("profile exceeds the 256 KiB size limit")
@@ -417,7 +422,7 @@ def load_effective(env: Mapping[str, str] | None = None) -> EffectiveNode:
     except UnicodeDecodeError as exc:
         raise ProfileError("profile is not valid UTF-8") from exc
     profile = parse_profile(text)
-    return resolve_node(profile, env, path, hashlib.sha256(raw).hexdigest())
+    return resolve_node(profile, env, path, hashlib.sha256(raw).hexdigest(), os_name=os_name)
 
 
 def _grant_flag(env: Mapping[str, str]) -> bool:
