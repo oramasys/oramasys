@@ -1,6 +1,7 @@
 """C2a: reviewed, versioned migrations for the controller store."""
 from __future__ import annotations
 
+import os
 import sqlite3
 import stat
 from pathlib import Path
@@ -38,6 +39,10 @@ def test_fresh_store_records_reviewed_versions_and_reopens(tmp_path) -> None:
     store.close()
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX mode bits; NTFS ACL privacy is tested in tests/windows/test_private_store_native.py",
+)
 def test_store_file_is_private(tmp_path) -> None:
     """The authoritative database is a 0600 file in a 0700 directory."""
     open_store(tmp_path).close()
