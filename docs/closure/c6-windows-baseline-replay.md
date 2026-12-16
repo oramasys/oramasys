@@ -129,6 +129,11 @@ no first-try failures). Tier 2 was not run: the archived import-check argv
 was never saved, so an exact replay is impossible. The five pre-fix DACL
 refusal cells remain historical evidence and were not rerun.
 
+**Tier 2 for the 2026-12-16 run stays BLOCKED.** No argv is retro-filled for
+it and none will be: the archived command was never saved, so the run cannot be
+called an exact Tier 2 replay however the import check is reconstructed today.
+Section 5 defines what future runs must capture.
+
 | Cell | Scheduled p95 | Send p95 | Scheduled p99 | Outcomes of 2,400 | Disposition |
 | --- | --- | --- | --- | --- | --- |
 | Control A (no refresh) | 146.43 ms | 144.63 ms | 175.38 ms | 2,396 sent, 4 unavailable | Target met, within allowance |
@@ -163,3 +168,60 @@ Points for the reviewer:
 Raw outputs, logs, samples and the private manifest stay on the host. Still
 open: the service-account run, Control B, real-host qualification,
 independent review, promotion and serving authorization.
+
+## 5. Archived-argv contract (applies to runs after 2026-12-16)
+
+The 2026-12-16 replay could not run Tier 2 because the November argv was not
+archived. From the next run on, every cell (Tier 1, Tier 2, Tier 3, controls)
+must leave an argv record that a reviewer can recompute and compare. Nothing
+here changes the December 16 disposition or any budget.
+
+**What is captured.** The launcher writes one `<cell-id>.argv.json` before it
+starts the child, so a crash or abort cannot lose it. Fields:
+
+| Field | Content |
+| --- | --- |
+| `schema` | `c6-argv-v1` |
+| `cell_id` | The manifest row id, for example `tier2-import-check` |
+| `orig_argv` | JSON array of strings: the interpreter and every flag exactly as launched, in order (`sys.orig_argv` form, so `-I` and similar interpreter flags are kept). Inline `-c` code is one element of this array, verbatim. |
+| `script_sha256` | SHA-256 of each script file named in `orig_argv`, keyed by element index. For inline `-c` code the code is already inside `orig_argv`; prefer a saved script file for Tier 2 so it can be hashed and diffed. |
+| `env_delta` | Names only, never values: variables set, unset or overridden for the child (for example `ORAMA_GRANT_SERVING` unset, `PYTHONPATH` set). |
+| `cwd_class` | A label such as `oramasys-clone`, not a path |
+| `launched_utc` | UTC timestamp |
+
+**Format and hash.** `orig_argv` is serialised as canonical JSON: UTF-8, no
+ASCII escaping, separators `,` and `:`, no whitespace. `argv_sha256` is the
+SHA-256 of those bytes. A one-line Python check is
+`hashlib.sha256(json.dumps(a, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()`.
+
+**Where it is hashed.**
+
+1. The launcher computes `argv_sha256` and stores it in the private
+   `<cell-id>.argv.json` and in the private manifest row.
+2. For Tier 3 cells the harness also writes `invocation.orig_argv` and
+   `invocation.argv_sha256` into its own result receipt (top-level key
+   `invocation`, same algorithm). The launcher record and the receipt must
+   carry the same digest; a mismatch is `differs`.
+3. The shared copy carries digests only. Private paths, account names and the
+   literal argv stay on the host.
+
+**How a reviewer compares.**
+
+- Within one run, recompute the digest from the private `orig_argv`, then
+  compare it to the manifest row and, for Tier 3, to the receipt. Any
+  difference is `differs`.
+- Across two runs, replace each per-run path with a fixed placeholder
+  (`<python>`, `<oramasys-root>`, `<evidence-out>` for each output file, and so on) in
+  both argv arrays, recompute a `normalized_argv_sha256`, and compare those. The
+  placeholder map is part of the private manifest and is reviewed once. The
+  workload flags (`--events`, `--senders`, `--sends`, `--send-interval`,
+  `--refresh-interval`, `--refresher`, `--retries`) must match literally, not
+  through a placeholder.
+- A missing record, an element that cannot be explained by the placeholder map,
+  or an `orig_argv` that omits interpreter flags is `unknown`, which blocks an
+  exact-replay claim for that cell.
+
+**What this does not do.** It does not make the November 15 Tier 2 cell
+replayable, because that argv does not exist. A new Tier 2 run with a captured
+argv is a fresh baseline with its own label and manifest. It may be compared
+with the November outcomes but never called a replay of them.

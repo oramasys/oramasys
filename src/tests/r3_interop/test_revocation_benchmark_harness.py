@@ -190,3 +190,34 @@ def test_failed_refresh_has_schedule_and_failure_evidence(benchmark: ModuleType)
     assert stages[0]["queue_s"] >= 0
     assert stages[0]["outcome"] == "failed"
     assert "synthetic-private-message" not in str(stages)
+
+
+def test_invocation_record_hashes_canonical_argv(benchmark: ModuleType) -> None:
+    """The receipt's argv digest is reproducible from the recorded array alone."""
+    import hashlib
+    import json
+
+    argv = ["py.exe", "-I", "scripts/benchmark_revocation_availability.py", "--label", "café cell"]
+    record = benchmark.invocation_record(argv)
+    assert record["orig_argv"] == argv
+    expected = hashlib.sha256(
+        json.dumps(argv, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+    assert record["argv_sha256"] == expected
+    assert benchmark.invocation_record(argv + ["--retries", "2"])["argv_sha256"] != expected
+
+
+def test_receipt_carries_invocation_without_changing_results(
+    benchmark: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """main() records the launch argv at top level and leaves cells untouched."""
+    import json
+
+    launched = ["py.exe", "-I", "bench.py", "--senders", "1", "--sends", "1"]
+    monkeypatch.setattr(benchmark.sys, "argv", launched[2:])
+    monkeypatch.setattr(benchmark.sys, "orig_argv", launched, raising=False)
+    monkeypatch.setattr(benchmark, "measure", lambda **kwargs: {"stub": True})
+    benchmark.main()
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["invocation"]["orig_argv"] == launched
+    assert receipt["results"] == [{"stub": True}] * len(receipt["results"])
+    assert len(receipt["invocation"]["argv_sha256"]) == 64
