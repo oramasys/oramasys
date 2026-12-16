@@ -100,11 +100,16 @@ backup copy rather than loosening the mode.
 
 ```sh
 python -I - "<store-db>" <<'PY'
-import sqlite3, sys
+import pathlib, sqlite3, sys
 PINNED = {1: "00b385b918214207f31c5bc2edaecb0c6a11af2f5cb24f0dc6bfaf82fad29b60",
           2: "fa4735540e771fcc15f88559493aa6e5c999dca9d3fb651dd68e9b2306558a39"}
-db = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+# Build the URI from the resolved path so "%", "#", "?" and spaces in the path
+# are percent-encoded; plain string concatenation opens or creates the wrong file.
+uri = pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
+db = sqlite3.connect(uri, uri=True)
+db.isolation_level = None  # explicit transaction control
 db.execute("PRAGMA query_only=ON")
+db.execute("BEGIN")  # one read transaction: every query below sees one snapshot
 tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 print("tables:", sorted(tables))
 if "schema_migrations" not in tables:
@@ -124,8 +129,16 @@ if "outbox" in tables:
     print("unpublished outbox:", db.execute("SELECT COUNT(*) FROM outbox WHERE published_at IS NULL").fetchone()[0])
 if "maintenance_owner" in tables:
     print("maintenance owner scopes/expiry:", db.execute("SELECT scope, epoch, expires_at FROM maintenance_owner").fetchall())
+db.execute("COMMIT")
 PY
 ```
+
+The script runs every query inside one `BEGIN` read transaction. In WAL mode
+that gives a single consistent snapshot, so the counts, states and lease
+expiry in one report cannot disagree because a writer committed between
+queries. The snapshot is only as current as its start; the stopped-writer
+requirement below is still what makes the report final. The same script also
+works on an online backup copy.
 
 Do not print `lease_token`, receipt bodies, `token_digest` or `controller_meta`
 values; counts and states are enough for classification.
@@ -190,11 +203,22 @@ session per store; do not delete a database that holds `active` leases or
 - Steps (**OPERATOR-RUN**):
   1. Stop every process that has `<store-db>` open. Confirm with the host's
      own process/handle tooling.
-  2. Take an SQLite online backup (not a file copy while WAL is active; claim
+  2. Record `sha256sum "<store-db>"` of the original main file now, with
+     nothing holding it open (the original-file hash used by rollback).
+     Then prepare an owner-only destination **before** writing the backup,
+     because the backup contains receipt bodies and lease tokens: on POSIX,
+     `umask 077`, create `<evidence-dir>/<run-id>` with mode 0700, and
+     confirm the backup file ends up 0600; on Windows, create the directory
+     and use `icacls` to remove inherited access and grant only the operator
+     account before the backup is written. Verify the permissions, then take
+     an SQLite online backup (not a file copy while WAL is active; claim
      contract section 11):
      `sqlite3 "<store-db>" ".backup '<evidence-dir>/<run-id>/controller-pre-quarantine.db'"`
   3. Verify the backup read-only: re-run the section 4 script against the
-     backup and compare counts; record `sha256sum` of the backup.
+     backup and compare counts; record `sha256sum` of the backup separately
+     from the original-file hash in step 2. A SQLite backup is a new file and
+     can differ byte-wise from its source, so the two hashes are never
+     compared to each other.
   4. Move the original aside **with its sidecar files**, same filesystem:
      `mv "<store-db>" "<store-dir>/quarantine-<run-id>.db"`, and likewise
      `<store-db>-wal` and `<store-db>-shm` if present. Keep owner-only
@@ -212,10 +236,18 @@ session per store; do not delete a database that holds `active` leases or
   leases are no longer visible to the controller; clock high-water mark
   restarts on the new store (a backward clock step relative to the old store
   is not guarded across the move); an audit trail split across two files.
-- Rollback (**OPERATOR-RUN**): stop the controller; keep the new store as
-  `<store-dir>/rejected-<run-id>.db` (do not delete); move
-  `quarantine-<run-id>.db` and its sidecars back to `<store-db>`; run the
-  section 4 script and compare with the pre-quarantine output and hash. The
+- Rollback (**OPERATOR-RUN**): require every process holding the database
+  (controller, expiry worker, any tool) to stop and confirm with the host's
+  process/handle tooling. Then move the new store's main file **and** any
+  `<store-db>-wal` and `<store-db>-shm` sidecars together to matching
+  `<store-dir>/rejected-<run-id>.db`, `rejected-<run-id>.db-wal` and
+  `rejected-<run-id>.db-shm` names (do not delete them). Only after the new
+  store has no file left at the `<store-db>` names, move
+  `quarantine-<run-id>.db` and its sidecars back to `<store-db>`. A stray
+  new-store WAL left beside the restored original would be replayed into it
+  and return the new store's rows. Run the section 4 script and compare with
+  the pre-quarantine output; compare `sha256sum "<store-db>"` with the
+  original-file hash recorded in step 2 (never with the backup hash). The
   restored store is populated schema-1 again and is refused by current code,
   which is the original state. If the original file is damaged, restore from
   the online backup with `sqlite3 <backup> ".backup '<store-db>'"` to a path
@@ -231,10 +263,25 @@ session per store; do not delete a database that holds `active` leases or
   `reconcile` tasks. **This packet found neither in `oramasys`**: the controller
   module has no reconciliation tooling (contract section 12) and the pinned
   code cannot open a populated schema-1 store at all.
-- Steps (**OPERATOR-RUN**, outline only): stop writers; wait for lease expiry
-  (section 4 gives the maximum `expires_at`); decide each `reconcile` task by
+- Steps (**OPERATOR-RUN**, outline only): stop writers; take the
+  section 5.2 step 2 owner-only backup first; resolve expired leases (below);
+  decide each `reconcile` task by
   an operator reconciliation decision recorded in `<evidence-dir>`; confirm
-  by repeated section 4 runs that the counts are stable. Do not edit rows
+  by repeated section 4 runs that the counts are stable. Waiting alone does
+  not change stored state: a lease left `active` past its `expires_at` stays
+  `active` in the file until the controller's recovery path rewrites it.
+  That path is `ControllerStore.recover_expired(owner_id, epoch, limit=...,
+  owner_ttl=...)` in `store.py` (driven by `ExpiryWorker.sweep_once` in
+  `expiry.py`). It needs the live `expiry` maintenance ownership, then marks
+  each expired lease `expired` and moves the task to `pending` (`pure`) or
+  `reconcile` (`external`). The drain condition (no `active` leases) is
+  claimed only after that procedure has run to completion and section 4 shows
+  zero `active` leases. Because current code refuses to open a populated
+  schema-1 store, the procedure must be run by a schema-1-compatible binary
+  reviewed for this purpose; none is shipped here, so without one drain stops
+  at this step and the operator falls back to REFUSE or QUARANTINE. This also
+  means the "expiry worker stopped" precaution above applies to every other
+  process, not to the single reviewed recovery run. Do not edit rows
   with SQL. A direct UPDATE or DELETE bypasses the reviewed state machine and
   is not endorsed by this packet.
 - Evidence: stable section 4 outputs before and after, the reconciliation
