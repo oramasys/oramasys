@@ -429,9 +429,59 @@ Second run (corrected steps, same synthetic stores):
 | C | **Caught before any damage.** The listing showed the new store's `-wal` and `-shm` at the `<store-db>` names, so the rollback stopped before the quarantine files were moved back. The original stayed untouched in quarantine. |
 | D | **Caught before any damage**, as C, with only the `-wal` left. |
 
-Not rehearsed: Windows (`icacls`, handle checks, `mv` semantics on NTFS), a real
-host, a real store, a schema-1 writer still running during the move, and the
-DRAIN recovery run.
+Not rehearsed in the Linux run: Windows (rehearsed below), a real host, a real
+store, a schema-1 writer still running during the move, and the DRAIN recovery
+run.
+
+#### Windows rehearsal (2026-12-19)
+
+This closes the Windows item above for synthetic stores only. No real store was
+opened, copied or read, no real host is qualified, and no disposition is
+decided. Results are SHA-256 values and pass/fail lines only.
+
+| Item | Value |
+| --- | --- |
+| Packet revision rehearsed | this branch at `e268a11abc6c184f77ffb397810290ae5ca69507` (steps unchanged by this run) |
+| Environment | Windows 11, NTFS volume, Python 3.11.15, SQLite library 3.53.1 (via `sqlite3`); the `sqlite3` CLI is not installed, so the step 2 `.backup` was done with `sqlite3.Connection.backup`, which uses the same online-backup API |
+| Section 4 script, extracted verbatim from this file | sha256 `d599e2177ae4a25b1cf28c9ee26305c8883c750cec36419e8e6e10c43ab0eaf3` |
+| Rehearsal harness (not committed) | sha256 `23fdf65d23a5104b3aa6c69621a7c7d8179003baf82290685494489490939014` |
+
+Each scenario built a fresh synthetic populated schema-1 store (WAL mode, fake
+migration digest, so `digest_matches_pin=False` is expected, rows in the tables
+section 4 reads) in a new temporary directory. The new store was written by a
+child Python process that was killed without a checkpoint, so it kept a live
+`-wal` and `-shm`. Files were moved with PowerShell `Move-Item` and `os.replace`
+and listed as the steps say. The evidence directory was made owner-only with
+`icacls <dir> /inheritance:r /grant:r "<operator>:(OI)(CI)F"` and read back with
+`icacls`.
+
+| Scenario | Result |
+| --- | --- |
+| A: clean original, steps 1 to 6 and rollback as written | **Pass.** The `icacls` read-back showed exactly one entry (the operator, `(OI)(CI)(F)`), and the backup inherited owner-only access. Backup report equals the pre-quarantine report. Restored main file sha256 `1da4790104281e22afcda0ae21e33c4bc40c3900fef1d71a9c0b9888ff01f9d8` equals the step 4 hash before and after a section 4 run. Report equals the pre-quarantine report (4 task rows), integrity ok. Backup restore plus `icacls` (single operator entry): sha256 equals the backup hash. |
+| B: original with an un-checkpointed WAL from a killed writer | **Pass.** The step 2 backup folded the WAL in and removed the sidecars, so only the main file was moved. Step 4 hash taken after the backup, restored main sha256 `8a1a594dbb19523675ccf5334128fedd5c797fe990e65ef269b8a83a0b53196f`, matches. Report equals the pre-quarantine report (5 task rows including the WAL-only row), integrity ok. Backup restore hash equals the backup hash. |
+| C: wrong rollback, only the new store's main file moved | **Hazard reproduced.** The new store's `-wal` and `-shm` stayed at the `<store-db>` names, and the packet's directory listing check stops on them. For the demonstration the original was copied back anyway: its hash was still the step 4 value before any open, and the section 4 report then showed the new store's 3 task rows instead of the 4 legacy rows, so it differs from the pre-quarantine report. The section 4 open is read-only, and the main file hash was unchanged afterwards; a read-write open (which would write the mix in) was not tried on Windows. |
+| D: new store's `-wal` left behind at the `<store-db>` name | **Caught.** The listing check stops before the quarantine files are moved back, and the quarantined original stays byte-identical to its step 4 hash. |
+| E: directory name containing a space, `#` and `%20` | **Pass.** The section 4 URI built with `Path.resolve().as_uri()` opens the right file, and the whole of A (backup, move, rollback, restore) gave the same result as A (restored sha256 equals the step 4 hash). A first attempt of the harness's own check used a hand-built `file:` URI with the same directory and failed with "no such table", which is the failure the section 4 comment warns about. |
+
+Windows-specific observations:
+
+1. **"Stop every process" does hold in practice.** With a connection still open
+   on `<store-db>`, `Move-Item` failed with "The process cannot access the file
+   because it is being used by another process", and `os.replace` of the open
+   file raised `PermissionError` WinError 32. The file and its hash were
+   unchanged. `os.replace` onto an open target raised WinError 5, also with no
+   change. A killed writer process released its handles at once, and the move
+   then succeeded.
+2. **Section 4 leaves sidecars on Windows too.** A `mode=ro` run on a clean
+   WAL store with no sidecars left `-wal` and `-shm` behind, as on Linux.
+3. **No step needed correcting.** The `icacls` instruction is not wrong; the
+   form above is one concrete command that satisfies it.
+
+Still not rehearsed (Windows and elsewhere): a real host, a real store, a
+schema-1 writer still running during the move, antivirus or backup agents that
+hold a handle briefly, a read-write open of a wrongly restored store on Windows,
+the DRAIN recovery run, and `Move-Item` across volumes (the steps require the
+same filesystem).
 
 ## 6. Decision matrix
 
