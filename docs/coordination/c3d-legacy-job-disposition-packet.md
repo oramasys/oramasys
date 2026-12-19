@@ -272,9 +272,19 @@ session per store; do not delete a database that holds `active` leases or
   the restored file is no longer the original; the only clean source left is
   the online backup. The restored store is populated schema-1 again and is
   refused by current code, which is the original state.
-  If the original file is damaged, restore from the online backup to a path
-  that does not exist yet, with owner-only permissions, because the restored
-  file holds receipt bodies and lease tokens: on POSIX run
+  If the original file is damaged, or a hash or the section 4 report differed
+  above, the file now at `<store-db>` is not usable. Restore from the online
+  backup in this order (**OPERATOR-RUN**; every process holding the database
+  is still stopped). First move the damaged `<store-db>` **and** any
+  `<store-db>-wal` and `<store-db>-shm` together, on the same filesystem, to
+  matching `<store-dir>/damaged-<run-id>.db`, `damaged-<run-id>.db-wal` and
+  `damaged-<run-id>.db-shm` names (keep them, do not delete them). Then list
+  `<store-dir>` as above and confirm that none of the three `<store-db>` names
+  exists; do not restore while any is left, because a stray sidecar is
+  replayed into the restored file on the first open (rehearsed, section 5.5).
+  Only then restore to that path, which now does not exist, with owner-only
+  permissions, because the restored file holds receipt bodies and lease
+  tokens: on POSIX run
   `( umask 077; sqlite3 "<evidence-dir>/<run-id>/controller-pre-quarantine.db" ".backup '<store-db>'" )`
   and confirm the file is 0600; on Windows apply the same `icacls` steps as
   step 2 to the result and verify them. Then run the section 4 script and
@@ -318,12 +328,20 @@ session per store; do not delete a database that holds `active` leases or
 - Risks: a drained store is still populated (completed tasks, idempotency rows,
   audit rows remain) and is still refused by current code. Drain therefore ends
   in REFUSE, QUARANTINE, or a future MIGRATE.
-- Rollback: drain by waiting changes nothing in the file. If reconciliation
-  decisions were applied by some external means, restore the section 5.2 step 2
-  backup taken before drain started (take one first).
-  Restore command (**OPERATOR-RUN**; the controller is stopped and nothing
-  has `<store-db>` open; target a path that does not exist yet, so move a
-  damaged `<store-db>` and its sidecars aside first, as in section 5.2 step 4):
+- Rollback: drain by waiting changes nothing in the file. But the recovery
+  run (`recover_expired`) rewrites lease and task rows (and extends the
+  `expiry` maintenance ownership row), and external reconciliation decisions
+  change the store too. Whenever recovery **or** external reconciliation
+  changed the store, restore the section 5.2 step 2 owner-only backup taken
+  before drain started (take one first).
+  Restore (**OPERATOR-RUN**; the controller is stopped and nothing has
+  `<store-db>` open). First move the changed `<store-db>` **and** any
+  `<store-db>-wal` and `<store-db>-shm` together to matching
+  `<store-dir>/damaged-<run-id>.db`, `damaged-<run-id>.db-wal` and
+  `damaged-<run-id>.db-shm` names (keep them, do not delete them), then list
+  `<store-dir>` and confirm that none of the three `<store-db>` names exists
+  (as in section 5.2). Only then run the restore command, which needs a path
+  that does not exist yet:
   `( umask 077; sqlite3 "<evidence-dir>/<run-id>/controller-pre-quarantine.db" ".backup '<store-db>'" )`
   on POSIX, confirming the file is 0600 (on Windows apply the section 5.2
   step 2 `icacls` steps to the result), then re-run the section 4 script and
@@ -476,6 +494,10 @@ Windows-specific observations:
    WAL store with no sidecars left `-wal` and `-shm` behind, as on Linux.
 3. **No step needed correcting.** The `icacls` instruction is not wrong; the
    form above is one concrete command that satisfies it.
+
+The damaged-file move-aside before a backup restore (section 5.2) and the
+DRAIN rollback move-aside and absent-names check (section 5.3) were added after
+these rehearsals and were not part of them.
 
 Still not rehearsed (Windows and elsewhere): a real host, a real store, a
 schema-1 writer still running during the move, antivirus or backup agents that
