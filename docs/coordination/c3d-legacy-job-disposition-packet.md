@@ -322,6 +322,83 @@ session per store; do not delete a database that holds `active` leases or
   untouched until a future migration design is accepted. Any future migration
   design must ship its own tested rollback before it can be chosen.
 
+### 5.5 Rehearsal record: QUARANTINE and its rollback on throwaway stores (2026-12-19)
+
+This answers the review item "verify rollback, including sidecars". It is a
+rehearsal on synthetic stores only. No real store was opened, copied or
+read, and nothing here is real-host or Windows evidence. Results are given as
+SHA-256 values and pass/fail lines only; no store contents are recorded.
+
+| Item | Value |
+| --- | --- |
+| Packet revision rehearsed | this branch at `b1aa35859d7910c69f97972e5912e1fc7d2d349d` |
+| Controller code used | `src/` at the same commit (identical to `origin/main` `d620d1b0f32275cafbf949c9d96a5650aef37240`; this branch changes only this file) |
+| Environment | Linux container, Python 3.13.18, SQLite library and `sqlite3` CLI 3.45.1, POSIX permissions |
+| Section 4 script, extracted verbatim from this file | sha256 `bb6b00bf70d14152b7139f137bb6d56dc2c5113c1e31891906194dd3f2df99d5` |
+| Rehearsal harness (not committed; drives the steps below) | sha256 `eaa8650041a708110f18c8c510615070dad97ce871c16511bcb86065218fcd8e` |
+
+Each scenario built a fresh populated schema-1 store in a new 0700 temporary
+directory: migration 1 applied with its pinned digest, WAL mode, and
+synthetic rows in all six legacy tables (4 tasks including one `reconcile`,
+one `active` lease, one idempotency row, one unpublished outbox event, one
+audit row, one maintenance owner). It then ran section 4, steps 2 to 6 of
+section 5.2 with the commands as written (`sha256sum`, `sqlite3 ... ".backup ..."`,
+`mv` of main file and sidecars), started the controller code on the vacated
+path, used the new store (3 tasks declared) and killed that process before a
+checkpoint, so the new store had a live WAL. Then it ran the rollback. The
+throwaway directory was deleted after each scenario.
+
+| Scenario | What differed | Result |
+| --- | --- | --- |
+| A | Original closed cleanly; rollback as written (new store's main, `-wal`, `-shm` moved to `rejected-*` first) | **Pass.** Restored main file sha256 `56e0da2e8d445f6fa40fba152d829358bde99e4cd7f7ac5e8cb09bf62b1c463f` equals the step 2 hash, before and after opening. Section 4 report hash equals the pre-quarantine report (`8e4c913600683bd31a77e75036fdeb2a186a9906d6e911e352aede6914e178cd`). `PRAGMA integrity_check` ok. Current code refuses the restored store with "populated legacy store requires accepted cutover disposition". |
+| B | Original left with an un-checkpointed WAL from a killed writer; rollback as written | **Content passes, hash check fails.** Section 4 report after rollback equals the pre-quarantine report (`ece4145172c348acf3f0ec533d71c8190ce9c6cd03738619c251b50a72a7d9e6`), integrity ok, refused by current code. But the main file hash taken in step 2 (`e3ba06536f7dbba337dee3c1c5f01b43660ce276abb54c5cee2d5defc5b970aa`) does not match after rollback (`dff4c4cb506a1c8fd9096834d00d116373e49e08eac97fb67950179979878311`): the step 2 backup opens the original read-write, folds the WAL into the main file and removes the sidecars. |
+| C | Rollback done wrongly: new store's `-wal` and `-shm` left at the `<store-db>` names | **Fails, silently.** The restored original's main file still hashes to the step 2 value before any open, but the first open replays the new store's WAL pages into it. The result is a mix: the `tasks` table shows the new store's 3 rows in place of the 4 legacy rows, while the other legacy tables are unchanged. `PRAGMA integrity_check` still returns ok. The open writes the mix into the main file permanently (sha256 then `09f012ba95c15c99eacce5ab524220aa7b3f0fb74a66bab314677d667c4a0f65`). Section 4 report sha256 `f8efcc81a4dde6c3d6b10fb0accc2859ad0c210e340d0680c8d3466c192bd80d`, which differs from the pre-quarantine report. Only that report comparison and a hash taken after the open show the damage. |
+| D | As C, with only the new store's `-wal` left (no `-shm`) | **Fails the same way** (same mixed section 4 report as C, report sha256 `f8efcc81a4dde6c3d6b10fb0accc2859ad0c210e340d0680c8d3466c192bd80d`; main file sha256 after open `52c182b374f8337f120b613f9aa322c5ca2ebc352885bb80cdd6a660bc4f6548`). |
+
+Online backup restore (the damaged-original path in 5.2 and the DRAIN
+restore): `sqlite3 <backup> ".backup '<new path>'"` produced a file whose
+sha256 equals the backup's own hash (A: `f2b6909513de1fa806c10a06bd2292e782f418db9302f4584a2dd3196d0ccd59`, B:
+`0da6a550875e43c7179e93ffa514b0b6dde6e2324bb294ae481820ec531a09d1`) and whose section 4 report equals the pre-quarantine
+report.
+
+Steps that did not behave as written, with a proposed correction for the
+operator to accept or reject (the steps above are left unchanged):
+
+1. **Section 4 is read-only for content, not for files.** On a WAL-mode store
+   with no sidecars, the `mode=ro` open creates an empty `<store-db>-wal` and a
+   `<store-db>-shm` and leaves them behind (confirmed separately on a plain
+   WAL database). Every store the script touches, including the new store in
+   step 6 and the backup in step 3, therefore has sidecars afterwards even
+   after a clean shutdown. Proposed: say so in section 4, and in rollback treat
+   "no file left at the `<store-db>` names" as something to check with a
+   directory listing, not to assume.
+2. **The step 2 original-file hash is taken too early when the original has a
+   live WAL** (scenario B). Proposed: take the rollback reference hashes
+   immediately before the step 4 move, after the backup and the step 3 check,
+   and record one hash per file actually moved (main file, plus `-wal` and
+   `-shm` if present).
+3. **Rollback checks the hash after opening.** As written, rollback runs the
+   section 4 script and then compares the hash. In scenario C the hash before
+   any open still matched and only the open exposed (and made permanent) the
+   damage. Proposed: confirm by listing that no `-wal` or `-shm` file exists at
+   the `<store-db>` names before moving the quarantine files back, hash the
+   restored files before any open, then run section 4 and compare the report.
+   If the report differs, the restored file is no longer the original and the
+   only clean source is the online backup.
+4. **The backup-restore command does not set permissions.** The restored file
+   was created 0644 under a default umask, although it holds receipt bodies and
+   lease tokens. Proposed: run it under `umask 077` on POSIX (or apply the same
+   `icacls` steps as step 2 on Windows) and verify 0600.
+5. **The comparison target after a backup restore is the backup hash**, not
+   the original-file hash. Proposed: in the DRAIN rollback, replace "compare
+   ... `sha256sum` with the pre-drain record" with "compare `sha256sum` with
+   the backup hash recorded when the backup was taken", and add the same line
+   to the damaged-original path in 5.2.
+
+Not rehearsed: Windows (`icacls`, handle checks, `mv` semantics on NTFS), a real
+host, a real store, a schema-1 writer still running during the move, and the
+DRAIN recovery run.
+
 ## 6. Decision matrix
 
 | | Legacy rows kept | Controller usable on legacy store | New code needed | Reversible |
