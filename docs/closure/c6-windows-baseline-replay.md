@@ -231,3 +231,66 @@ SHA-256 of those bytes. A one-line Python check is
 replayable, because that argv does not exist. A new Tier 2 run with a captured
 argv is a fresh baseline with its own label and manifest. It may be compared
 with the November outcomes but never called a replay of them.
+
+## 6. 2026-12-16 interactive-user evidence (not qualification)
+
+These cells were run on 2026-12-16 (UTC) in the interactive operator logon
+context, under the section 5 archived-argv contract. Nothing here qualifies the
+host, changes a budget, or changes any earlier disposition. The raw outputs and
+the private manifests stay on the host. Both private evidence folders were
+verified file by file against their own `SHA256SUMS`: every listed file matched.
+
+**What this closes, for the interactive context only.** The review named two
+gaps in Tier 2: the archived command was missing, and the measured revision was
+inferred. Tier 2 now has an archived argv (below), and its receipt names the
+measured revision. The section 4 statement that Tier 2 for the 2026-12-16
+replay stays BLOCKED is unchanged: this is a fresh baseline with its own
+label, not a replay of the November cell, and it was run in a different
+context than the service-account run still owed.
+
+### Tier 2 import check (cell `tier2-import-check`)
+
+| Item | Value |
+| --- | --- |
+| Result | rc `0`, `all_ok` true, stderr empty |
+| Imports (all `ok`) | `phylax.revocation_publication`, `phylax.dispatch_retention`, `phylax.platform_fs`, `orama.graph.private_store`, `benchmark_revocation_availability` |
+| Isolated flag | true (launched with `-I`; roots added explicitly by the saved script) |
+| Oramasys tree | `97ee0d94013f259f6c2e1c558392fce67d91e022`, clean (an ancestor of this PR's head; later commits touch only a budget-proposal doc and a test file) |
+| Phylax tree | `2c11d15820532f43e588a732f7b2b6509551a1f2`, clean |
+| Python / SQLite | CPython 3.13.14 / SQLite 3.53.1 |
+| `argv_sha256` | `6d0ed6d6a2f817309e2d0a6f8c1b493612871c8e1d506aa78dcdc62ae4569b4d` (recomputed from the archived `orig_argv` by the section 5 rule; matches) |
+| Import-check script SHA-256 | `92662f399bc333dd368a3200c0aa4b469b50f0952962a9676c998749abafbb39` (matches the `script_sha256` in the argv record) |
+| Evidence `SHA256SUMS` SHA-256 | `c289a87fd4a86574ef06c1e2036da20ffc15ca09199805bd9712ffeaf0b9516a` |
+
+### Control A, interactive user (Tier 3 cell, not Tier 2)
+
+The cell label contains "tier2" only because the run folder followed the task
+name. It is a Tier 3 control A cell. Same trees, interpreter and runtime as
+above; non-elevated token at medium integrity; grant serving off. The host was
+not idle (other desktop processes ran) and was not controlled.
+
+| Item | Value |
+| --- | --- |
+| Attempt 1, `controlA-tier2` | rc `1`: launched with `-I`, `c6_runtime` not importable. Failed by design of that argv, kept unchanged, not evaluated. `argv_sha256` `77c17c74e7122dbdb4864e6655e2922583d28d81f7457e44ce7d48aced0adf9a` |
+| Attempt 2, `controlA-tier2-b` (evaluated) | rc `0`, no `-I`. `argv_sha256` `2ec8b8d0b1240dc7555e0f6d5942cbae07c28b419d63e23d07037707befee40d` |
+| Digest agreement | The launcher record, the recomputed value and the receipt `invocation.argv_sha256` are identical for attempt 2 |
+| Harness script SHA-256 (as checked out on the Windows host, CRLF line endings) | `df6e8f6b9e5fc8146ea7a748769877682bf9e58bc0a561a415c223c97fe89b48` |
+| Samples | 2,400 raw samples, all 2,400 ended `sent` |
+| Final errors | 0 of 2,400 (receipt upper 95% bound 0.125%, which assumes independent trials) |
+| First-try outcomes | 1 unavailable (`approval_verifier_unavailable`), recovered by retry; the cache transaction recorded one `SQLITE_BUSY` |
+| Scheduled p95 / p99 | 151.97 ms / 177.30 ms (nearest-rank, recomputed from the raw samples; matches the receipt) |
+| Send p95 | 150.42 ms (recomputed; matches the receipt) |
+| Checker | `scripts/c6_latency_budget.py --platform windows-native` on a copy of the receipt: rc `0`, `within_budget` true, `qualifies_run` false |
+| Evidence `SHA256SUMS` SHA-256 | `8400c66997c02de22bbd34f1a9e20022547629bbe356c158ff1ba79382652b44` |
+
+Scheduled p95 and send p95 are above the 150 ms targets by 1.97 ms and
+0.42 ms, inside the 200 ms ceiling, as in the section 4 allowance.
+
+### What remains open
+
+- The November 15 control A recorded 4 final errors in 2,400 sends, above the
+  0.1% final-error line. This run shows 0 of 2,400, in a different context
+  and as a single sample, so it neither replaces nor explains the November
+  figure. The November count must be re-measured in the service-account run.
+- Still open and unchanged: the service-account run, Control B, real-host
+  qualification, independent review, promotion and serving authorization.
