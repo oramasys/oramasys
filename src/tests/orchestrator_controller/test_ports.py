@@ -12,6 +12,8 @@ from orama.orchestrator_controller.ports import (
     CapabilityQuery,
     DenyAllCapabilityVerifier,
     DenyAllTransportVerifier,
+    RoundRecord,
+    RoundResolver,
 )
 from orama.orchestrator_controller.refusals import ClaimRefused
 from orama.orchestrator_controller.service import ControllerService
@@ -220,6 +222,102 @@ def test_ic28_projection_mismatch_precedes_capability(
     assert all(after[name] == before[name] for name in ALL_TABLES if name != "audit")
     assert len(after["audit"]) == before_audit_rows + 1
     assert after["audit"][-1][4] == "refused:envelope.projection_mismatch"
+
+
+# --- IC-28 round projection ------------------------------------------------------------------
+
+
+class RoundResolverDouble:
+    """A RoundResolver double returning a fixed sequence, with a call log."""
+
+    def __init__(self, records: object) -> None:
+        """Store the canonical records the resolver will return."""
+        self.records = records
+        self.calls: list[str] = []
+
+    def resolve(self, round_ref: str) -> object:
+        """Record the projection and return the configured canonical records."""
+        self.calls.append(round_ref)
+        return self.records
+
+
+class FailingRoundResolver:
+    """A RoundResolver double that fails closed."""
+
+    def resolve(self, round_ref: str) -> list[RoundRecord]:
+        """Refuse resolution with an internal error."""
+        raise RuntimeError("round resolver unavailable")
+
+
+def _round_service(store, clock, grants, resolver: RoundResolver) -> ControllerService:
+    """Compose a service with a RoundResolver injected."""
+    return ControllerService(
+        store, audience=AUDIENCE, clock=clock,
+        capability_verifier=grants, transport_verifier=TransportDouble(),
+        round_resolver=resolver,
+    )
+
+
+def test_ic28_round_projection_requires_a_resolver(store, clock, grants) -> None:
+    """IC-28: a round projection without a resolver refuses 400 before capability or lookup."""
+    before = table_snapshot(store, "tasks", "leases", "idempotency")
+    refusal = _refused(_service(store, clock, grants), raw(correlation_round_ref="round-1"))
+    assert (refusal.code, refusal.status) == ("round.resolver_absent", 400)
+    assert grants.calls == []
+    assert table_snapshot(store, "tasks", "leases", "idempotency") == before
+
+
+@pytest.mark.parametrize("records", [[], [RoundRecord("round-1"), RoundRecord("round-1")]])
+def test_ic28_round_projection_requires_exactly_one_canonical_record(
+    store, clock, grants, records,
+) -> None:
+    """IC-28: zero or many canonical round records refuse ``round.not_unique``."""
+    before = table_snapshot(store, "tasks", "leases", "idempotency")
+    resolver = RoundResolverDouble(records)
+    refusal = _refused(_round_service(store, clock, grants, resolver), raw(correlation_round_ref="round-1"))
+    assert (refusal.code, refusal.status) == ("round.not_unique", 400)
+    assert grants.calls == []
+    assert table_snapshot(store, "tasks", "leases", "idempotency") == before
+
+
+def test_ic28_round_projection_must_equal_canonical_id(store, clock, grants) -> None:
+    """IC-28: one canonical record whose id differs from the projection is a 400 mismatch."""
+    before = table_snapshot(store, "tasks", "leases", "idempotency")
+    resolver = RoundResolverDouble([RoundRecord("round-other")])
+    refusal = _refused(_round_service(store, clock, grants, resolver), raw(correlation_round_ref="round-1"))
+    assert (refusal.code, refusal.status) == ("envelope.projection_mismatch", 400)
+    assert grants.calls == []
+    assert table_snapshot(store, "tasks", "leases", "idempotency") == before
+
+
+def test_ic28_round_resolution_failure_fails_closed(store, clock, grants) -> None:
+    """IC-28: a resolver failure is a 400 refusal with no capability or store effect."""
+    before = table_snapshot(store, "tasks", "leases", "idempotency")
+    refusal = _refused(_round_service(store, clock, grants, FailingRoundResolver()),
+                      raw(correlation_round_ref="round-1"))
+    assert (refusal.code, refusal.status) == ("round.resolution_failed", 400)
+    assert grants.calls == []
+    assert table_snapshot(store, "tasks", "leases", "idempotency") == before
+
+
+def test_ic28_round_projection_is_optional_when_absent(store, clock, grants) -> None:
+    """IC-28: no round projection skips the resolver and still admits the claim."""
+    resolver = RoundResolverDouble([RoundRecord("round-1")])
+    receipt = _round_service(store, clock, grants, resolver).submit(raw(), transport=ATTESTED)
+    assert receipt.task_state == "claimed"
+    assert resolver.calls == []
+    assert len(store._read_all("leases")) == 1
+
+
+def test_ic28_round_projection_valid_passes_before_capability(store, clock, grants) -> None:
+    """IC-28: a unique matching canonical record admits the claim after resolution."""
+    resolver = RoundResolverDouble([RoundRecord("round-1")])
+    receipt = _round_service(store, clock, grants, resolver).submit(
+        raw(correlation_round_ref="round-1"), transport=ATTESTED
+    )
+    assert receipt.task_state == "claimed"
+    assert resolver.calls == ["round-1"]
+    assert len(store._read_all("leases")) == 1
 
 
 # --- revocation during a lease ---------------------------------------------------------------

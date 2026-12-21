@@ -11,6 +11,7 @@ the capability query deliberately carries no transport or topology data.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
@@ -80,6 +81,25 @@ class CapabilityVerifier(Protocol):
 
     def verify(self, query: CapabilityQuery) -> CapabilityDecision:
         """Return the capability decision; raising is treated as unverifiable."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class RoundRecord:
+    """A canonical round record owned outside the controller.
+
+    ``round_id`` is the canonical identifier that a request's ``correlation_round_ref``
+    must equal exactly; the controller never creates, mutates or resolves rounds itself.
+    """
+
+    round_id: str
+
+
+class RoundResolver(Protocol):
+    """Resolve a correlation round reference to its canonical round records."""
+
+    def resolve(self, round_ref: str) -> Sequence[RoundRecord]:
+        """Return every canonical record for ``round_ref``; raising is a 400 refusal."""
         ...
 
 

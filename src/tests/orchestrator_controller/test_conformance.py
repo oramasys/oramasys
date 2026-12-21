@@ -7,6 +7,10 @@ from __future__ import annotations
 
 import ast
 import json
+import os
+import pwd
+import sqlite3
+import stat
 import subprocess
 import sys
 import textwrap
@@ -18,6 +22,8 @@ from pathlib import Path
 import pytest
 
 import orama.orchestrator_controller as controller_package
+from orama.orchestrator_controller.application import ApplicationAdapter
+from orama.orchestrator_controller.envelope import ClaimRequest
 from orama.orchestrator_controller.outbox import OutboxPublisher
 from orama.orchestrator_controller.refusals import REFUSAL_STATUS, ClaimRefused
 from orama.orchestrator_controller.service import ControllerService
@@ -54,6 +60,18 @@ def _service(store: ControllerStore, clock: FakeClock, verifier: GrantTableVerif
     """Compose a service with an accepting transport double and ``verifier``."""
     return ControllerService(store, audience=AUDIENCE, clock=clock, capability_verifier=verifier,
                              transport_verifier=TransportDouble())
+
+
+@pytest.fixture
+def clock() -> FakeClock:
+    """A fresh controllable clock."""
+    return FakeClock()
+
+
+@pytest.fixture
+def grants() -> GrantTableVerifier:
+    """A grant table giving agent-a every operation on task-1 for an hour."""
+    return _grants("agent-a")
 
 
 def _body(principal: str, operation: str = "claim", **overrides) -> dict:
@@ -247,17 +265,325 @@ def test_ic1_only_the_store_and_migrations_write_sql() -> None:
     assert writers == {"store.py", "migrations.py"}
 
 
+SANCTIONED_ADAPTER = PACKAGE_DIR / "application.py"
+CONTROLLER_INFRASTRUCTURE = frozenset({
+    "__init__.py", "envelope.py", "refusals.py", "ports.py", "service.py", "store.py",
+    "expiry.py", "outbox.py", "migrations.py",
+})
+
+
 def test_ic27_no_other_application_module_uses_the_controller_store() -> None:
-    """IC-27: no other ``src/orama`` module imports the controller's store or expiry worker."""
+    """IC-27: only the sanctioned adapter composes the controller; no other module touches it."""
     orama_root = PACKAGE_DIR.parent
     offenders = []
     for path in orama_root.rglob("*.py"):
-        if PACKAGE_DIR in path.parents:
+        if path == SANCTIONED_ADAPTER:
+            continue
+        if path.parent == PACKAGE_DIR and path.name in CONTROLLER_INFRASTRUCTURE:
             continue
         found = {n for n in _imports(path) if n.startswith("orama.orchestrator_controller")}
         if found:
-            offenders.append((path.name, sorted(found)))
+            offenders.append((path.relative_to(orama_root).as_posix(), sorted(found)))
     assert offenders == []
+
+
+def test_ic27_application_adapter_has_no_store_sqlite_or_write_path() -> None:
+    """IC-27: the adapter imports no store/SQLite/outbox/expiry and issues no writes."""
+    path = SANCTIONED_ADAPTER
+    assert path.is_file()
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    imported_modules: set[str] = set()
+    imported_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.update(alias.name for alias in node.names)
+            imported_names.update(alias.asname or alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                imported_modules.add(node.module)
+            imported_names.update(alias.asname or alias.name for alias in node.names)
+    forbidden_modules = {
+        "sqlite3",
+        "orama.orchestrator_controller.store",
+        "orama.orchestrator_controller.outbox",
+        "orama.orchestrator_controller.expiry",
+    }
+    assert not (forbidden_modules & imported_modules)
+    assert not {"ControllerStore", "OutboxPublisher", "ExpiryWorker"} & imported_names
+    write_attributes = {"execute", "executemany", "executescript", "_db", "_connection"}
+    writers: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            head = node.value.lstrip().upper()
+            if head.startswith(("INSERT ", "UPDATE ", "DELETE ", "CREATE ", "ALTER ", "DROP ")):
+                writers.add(node.value)
+        if isinstance(node, ast.Attribute) and node.attr in write_attributes:
+            writers.add(node.attr)
+    assert writers == set()
+
+
+class ReadOnlyTaskModel:
+    """A read-only facade exposing task snapshots and no controller writes."""
+
+    def __init__(self, store: ControllerStore) -> None:
+        """Keep the store private behind the read-only ``task`` method."""
+        self._store = store
+
+    def task(self, task_id: str):
+        """Return the read-only snapshot for ``task_id`` or ``None``."""
+        return self._store.task(task_id)
+
+
+def test_ic27_application_adapter_submits_through_service_and_renders_read_only(
+    tmp_path, clock, grants,
+) -> None:
+    """IC-27: the adapter submits through ControllerService and renders without writing."""
+    store = open_store(tmp_path, clock)
+    declare(store)
+    submissions: list[dict] = []
+
+    class SpyService:
+        """Record submissions while delegating to the real service."""
+
+        def __init__(self, inner: ControllerService) -> None:
+            self._inner = inner
+
+        def submit(self, body, *, transport):
+            """Delegate one submission and record the declaration."""
+            submissions.append(body)
+            return self._inner.submit(body, transport=transport)
+
+    adapter = ApplicationAdapter(SpyService(_service(store, clock, grants)), ReadOnlyTaskModel(store))
+    receipt = adapter.submit_job(_body("agent-a"), transport=ATTESTED)
+    assert receipt.task_state == "claimed"
+    assert len(submissions) == 1
+
+    view = adapter.render_view("task-1")
+    assert view is not None
+    assert (view.task_id, view.state, view.version) == ("task-1", "claimed", 2)
+    assert adapter.render_view("missing") is None
+
+    before = table_snapshot(store, "tasks", "leases", "idempotency", "audit", "outbox")
+    adapter.render_view("task-1")
+    assert table_snapshot(store, "tasks", "leases", "idempotency", "audit", "outbox") == before
+    assert len(submissions) == 1
+
+
+def test_ic27_application_adapter_accepts_a_parsed_request(tmp_path, clock, grants) -> None:
+    """IC-27: a parsed ClaimRequest can be submitted through the adapter without leakage."""
+    store = open_store(tmp_path, clock)
+    declare(store)
+    adapter = ApplicationAdapter(_service(store, clock, grants), ReadOnlyTaskModel(store))
+    receipt = adapter.submit_job(ClaimRequest.from_mapping(_body("agent-a")), ATTESTED)
+    assert receipt.task_state == "claimed"
+    assert adapter.render_view("task-1") is not None
+
+
+def test_ic27_application_adapter_read_facade_has_no_write_path(tmp_path, clock, grants) -> None:
+    """IC-27: the read facade exposes no mutation and rendering does not submit."""
+    store = open_store(tmp_path, clock)
+    declare(store)
+    facade = ReadOnlyTaskModel(store)
+    adapter = ApplicationAdapter(_service(store, clock, grants), facade)
+    assert not any(
+        name in dir(facade)
+        for name in {"apply_admitted", "declare_task", "record_refusal", "mark_published",
+                     "record_delivery_attempt", "acquire_maintenance", "recover_expired"}
+    )
+    adapter.submit_job(_body("agent-a"), transport=ATTESTED)
+    before = table_snapshot(store, "tasks", "leases", "idempotency", "audit", "outbox")
+    adapter.render_view("task-1")
+    assert table_snapshot(store, "tasks", "leases", "idempotency", "audit", "outbox") == before
+
+
+# --- IC-1 sole-writer OS permission isolation ------------------------------------------------
+
+
+_SOLE_WRITER_CONTROLLER = textwrap.dedent(
+    """
+    import json, sys, time
+    from datetime import UTC, datetime, timedelta
+    from pathlib import Path
+
+    from orama.orchestrator_controller.ports import (
+        CapabilityDecision,
+        CapabilityQuery,
+        TransportAttestation,
+        TransportDecision,
+    )
+    from orama.orchestrator_controller.service import ControllerService
+    from orama.orchestrator_controller.store import ControllerStore
+
+    db, ready, receipt_path, go = sys.argv[1:5]
+    now = lambda: datetime.now(UTC)
+
+
+    class Grants:
+        def verify(self, query: CapabilityQuery) -> CapabilityDecision:
+            return CapabilityDecision(
+                allowed=True,
+                principal_id=query.principal_id,
+                operations=frozenset({"claim"}),
+                task_ids=frozenset({query.task_id}),
+                audience=query.audience,
+                expires_at=now() + timedelta(hours=1),
+            )
+
+
+    class Transport:
+        def verify(self, attestation: TransportAttestation) -> TransportDecision:
+            return TransportDecision(verified=True)
+
+
+    store = ControllerStore(db, clock=now, lease_ttl=timedelta(minutes=10))
+    store.declare_task(
+        "task-1",
+        source_ref="refs/heads/reviewed",
+        expected_base_sha="0123456789abcdef0123456789abcdef01234567",
+        payload_digest="f" * 64,
+    )
+    service = ControllerService(
+        store, audience="audience-1", clock=now,
+        capability_verifier=Grants(), transport_verifier=Transport(),
+    )
+    body = {
+        "schema_version": "1",
+        "operation": "claim",
+        "task_id": "task-1",
+        "principal": "agent-a",
+        "idempotency_key": "claim-a",
+        "expected_task_version": 1,
+        "source_ref": "refs/heads/reviewed",
+        "expected_base_sha": "0123456789abcdef0123456789abcdef01234567",
+        "capability_proof": "proof-a",
+    }
+    receipt = service.submit(body, transport=TransportAttestation("channel"))
+    Path(receipt_path).write_text(json.dumps({"task_state": receipt.task_state, "lease_id": receipt.lease_id}))
+    Path(ready).touch()
+    while not Path(go).exists():
+        time.sleep(0.01)
+    store.close()
+    """
+)
+
+
+_COMPETING_WRITER = textwrap.dedent(
+    """
+    import json, sqlite3, sys
+
+
+    db = sys.argv[1]
+    try:
+        con = sqlite3.connect(db, timeout=2)
+        con.execute(
+            "INSERT INTO tasks (task_id, state, version, source_ref, expected_base_sha,"
+            " payload_digest, effect_class, created_at, updated_at)"
+            " VALUES ('evil-direct', 'pending', 1, 'refs/heads/reviewed',"
+            " '0123456789abcdef0123456789abcdef01234567',"
+            " 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',"
+            " 'pure', 0, 0)"
+        )
+        con.commit()
+        print(json.dumps({"ok": True}))
+    except sqlite3.OperationalError as error:
+        print(json.dumps({"ok": False, "error": str(error)}))
+    """
+)
+
+
+def _nobody_prefix() -> list[str]:
+    """Return the command prefix that runs a child as nobody, skipping when unavailable."""
+    if os.geteuid() == 0:
+        pytest.skip("sole-writer isolation skips when the test itself runs as root")
+    try:
+        pwd.getpwnam("nobody")
+    except KeyError:
+        pytest.skip("nobody account is unavailable")
+    probe = subprocess.run(["sudo", "-n", "-u", "nobody", "true"], capture_output=True)
+    if probe.returncode != 0:
+        pytest.skip("cannot drop to nobody without passwordless sudo")
+    return ["sudo", "-n", "-u", "nobody"]
+
+
+def _run_as_nobody(code: str, *args: str) -> subprocess.CompletedProcess:
+    """Run ``code`` as nobody through passwordless sudo."""
+    return subprocess.run(
+        [*_nobody_prefix(), sys.executable, "-c", code, *args],
+        capture_output=True, text=True, timeout=30,
+    )
+
+
+def test_ic1_controller_store_is_private_mode_0600_in_0700_dir(tmp_path) -> None:
+    """IC-1: the controller creates its database 0600 inside a 0700 directory."""
+    store = open_store(tmp_path, FakeClock())
+    database = tmp_path / "state" / "controller.db"
+    assert stat.S_IMODE(database.stat().st_mode) == 0o600
+    assert stat.S_IMODE(database.parent.stat().st_mode) == 0o700
+    store.close()
+
+
+def test_ic1_sole_writer_cross_principal_write_is_denied(tmp_path) -> None:
+    """IC-1: nobody cannot write a controller-owned 0600 claim table while the controller holds it open.
+
+    The competing process always runs as nobody. This proves OS file-permission isolation
+    between the controller and that principal, not that every same-user process is
+    prevented. The test skips when the test itself runs as root, when nobody is unavailable,
+    or when the harness cannot drop privileges without passwordless sudo.
+    """
+    _nobody_prefix()
+    original_mode = stat.S_IMODE(tmp_path.stat().st_mode)
+    os.chmod(tmp_path, 0o711)
+    try:
+        open_dir = tmp_path / "open"
+        open_store = ControllerStore(open_dir / "controller.db", clock=FakeClock(), lease_ttl=timedelta(seconds=30))
+        declare(open_store)
+        open_store.close()
+        os.chmod(open_dir, 0o777)
+        os.chmod(open_dir / "controller.db", 0o666)
+        open_write = _run_as_nobody(_COMPETING_WRITER, str(open_dir / "controller.db"))
+        assert open_write.returncode == 0, open_write.stderr
+        assert json.loads(open_write.stdout)["ok"] is True
+
+        base = tmp_path / "restricted"
+        controller_db = base / "controller.db"
+        ready = base / "ready"
+        receipt_path = base / "receipt.json"
+        go = base / "go"
+        controller = subprocess.Popen(
+            [sys.executable, "-c", _SOLE_WRITER_CONTROLLER,
+             str(controller_db), str(ready), str(receipt_path), str(go)],
+            cwd=REPO_ROOT, env={"PYTHONPATH": str(REPO_ROOT / "src")},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists(), controller.stderr.read()
+            assert receipt_path.exists(), controller.stderr.read()
+            assert json.loads(receipt_path.read_text())["task_state"] == "claimed"
+            assert stat.S_IMODE(controller_db.stat().st_mode) == 0o600
+            os.chmod(base, 0o711)
+
+            denied = _run_as_nobody(_COMPETING_WRITER, str(controller_db))
+            assert denied.returncode == 0, denied.stderr
+            refused = json.loads(denied.stdout)
+            assert refused["ok"] is False
+            assert ("OperationalError" in refused["error"] or "unable to open" in refused["error"]
+                    or "readonly" in refused["error"])
+
+            con = sqlite3.connect(f"file:{controller_db}?mode=ro", uri=True)
+            try:
+                assert con.execute("SELECT state FROM tasks WHERE task_id = 'task-1'").fetchone() == ("claimed",)
+                assert {row[0] for row in con.execute("SELECT task_id FROM tasks")} == {"task-1"}
+                assert con.execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 1
+            finally:
+                con.close()
+        finally:
+            go.touch()
+            assert controller.wait(timeout=30) == 0, controller.stderr.read()
+    finally:
+        os.chmod(tmp_path, original_mode)
 
 
 # --- IC-2: observations never mutate ---------------------------------------------------------

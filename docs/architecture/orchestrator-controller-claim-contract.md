@@ -110,6 +110,7 @@ The claim kind panel is the doc 68 §4.2 request. Unknown fields are refused
 | `failure_class` | `worker_error`, `source_mismatch`, `abandoned`, `timeout`; `fail` only |
 | `lineage` | optional; keys `on_behalf_of`, `prior_agent`, `prior_agent_status`, `takeover`, `superseded_ref` |
 | `correlation_task_id`, `actor_principal_id` | optional projections; exact equality with `task_id` / `principal` |
+| `correlation_round_ref` | optional round projection; when present, the injected RoundResolver must return exactly one canonical record whose `round_id` equals it, else `400` (`round.resolver_absent`, `round.not_unique`, `round.resolution_failed`, or `envelope.projection_mismatch`) |
 
 **Claim-scope idempotency (IC-12, IC-13).** The key is
 `(principal_id, operation, idempotency_key)`. The request digest is SHA-256 over
@@ -181,6 +182,11 @@ Every request passes, in this order, before any task or idempotency row is read:
 4. the store transaction (idempotency, task, lease, version) → `404`/`409` or a receipt.
 
 Default ports deny everything. A port that raises is treated as a denial.
+
+Round projections (IC-28) are resolved through the injected RoundResolver before
+capability or state lookup. A missing resolver, zero or many canonical records, a
+resolver failure, or a canonical id that differs from the projection refuses `400`
+without calling capability or mutating the store.
 
 **2026-11-06 operator-confirmed timing rule (CL-1).** The controller samples
 an aware clock again after capability verification and propagates the verified
@@ -288,8 +294,8 @@ Tests live under `src/tests/orchestrator_controller/`.
 | IC-24 | Covered: vocabulary in §7; no generic success. | `test_ports.py`, `test_store.py` |
 | IC-25 | Covered: denials audited without proof material. | `test_ports.py::test_ic25_*` |
 | IC-26 | Covered: import scan allows stdlib, this package and `orama.graph.private_store` only; no PT, Phylax or Telos imports. | `test_conformance.py::test_ic26_*` |
-| IC-27 | Partial: no other `src/orama` module touches the claim tables; application composition is not built yet. | `test_conformance.py::test_ic27_*` |
-| IC-28 | Partial: task and principal projections reject before capability lookup; round projections do not occur on claims. | `test_envelope.py`, `test_ports.py` |
+| IC-27 | Covered: the sanctioned application adapter composes through ControllerService and renders read-only views; no other module touches the store; the adapter imports no store/SQLite/outbox/expiry and issues no writes. | `test_conformance.py::test_ic27_*` |
+| IC-28 | Covered: task and principal projections reject before capability lookup; a round projection requires a resolver, exactly one canonical record, and an exact id match before capability or state lookup. | `test_ports.py::test_ic28_round_*`, `test_conformance.py::test_ic27_*` |
 | IC-29 | Not in this slice: the common header is not accepted until Core's header validator exists; the envelope refuses it, so it cannot alter §4.2 semantics. | `test_envelope.py::test_header_not_accepted_*` |
 
 ### Doc 68 §10 acceptance mapping

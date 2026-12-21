@@ -2,7 +2,8 @@
 
 Order is fixed and every step precedes any task or idempotency lookup (IC-3, IC-4, IC-28):
 
-1. strict envelope validation and projection equality (``400``);
+1. strict envelope validation and projection equality (``400``), including round
+   resolution through the injected RoundResolver (IC-28);
 2. the Telos transport port (``401 transport.unverified``);
 3. the Phylax capability port, after which the controller re-checks the decision's
    principal, operation, task scope, audience, revocation and expiry (``401``/``403``);
@@ -30,6 +31,7 @@ from orama.orchestrator_controller.ports import (
     CapabilityVerifier,
     DenyAllCapabilityVerifier,
     DenyAllTransportVerifier,
+    RoundResolver,
     TransportAttestation,
     TransportDecision,
     TransportVerifier,
@@ -49,12 +51,15 @@ class ControllerService:
         clock: Clock,
         capability_verifier: CapabilityVerifier | None = None,
         transport_verifier: TransportVerifier | None = None,
+        round_resolver: RoundResolver | None = None,
         max_admission_age: timedelta | None = None,
     ) -> None:
         """Compose the service; missing ports default to deny-all adapters.
 
         ``audience`` is this controller's opaque identity that every capability must name.
-        ``clock`` is the time used to re-check capability expiry.
+        ``clock`` is the time used to re-check capability expiry. ``round_resolver`` is
+        required whenever a request carries ``correlation_round_ref`` and refuses 400 when
+        it is absent (IC-28).
         """
         if max_admission_age is not None and (not isinstance(max_admission_age, timedelta) or max_admission_age <= timedelta(0)):
             raise ValueError("max_admission_age must be positive")
@@ -64,6 +69,7 @@ class ControllerService:
         self._clock = clock
         self._capability = capability_verifier or DenyAllCapabilityVerifier()
         self._transport = transport_verifier or DenyAllTransportVerifier()
+        self._round_resolver = round_resolver
 
     def submit(
         self,
@@ -85,12 +91,39 @@ class ControllerService:
             request = ClaimRequest.from_mapping(
                 body, header=header, header_validator=header_validator
             )
+            self._check_round_projection(request)
             self._check_transport(transport)
             admission = self._check_capability(request)
             return self._store.apply_admitted(request, admission)
         except ClaimRefused as refusal:
             self._store.record_refusal(operation, principal_hint, refusal.code)
             raise
+
+    def _check_round_projection(self, request: ClaimRequest) -> None:
+        """Resolve a round projection before capability or state lookup (IC-28)."""
+        if request.correlation_round_ref is None:
+            return
+        if self._round_resolver is None:
+            raise ClaimRefused("round.resolver_absent")
+        try:
+            records = self._round_resolver.resolve(request.correlation_round_ref)
+        except ClaimRefused:
+            raise
+        except Exception as error:
+            raise ClaimRefused("round.resolution_failed") from error
+        if isinstance(records, (list, tuple)):
+            candidates = tuple(records)
+        elif records is None or hasattr(records, "round_id"):
+            candidates = () if records is None else (records,)
+        else:
+            try:
+                candidates = tuple(records)
+            except TypeError as error:
+                raise ClaimRefused("round.resolution_failed") from error
+        if len(candidates) != 1:
+            raise ClaimRefused("round.not_unique")
+        if getattr(candidates[0], "round_id", None) != request.correlation_round_ref:
+            raise ClaimRefused("envelope.projection_mismatch")
 
     def _check_transport(self, attestation: TransportAttestation | None) -> None:
         """Require a transport attestation the Telos port verifies."""

@@ -2,7 +2,9 @@
 
 Parsing is strict: required fields have no default, unknown fields are refused and every
 value is validated before the controller looks anything up. Projections (IC-28) must equal
-their canonical values exactly and are checked here, before capability or state lookup.
+their canonical values exactly and are checked here, before capability or state lookup. The
+round projection is resolved through an injected RoundResolver in the service before any
+capability or state lookup.
 
 The request digest is SHA-256 over canonical JSON of the covered fields. It excludes the
 capability proof (rotating credential material, never stored) and the projections (equal by
@@ -16,7 +18,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import Literal, Protocol
+from typing import Literal, Protocol, cast
 
 from orama.orchestrator_controller.refusals import ClaimRefused
 
@@ -68,6 +70,7 @@ _OPTIONAL = (
     "lineage",
     "correlation_task_id",
     "actor_principal_id",
+    "correlation_round_ref",
 )
 _ALLOWED = frozenset(_REQUIRED + _OPTIONAL)
 
@@ -187,6 +190,7 @@ class ClaimRequest:
     failure_class: str | None = None
     lineage: tuple[tuple[str, str | bool], ...] | None = None
     claim_header: Mapping[str, object] | None = field(default=None, repr=False, compare=False)
+    correlation_round_ref: str | None = None
 
     @classmethod
     def from_mapping(
@@ -198,8 +202,10 @@ class ClaimRequest:
     ) -> ClaimRequest:
         """Validate a raw request body; refuse ``400`` for any structural defect.
 
-        Projection mismatches (IC-28) refuse with ``envelope.projection_mismatch``; every
-        other defect refuses with ``envelope.invalid``. When ``header`` is supplied, the
+        Task/principal projection mismatches (IC-28) refuse with
+        ``envelope.projection_mismatch``; every other defect refuses with
+        ``envelope.invalid``. The round projection is resolved by the injected RoundResolver in
+        the service before capability or state lookup. When ``header`` is supplied, the
         injected ``header_validator`` must validate it against the canonical task/principal;
         the validated immutable header is attached as evidence and excluded from the digest.
         A header without a validator fails closed with ``header.missing_validator``.
@@ -269,7 +275,7 @@ class ClaimRequest:
         proof = body.get("capability_proof")
         if proof is not None and (not isinstance(proof, str) or not proof):
             raise ValueError("capability_proof must be a non-empty string when present")
-        for projection in ("correlation_task_id", "actor_principal_id"):
+        for projection in ("correlation_task_id", "actor_principal_id", "correlation_round_ref"):
             if projection in body:
                 validate_opaque_id(body[projection], projection)
         lease_id = body.get("lease_id")
@@ -306,6 +312,7 @@ class ClaimRequest:
             result_digest=result_digest,  # type: ignore[arg-type]
             failure_class=failure_class,  # type: ignore[arg-type]
             lineage=_lineage(body.get("lineage")),
+            correlation_round_ref=cast(str | None, body.get("correlation_round_ref")),
         )
 
     def lineage_dict(self) -> dict[str, str | bool] | None:
