@@ -6,7 +6,8 @@ their canonical values exactly and are checked here, before capability or state 
 
 The request digest is SHA-256 over canonical JSON of the covered fields. It excludes the
 capability proof (rotating credential material, never stored) and the projections (equal by
-construction); it covers the lease token only through the token's own SHA-256.
+construction); it covers the lease token only through the token's own SHA-256. An opt-in
+validated Doc 69 claim header is evidence only and is excluded from the digest.
 """
 from __future__ import annotations
 
@@ -14,8 +15,8 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
-from typing import Literal
+from dataclasses import dataclass, field, replace
+from typing import Literal, Protocol
 
 from orama.orchestrator_controller.refusals import ClaimRefused
 
@@ -69,6 +70,20 @@ _OPTIONAL = (
     "actor_principal_id",
 )
 _ALLOWED = frozenset(_REQUIRED + _OPTIONAL)
+
+
+class HeaderValidator(Protocol):
+    """Callable validating an opt-in Doc 69 header against canonical claim projections."""
+
+    def __call__(
+        self,
+        header: Mapping[str, object],
+        *,
+        task_id: str,
+        principal_id: str,
+    ) -> Mapping[str, object]:
+        """Return a validated immutable header; raise or refuse when invalid."""
+        ...
 
 
 def contains_topology(text: str) -> bool:
@@ -152,7 +167,9 @@ class ClaimRequest:
     """One validated, immutable controller mutation request.
 
     ``capability_proof`` and ``lease_token`` are excluded from ``repr`` so they cannot reach
-    logs through formatting. Construct instances through ``from_mapping``.
+    logs through formatting. An optional ``claim_header`` carries validated Doc 69 evidence;
+    it is excluded from the request digest and from equality. Construct instances through
+    ``from_mapping``.
     """
 
     schema_version: str
@@ -169,14 +186,39 @@ class ClaimRequest:
     result_digest: str | None = None
     failure_class: str | None = None
     lineage: tuple[tuple[str, str | bool], ...] | None = None
+    claim_header: Mapping[str, object] | None = field(default=None, repr=False, compare=False)
 
     @classmethod
-    def from_mapping(cls, body: Mapping[str, object]) -> ClaimRequest:
+    def from_mapping(
+        cls,
+        body: Mapping[str, object],
+        *,
+        header: Mapping[str, object] | None = None,
+        header_validator: HeaderValidator | None = None,
+    ) -> ClaimRequest:
         """Validate a raw request body; refuse ``400`` for any structural defect.
 
         Projection mismatches (IC-28) refuse with ``envelope.projection_mismatch``; every
-        other defect refuses with ``envelope.invalid``. Nothing is looked up here.
+        other defect refuses with ``envelope.invalid``. When ``header`` is supplied, the
+        injected ``header_validator`` must validate it against the canonical task/principal;
+        the validated immutable header is attached as evidence and excluded from the digest.
+        A header without a validator fails closed with ``header.missing_validator``.
+        Nothing is looked up here.
         """
+        if header is not None and header_validator is None:
+            raise ClaimRefused("header.missing_validator")
+        parsed = cls._parse_checked(body)
+        if header is None:
+            return parsed
+        assert header_validator is not None
+        if not isinstance(header, Mapping):
+            raise ClaimRefused("header.invalid")
+        validated = cls._validate_header(header, header_validator, parsed.task_id, parsed.principal)
+        return replace(parsed, claim_header=validated)
+
+    @classmethod
+    def _parse_checked(cls, body: Mapping[str, object]) -> ClaimRequest:
+        """Parse and enforce projection equality; refuse ``400`` on any defect."""
         try:
             parsed = cls._parse(body)
         except ValueError as error:
@@ -188,6 +230,22 @@ class ClaimRequest:
             if projection in body and body[projection] != canonical:
                 raise ClaimRefused("envelope.projection_mismatch")
         return parsed
+
+    @staticmethod
+    def _validate_header(
+        header: Mapping[str, object],
+        validator: HeaderValidator,
+        task_id: str,
+        principal_id: str,
+    ) -> Mapping[str, object]:
+        """Run the injected validator and require an immutable validated mapping."""
+        try:
+            validated = validator(header, task_id=task_id, principal_id=principal_id)
+        except Exception as error:  # noqa: BLE001 - a failing validator is a denial, not a 500
+            raise ClaimRefused("header.invalid") from error
+        if not isinstance(validated, Mapping) or isinstance(validated, dict):
+            raise ClaimRefused("header.invalid")
+        return validated
 
     @classmethod
     def _parse(cls, body: Mapping[str, object]) -> ClaimRequest:

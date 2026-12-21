@@ -11,6 +11,8 @@ from types import MappingProxyType
 REFUSAL_STATUS: Mapping[str, int] = MappingProxyType({
     "envelope.invalid": 400,
     "envelope.projection_mismatch": 400,
+    "header.missing_validator": 400,
+    "header.invalid": 400,
     "transport.unverified": 401,
     "capability.missing": 401,
     "capability.invalid": 401,

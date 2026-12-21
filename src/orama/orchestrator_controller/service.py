@@ -18,7 +18,12 @@ import time
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 
-from orama.orchestrator_controller.envelope import ClaimRequest, OPERATIONS, validate_opaque_id
+from orama.orchestrator_controller.envelope import (
+    ClaimRequest,
+    HeaderValidator,
+    OPERATIONS,
+    validate_opaque_id,
+)
 from orama.orchestrator_controller.ports import (
     CapabilityDecision,
     CapabilityQuery,
@@ -60,11 +65,26 @@ class ControllerService:
         self._capability = capability_verifier or DenyAllCapabilityVerifier()
         self._transport = transport_verifier or DenyAllTransportVerifier()
 
-    def submit(self, body: Mapping[str, object], *, transport: TransportAttestation | None) -> ClaimReceipt:
-        """Admit and apply one request, returning its receipt or raising ``ClaimRefused``."""
+    def submit(
+        self,
+        body: Mapping[str, object],
+        *,
+        transport: TransportAttestation | None,
+        header: Mapping[str, object] | None = None,
+        header_validator: HeaderValidator | None = None,
+    ) -> ClaimReceipt:
+        """Admit and apply one request, returning its receipt or raising ``ClaimRefused``.
+
+        An optional header is validated by the injected callable before transport,
+        capability or state lookup; a header without a validator, or an invalid header,
+        refuses ``400`` before the capability port. Omitting both preserves the
+        Doc 68-only behavior.
+        """
         operation, principal_hint = _hints(body)
         try:
-            request = ClaimRequest.from_mapping(body)
+            request = ClaimRequest.from_mapping(
+                body, header=header, header_validator=header_validator
+            )
             self._check_transport(transport)
             admission = self._check_capability(request)
             return self._store.apply_admitted(request, admission)

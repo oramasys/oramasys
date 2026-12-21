@@ -1,12 +1,19 @@
 """C2a: the claim request envelope (doc 68 section 4.2, IC-7/IC-8 partial, IC-28, IC-29)."""
 from __future__ import annotations
 
+from collections.abc import Mapping
+from datetime import timedelta
+from pathlib import Path
+from types import MappingProxyType
+
 import pytest
 
 from orama.orchestrator_controller.envelope import ClaimRequest
 from orama.orchestrator_controller.refusals import ClaimRefused
+from orama.orchestrator_controller.service import ControllerService
 
-from .support import DROP, raw, request
+from .doubles import ATTESTED, AUDIENCE, Grant, GrantTableVerifier, TransportDouble
+from .support import DROP, FakeClock, START, declare, open_store, raw, request, table_snapshot
 
 REQUIRED = (
     "schema_version",
@@ -43,15 +50,123 @@ def test_required_field_has_no_default(name: str) -> None:
     assert (refusal.code, refusal.status) == ("envelope.invalid", 400)
 
 
-@pytest.mark.parametrize("extra", ["availability", "header", "heartbeat", "lease_expires_at"])
+@pytest.mark.parametrize("extra", ["availability", "heartbeat", "lease_expires_at"])
 def test_unknown_fields_are_forbidden(extra: str) -> None:
-    """IC-8 (claim panel): unknown fields are refused rather than ignored."""
+    """IC-8 (claim panel): unknown claim fields are refused rather than ignored."""
     assert _refused(raw(**{extra: "x"})).code == "envelope.invalid"
 
 
-def test_header_not_accepted_until_core_validator_exists() -> None:
-    """IC-29 is out of slice: a common header cannot reach claim semantics at all."""
-    assert _refused(raw(header={"envelope_kind": "claim"})).status == 400
+def test_header_field_in_body_without_opt_in_is_unknown() -> None:
+    """IC-29: an embedded header stays unknown unless the caller opts in via the header kwarg."""
+    assert _refused(raw(header={"envelope_kind": "claim"})).code == "envelope.invalid"
+
+
+def _refused_with_header(body: dict, header: object, validator: object) -> ClaimRefused:
+    """Parse ``body`` with an explicit header/validator pair expecting a refusal."""
+    with pytest.raises(ClaimRefused) as caught:
+        ClaimRequest.from_mapping(body, header=header, header_validator=validator)  # type: ignore[arg-type]
+    return caught.value
+
+
+def _stub_header(task_id: str, principal: str, envelope_id: str) -> dict[str, object]:
+    """Build a syntactically complete header for the controller stub validator."""
+    return {
+        "envelope_id": envelope_id,
+        "envelope_schema_version": "1",
+        "envelope_kind": "claim",
+        "created_at": "2026-11-06T00:00:00Z",
+        "expires_at": "2027-01-01T00:00:00Z",
+        "privacy_tier": "internal_only",
+        "content_class": None,
+        "author": {"agent_id": "author-1", "model": "model-1", "availability": "unknown"},
+        "actor": {"agent_id": "author-1", "instance_id": "instance-1",
+                  "identity_verified": False, "principal_id": principal},
+        "redaction": {"applied": False, "policy_version": None, "fields_dropped": [],
+                      "allowlist_digest": "0" * 64},
+        "correlation": {"trace_id": None, "span_id": None, "run_id": None,
+                        "task_id": task_id, "round_ref": None},
+        "lineage": None, "takeover": None, "superseded_ref": None, "round_ref": None,
+        "supersedes_round_ref": None, "out_of_scope_refs": [], "stop_condition_detail_refs": [],
+        "pr_url": None, "monitorability": None,
+    }
+
+
+def _stub_validator(header: Mapping[str, object], *, task_id: str, principal_id: str) -> Mapping[str, object]:
+    """Accept only a header whose projections match the canonical claim, sealed immutably."""
+    if header["correlation"]["task_id"] != task_id or header["actor"]["principal_id"] != principal_id:
+        raise ValueError("header projection mismatch")
+    return MappingProxyType(header)
+
+
+def test_header_without_validator_is_refused() -> None:
+    """IC-29: a supplied header without an injected validator fails closed with 400."""
+    refusal = _refused_with_header(raw(), {"envelope_kind": "claim"}, None)
+    assert (refusal.code, refusal.status) == ("header.missing_validator", 400)
+
+
+def test_valid_header_with_stub_validator_is_accepted_and_semantics_unchanged() -> None:
+    """IC-29: a validated immutable header is evidence, not a change to claim semantics."""
+    header = _stub_header("task-1", "agent-a", "card-stub-1")
+    parsed = ClaimRequest.from_mapping(raw(), header=header, header_validator=_stub_validator)
+    baseline = request()
+    assert parsed.claim_header is not None
+    assert dict(parsed.claim_header) == header
+    assert parsed.request_digest() == baseline.request_digest()
+    assert parsed.operation == baseline.operation
+    assert parsed.task_id == baseline.task_id
+    assert parsed.principal == baseline.principal
+    assert parsed.idempotency_key == baseline.idempotency_key
+    assert parsed.expected_task_version == baseline.expected_task_version
+    assert parsed.source_ref == baseline.source_ref
+    assert parsed.expected_base_sha == baseline.expected_base_sha
+    assert parsed.lineage == baseline.lineage
+
+
+def test_mutable_header_returned_by_validator_is_refused() -> None:
+    """IC-29: the validator must return an immutable header, not a mutable mapping."""
+    mutable = {"envelope_kind": "claim"}
+
+    def validator(header: Mapping[str, object], *, task_id: str, principal_id: str) -> Mapping[str, object]:
+        return mutable
+
+    refusal = _refused_with_header(raw(), {"envelope_kind": "claim"}, validator)
+    assert (refusal.code, refusal.status) == ("header.invalid", 400)
+
+
+def test_digest_excludes_the_header() -> None:
+    """IC-29: the header is evidence and never part of the Doc 68 section 4.2 digest."""
+    first = ClaimRequest.from_mapping(raw(), header=_stub_header("task-1", "agent-a", "card-1"),
+                                     header_validator=_stub_validator)
+    second = ClaimRequest.from_mapping(raw(), header=_stub_header("task-1", "agent-a", "card-2"),
+                                       header_validator=_stub_validator)
+    assert first.request_digest() == second.request_digest()
+    assert first.request_digest() == request().request_digest()
+
+
+def test_invalid_header_refused_before_capability_or_state(tmp_path: Path) -> None:
+    """IC-29: an invalid header refuses 400 before the capability port or any state change."""
+    store = open_store(tmp_path)
+    declare(store)
+    clock = FakeClock()
+    verifier = GrantTableVerifier({
+        "agent-a": Grant(frozenset({"claim"}), frozenset({"task-1"}), START + timedelta(hours=1)),
+    })
+    service = ControllerService(
+        store, audience=AUDIENCE, clock=clock,
+        capability_verifier=verifier, transport_verifier=TransportDouble(),
+    )
+    before = table_snapshot(store, "tasks", "leases", "idempotency")
+
+    def invalid_validator(header: Mapping[str, object], *, task_id: str, principal_id: str) -> Mapping[str, object]:
+        raise ValueError("not a validated header")
+
+    with pytest.raises(ClaimRefused) as caught:
+        service.submit(raw(), transport=ATTESTED, header={"envelope_kind": "claim"},
+                       header_validator=invalid_validator)
+    assert (caught.value.code, caught.value.status) == ("header.invalid", 400)
+    assert verifier.calls == []
+    assert table_snapshot(store, "tasks", "leases", "idempotency") == before
+    store.close()
 
 
 @pytest.mark.parametrize(
