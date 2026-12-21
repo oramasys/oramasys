@@ -120,3 +120,19 @@ does not qualify any host, serving, SQLite-on-production-storage behavior or the
 - IC-13: doc 68 text should be reconciled with the one-time token disclosure introduced by PR #102.
 - IC-26: doc 68 says "Core contracts only"; code allows one same-repository utility (`orama.graph.private_store`).
 - Cheapest gap closers (not done here, docs-only task): a parametrized source-mismatch test over all lease operations (IC-19); a `correlation_task_id` capability-ordering test (IC-28); a published-document topology scan test (IC-22, section 10 bullet 7); Core header validator work for IC-7, IC-8, IC-9, IC-23, IC-29.
+
+## Routes for open invariant evidence
+
+| Invariants | Contract owner | Evidence required before closing the gap |
+| --- | --- | --- |
+| IC-1, IC-27 | Oramasys controller and application composition | Run through the actual application and service identity. Demonstrate that the active controller is the sole writer and that a competing process or application path cannot mutate the store. |
+| IC-7, IC-8, IC-9, IC-23, IC-29 | Perpetua Core common-card validator and Oramasys integration | Exercise Tier U and Tier C presence rules, author/actor lineage, and card digest and redaction evidence. Run the controller suite with the validated header attached and verify existing claim field semantics. |
+| IC-10 | Perpetua Core card identity and Oramasys authorization | Verify attribution to the original and unknown authors independently of the actor's own capability. Preserve the controller's capability-refusal evidence. |
+| IC-19 | Oramasys controller and isolated-worker composition | Assert source mismatch on every lease operation and record the worker's expected base against the actual fresh worktree before editing. |
+| IC-20 | C3d release owner and human operator | Record the reviewed disposition, pending legacy deliveries, and rollback result for each populated legacy store. [Disposition packet](https://github.com/oramasys/oramasys/pull/107) |
+| IC-22 | Oramasys evidence publisher and upstream repository owners | Run topology and portable-memory checks over the published artifacts and documents, then retain the exact scanner inputs and results. |
+| IC-28 | Oramasys request and round owners, with Perpetua Core for shared values | Assert task projection refusal before capability/state access and prove that every round reference resolves uniquely with exactly the canonical value. |
+
+The matrix continues to count all twelve rows as gaps until the corresponding
+evidence is reviewed. The section 10 and 10.1 acceptance bullets consume those
+receipts during C3c and C3d review.
