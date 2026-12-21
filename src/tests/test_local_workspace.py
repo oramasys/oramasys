@@ -19,6 +19,20 @@ FIXTURE = {
 }
 
 
+def test_offline_csv_matches_legacy_golden_bytes() -> None:
+    """Pin the v1 offline evidence CSV for the shared synthetic fixture."""
+    from orama.workspace.workflow import WorkspaceTask, run_task
+
+    # Captured from orama-system 10e57078 with this same fixture.
+    expected = (
+        b"claim,source_id,source_title,quote\n"
+        b"The fixture contains three records.,s1,Synthetic local fixture,"
+        b"The fixture contains three records.\n"
+    )
+    result = run_task(WorkspaceTask.model_validate(FIXTURE))
+    assert result["csv"].encode("utf-8") == expected
+
+
 @pytest.fixture
 def client(monkeypatch):
     """TestClient for a locally-insecure (loopback-only) oramasys app instance."""
