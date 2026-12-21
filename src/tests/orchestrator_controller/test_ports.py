@@ -200,10 +200,26 @@ def test_ic4_capability_precedes_task_lookup(store, clock, grants, monkeypatch) 
     assert refusal.code == "capability.invalid" and calls == []
 
 
-def test_ic28_projection_mismatch_precedes_capability(store, clock, grants) -> None:
-    """IC-28: a mismatched projection is rejected before the capability port is asked."""
-    refusal = _refused(_service(store, clock, grants), raw(actor_principal_id="agent-b"))
-    assert refusal.code == "envelope.projection_mismatch" and grants.calls == []
+@pytest.mark.parametrize(
+    ("projection", "value"),
+    [("correlation_task_id", "task-9"), ("actor_principal_id", "agent-b")],
+)
+def test_ic28_projection_mismatch_precedes_capability(
+    store, clock, grants, projection, value
+) -> None:
+    """IC-28: any projection mismatch is rejected before the capability port is asked."""
+    before = table_snapshot(store, *ALL_TABLES)
+    before_audit_rows = len(before["audit"])
+    body = raw()
+    body[projection] = value
+    refusal = _refused(_service(store, clock, grants), body)
+    assert refusal.code == "envelope.projection_mismatch"
+    assert grants.calls == []
+    after = table_snapshot(store, *ALL_TABLES)
+    # The refusal audit row is intentional (IC-25); claim state itself must not move.
+    assert all(after[name] == before[name] for name in ALL_TABLES if name != "audit")
+    assert len(after["audit"]) == before_audit_rows + 1
+    assert after["audit"][-1][4] == "refused:envelope.projection_mismatch"
 
 
 # --- revocation during a lease ---------------------------------------------------------------
