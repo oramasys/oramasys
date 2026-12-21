@@ -183,6 +183,51 @@ serving stays off; controller expiry worker stopped; no schema-1 writer running
 session per store; do not delete a database that holds `active` leases or
 `reconcile` tasks (contract section 10).
 
+### 5.0 Safeguards for file operations
+
+Before any backup or restore writes data, verify the destination directory
+is private. For restore, check the actual `<store-dir>` separately from the
+backup directory. On POSIX verify operator ownership, mode 0700 and trusted
+ancestors, then use `umask 077`. On Windows verify operator ownership,
+trusted ancestors and an inheritable operator-only DACL on the actual NTFS
+destination. Create an empty probe as the restoring operator, verify its
+inherited ACL and remove it before continuing. Stop if privacy at creation
+cannot be confirmed. Verify the resulting file's owner and permissions again
+after writing.
+
+For every move (quarantine, rejected, damaged and return to live names),
+require all three destination names (main, WAL and SHM) to be absent,
+including dangling links and reparse points, even if a source sidecar is
+missing. Stop on collisions and choose fresh move-aside names. Move on the
+same filesystem with no overwrite (`mv -n` on POSIX or
+`[System.IO.File]::Move(source, destination)` without overwrite on Windows).
+After each move confirm the source disappeared and the destination hash
+matches the source hash recorded before the move. A skipped move can exit
+successfully. On a partial move stop, record all file locations and do not
+open the store. Keep all moved-aside files.
+
+For a backup restore, verify that the sealed backup is standalone (no WAL
+or SHM) and matches its recorded SHA-256. Quiesce all processes, preserve
+the current files as above and confirm all three live names are absent.
+Use an exclusive byte copy in the private store directory, with the backup
+and destination as arguments to this Python script:
+
+```python
+import os
+import shutil
+import sys
+
+with open(sys.argv[1], "rb") as source, open(sys.argv[2], "xb") as target:
+    shutil.copyfileobj(source, target)
+    target.flush()
+    os.fsync(target.fileno())
+```
+
+Verify permissions (0600 on POSIX) and the restored hash against the sealed
+backup hash before any SQLite open. Compare the subsequent section 4 report
+with the pre-change report. Stop on any failed check and preserve any
+partial copy using fresh no-clobber names before retrying.
+
 ### 5.1 Option REFUSE (supported today)
 
 - Meaning: leave the populated store exactly as it is and keep running the
@@ -209,6 +254,16 @@ session per store; do not delete a database that holds `active` leases or
   holds `<store-db>`; wait out the longest active lease expiry from section 4
   if any lease is `active` and the operator wants them to lapse naturally
   (otherwise accept that active leases are abandoned).
+  Use the final stopped-writer report to record the unpublished outbox count
+  and an affected-event manifest in private evidence. The fresh publisher
+  only reads its new store. Returning the legacy file restores the current
+  controller's refusal and does not resume delivery. If the count is
+  nonzero, REFUSE by default. Before quarantine, require either completed
+  delivery through a reviewed schema-1-compatible route with reconciled
+  acknowledgments, or explicit operator acceptance of nondelivery for the
+  affected events with downstream impact and follow-up recorded. This packet
+  supplies no legacy delivery tooling. Never mark rows published to clear
+  the gate.
 - Steps (**OPERATOR-RUN**):
   1. Stop every process that has `<store-db>` open. Confirm with the host's
      own process/handle tooling.
@@ -217,15 +272,15 @@ session per store; do not delete a database that holds `active` leases or
      `umask 077`, create `<evidence-dir>/<run-id>` with mode 0700, and
      confirm the backup file ends up 0600; on Windows, create the directory
      and use `icacls` to remove inherited access and grant only the operator
-     account before the backup is written. Verify the permissions, then take
-     an SQLite online backup (not a file copy while WAL is active; claim
+     account before the backup is written. Verify privacy under section 5.0
+     and use a fresh evidence directory with the backup and both sidecar
+     names absent. Then take an SQLite online backup (not a file copy while WAL is active; claim
      contract section 11):
      `sqlite3 "<store-db>" ".backup '<evidence-dir>/<run-id>/controller-pre-quarantine.db'"`
-  3. Verify the backup read-only: re-run the section 4 script against the
-     backup and compare counts; record `sha256sum` of the backup (the backup
-     hash) separately from the rollback reference hashes taken in step 4. A
-     SQLite backup is a new file and can differ byte-wise from its source, so
-     the backup hash is never compared with the original's hashes.
+  3. Verify the closed backup is standalone with no WAL or SHM and record
+     its SHA-256 before opening it. Compare the section 4 report on a private
+     disposable copy with the pre-change report. Keep the original backup
+     sealed and its hash separate from step 4's rollback reference hashes.
   4. With nothing holding the files open, record the rollback reference
      hashes immediately before the move: `sha256sum` of `<store-db>` and of
      `<store-db>-wal` and `<store-db>-shm` if present, one hash per file that
@@ -233,9 +288,10 @@ session per store; do not delete a database that holds `active` leases or
      had an un-checkpointed WAL, the step 2 backup folds it into the main file
      and removes the sidecars, so an earlier hash would not match a correct
      rollback (rehearsed, section 5.5).
-     Then move the original aside **with its sidecar files**, same filesystem:
-     `mv "<store-db>" "<store-dir>/quarantine-<run-id>.db"`, and likewise
-     `<store-db>-wal` and `<store-db>-shm` if present. Keep owner-only
+     Apply section 5.0, then move the original aside **with its sidecar files**
+     on the same filesystem:
+     use `<store-dir>/quarantine-<run-id>.db` and corresponding names for
+     any WAL and SHM files. Keep owner-only
      permissions (directory 0700, file 0600 on POSIX).
   5. Start the controller composition against `<store-db>` (now absent). The
      store creates itself empty at version 2.
@@ -244,7 +300,7 @@ session per store; do not delete a database that holds `active` leases or
 - Evidence to keep: backup path and hash, quarantine path, before/after
   section 4 outputs, list of abandoned idempotency keys and tasks (counts at
   minimum; key names only if the operator decides they are not sensitive),
-  UTC times.
+  outbox disposition and supporting evidence, UTC times.
 - Risks: callers retrying a legacy idempotency key get a fresh claim path
   instead of the original receipt; legacy `reconcile` tasks and `active`
   leases are no longer visible to the controller; clock high-water mark
@@ -252,7 +308,7 @@ session per store; do not delete a database that holds `active` leases or
   is not guarded across the move); an audit trail split across two files.
 - Rollback (**OPERATOR-RUN**): require every process holding the database
   (controller, expiry worker, any tool) to stop and confirm with the host's
-  process/handle tooling. Then move the new store's main file **and** any
+  process/handle tooling. Apply section 5.0, then move the new store's main file **and** any
   `<store-db>-wal` and `<store-db>-shm` sidecars together to matching
   `<store-dir>/rejected-<run-id>.db`, `rejected-<run-id>.db-wal` and
   `rejected-<run-id>.db-shm` names (do not delete them). Remember that the
@@ -275,22 +331,15 @@ session per store; do not delete a database that holds `active` leases or
   If the original file is damaged, or a hash or the section 4 report differed
   above, the file now at `<store-db>` is not usable. Restore from the online
   backup in this order (**OPERATOR-RUN**; every process holding the database
-  is still stopped). First move the damaged `<store-db>` **and** any
+  is still stopped). Apply section 5.0. First move the damaged `<store-db>` **and** any
   `<store-db>-wal` and `<store-db>-shm` together, on the same filesystem, to
   matching `<store-dir>/damaged-<run-id>.db`, `damaged-<run-id>.db-wal` and
   `damaged-<run-id>.db-shm` names (keep them, do not delete them). Then list
   `<store-dir>` as above and confirm that none of the three `<store-db>` names
   exists; do not restore while any is left, because a stray sidecar is
   replayed into the restored file on the first open (rehearsed, section 5.5).
-  Only then restore to that path, which now does not exist, with owner-only
-  permissions, because the restored file holds receipt bodies and lease
-  tokens: on POSIX run
-  `( umask 077; sqlite3 "<evidence-dir>/<run-id>/controller-pre-quarantine.db" ".backup '<store-db>'" )`
-  and confirm the file is 0600; on Windows apply the same `icacls` steps as
-  step 2 to the result and verify them. Then run the section 4 script and
-  compare counts with the pre-quarantine output, and compare `sha256sum`
-  with the backup hash recorded in step 3: a restore from the backup is a
-  copy of the backup, not of the original, so it matches the backup hash.
+  Complete the exclusive restore under section 5.0 and compare the section 4
+  report with the pre-quarantine report.
 
 ### 5.3 Option DRAIN (manual; no tooling; not sufficient alone)
 
@@ -303,10 +352,14 @@ session per store; do not delete a database that holds `active` leases or
   module has no reconciliation tooling (contract section 12) and the pinned
   code cannot open a populated schema-1 store at all.
 - Steps (**OPERATOR-RUN**, outline only): stop writers; take the
-  section 5.2 step 2 owner-only backup first; resolve expired leases (below);
+  section 5.2 step 2 owner-only backup and complete step 3 verification and
+  hash recording before any recovery, reconciliation or delivery; resolve
+  expired leases (below);
   decide each `reconcile` task by
   an operator reconciliation decision recorded in `<evidence-dir>`; confirm
-  by repeated section 4 runs that the counts are stable. Waiting alone does
+  by repeated section 4 runs that counts are stable and active leases,
+  reconcile tasks and unpublished events are all zero. Use the reviewed
+  delivery path required by section 5.2. Waiting alone does
   not change stored state: a lease left `active` past its `expires_at` stays
   `active` in the file until the controller's recovery path rewrites it.
   That path is `ControllerStore.recover_expired(owner_id, epoch, limit=...,
@@ -335,19 +388,15 @@ session per store; do not delete a database that holds `active` leases or
   changed the store, restore the section 5.2 step 2 owner-only backup taken
   before drain started (take one first).
   Restore (**OPERATOR-RUN**; the controller is stopped and nothing has
-  `<store-db>` open). First move the changed `<store-db>` **and** any
+  `<store-db>` open). Apply section 5.0. First move the changed `<store-db>` **and** any
   `<store-db>-wal` and `<store-db>-shm` together to matching
   `<store-dir>/damaged-<run-id>.db`, `damaged-<run-id>.db-wal` and
   `damaged-<run-id>.db-shm` names (keep them, do not delete them), then list
   `<store-dir>` and confirm that none of the three `<store-db>` names exists
-  (as in section 5.2). Only then run the restore command, which needs a path
-  that does not exist yet:
-  `( umask 077; sqlite3 "<evidence-dir>/<run-id>/controller-pre-quarantine.db" ".backup '<store-db>'" )`
-  on POSIX, confirming the file is 0600 (on Windows apply the section 5.2
-  step 2 `icacls` steps to the result), then re-run the section 4 script and
-  compare counts with the pre-drain record, and compare `sha256sum` with the
-  backup hash recorded when the backup was taken (section 5.2 step 3), not
-  with a hash of the original.
+  (as in section 5.2). Restore under section 5.0 using the sealed pre-DRAIN
+  backup and compare with the pre-DRAIN report. Database rollback does not
+  undo external reconciliation or delivery. Reconcile those effects before
+  resuming a writer.
 
 ### 5.4 Option MIGRATE (not implemented; needs new code)
 
@@ -497,7 +546,8 @@ Windows-specific observations:
 
 The damaged-file move-aside before a backup restore (section 5.2) and the
 DRAIN rollback move-aside and absent-names check (section 5.3) were added after
-these rehearsals and were not part of them.
+these rehearsals and were not part of them. The later section 5.0 safeguards
+and outbox disposition gate were also outside those runs.
 
 Still not rehearsed (Windows and elsewhere): a real host, a real store, a
 schema-1 writer still running during the move, antivirus or backup agents that
@@ -542,6 +592,8 @@ An agent cannot complete this checklist for the operator.
 | Chosen option (refuse / quarantine / drain then ___ / migrate) | |
 | If migrate: reviewed code revision that implements it | |
 | Legacy replay identities: abandoned / held (circle one) | |
+| Unpublished outbox: zero / delivered and reconciled / nondelivery explicitly accepted / held under REFUSE | |
+| Private outbox manifest and acknowledgment or nondelivery acceptance reference | |
 | Rollback commands rehearsed on a copy (yes/no, date) | |
 | Evidence folder reference (non-secret) | |
 | Operator non-secret identity and UTC acceptance time | |
