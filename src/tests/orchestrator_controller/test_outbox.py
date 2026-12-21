@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import subprocess
 import sys
@@ -138,6 +139,123 @@ def test_ic22_topology_in_identifiers_is_refused_at_intake(field_name, value) ->
     with pytest.raises(ClaimRefused) as caught:
         ClaimRequest.from_mapping(raw(**{field_name: value}))
     assert caught.value.code == "envelope.invalid"
+
+
+# --- published documents ---------------------------------------------------------------------
+
+# A line that lists the categories the scanner rejects is documentation, not a value.
+_CATEGORY_ENUMERATION = re.compile(
+    r"(?:fragments?|literals|hosts)\b.*(?:localhost|\.local|\.lan|\.internal|\.home|\.localdomain|host:port)",
+    re.IGNORECASE | re.DOTALL,
+)
+# pytest node ids: ``test_ports.py::test_x`` and the ``::test_x`` shorthand.
+_NODE_ID = re.compile(r"::test[A-Za-z0-9_*]*")
+# source file:line references, which contain a colon that is not a port.
+_FILE_LINE = re.compile(
+    r"`?[A-Za-z0-9_./-]+\.(?:py|md|txt|js|ts|json|ya?ml|toml|cfg|ini|sh):[0-9]+(?::[0-9]+)?`?"
+)
+# A backslash is a Windows path only when it is path-like; a lone prose backslash is not.
+_PATH_LIKE_BACKSLASH = re.compile(
+    r"(?:[A-Za-z]:[\\/]|\\\\[A-Za-z0-9_.-]+[\\/])|[A-Za-z0-9_.-]+\\[A-Za-z0-9_.-]"
+)
+# A home-relative path is topology even when it is not at the start of the line.
+_HOME_PATH = re.compile(r"(?<![\w.-])~/[^\s]*")
+# Any other absolute system path is local, wherever it appears on the line.
+_ABSOLUTE_PATH = re.compile(
+    r"(?<![\w.-])/(?:home|Users|root|tmp|var|private|etc|opt|srv|mnt|media|usr)"
+    r"(?:/|[\s'\"\`),;])"
+)
+
+
+def _scan_line(line: str) -> bool:
+    """Return whether one documentation line contains a topology fragment."""
+    if _CATEGORY_ENUMERATION.search(line):
+        return False
+    if _ABSOLUTE_PATH.search(line) or _HOME_PATH.search(line):
+        return True
+    candidate = _NODE_ID.sub(" ", _FILE_LINE.sub(" ", line))
+    if "\\" in candidate and not _PATH_LIKE_BACKSLASH.search(candidate):
+        candidate = candidate.replace("\\", "")
+    return contains_topology(candidate)
+
+
+def _scan_text(text: str) -> list[str]:
+    """Return ``line: text`` descriptions of every topology fragment in ``text``."""
+    return [
+        f"line {lineno}: {line.strip()}"
+        for lineno, line in enumerate(text.splitlines(), 1)
+        if _scan_line(line)
+    ]
+
+
+def _scan_document(path: Path) -> list[str]:
+    """Return every topology fragment found in ``path``."""
+    return _scan_text(path.read_text(encoding="utf-8"))
+
+
+def _published_docs() -> list[Path]:
+    """Return the controller/coordination documents this batch scans."""
+    docs = sorted((REPO_ROOT / "docs/architecture").glob("orchestrator-controller-*.md"))
+    docs.append(REPO_ROOT / "docs/architecture/c3c-controller-invariant-matrix.md")
+    c3d = REPO_ROOT / "docs/coordination/c3d-legacy-job-disposition-packet.md"
+    if c3d.is_file():
+        docs.append(c3d)
+    return docs
+
+
+def test_ic22_published_controller_docs_are_clean() -> None:
+    """IC-22/section 10 bullet 7: published docs carry no topology or portable-memory paths."""
+    docs = _published_docs()
+    required = [
+        REPO_ROOT / "docs/architecture/c3c-controller-invariant-matrix.md",
+        *sorted((REPO_ROOT / "docs/architecture").glob("orchestrator-controller-*.md")),
+    ]
+    assert all(path.is_file() for path in required), "published controller docs are missing"
+    violations = [
+        f"{path.relative_to(REPO_ROOT)}: {violation}"
+        for path in docs
+        for violation in _scan_document(path)
+    ]
+    assert violations == []
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        "/home/agent/secret",
+        "~/secret",
+        "/opt/agent/secret",
+        "C:\\agents\\secret",
+        "10.0.0.7",
+        "fe80::1",
+        "build-host:8080",
+        "localhost",
+        "printer.local",
+        "nas.lan",
+        "svc.internal",
+        "router.home",
+    ],
+)
+def test_ic22_document_scan_positive_control(tmp_path: Path, fragment: str) -> None:
+    """IC-22: a temporary document with a known topology fragment is caught."""
+    doc = tmp_path / "dirty.md"
+    doc.write_text(f"endpoint = {fragment}\n", encoding="utf-8")
+    assert _scan_document(doc), f"scanner missed topology fragment {fragment!r}"
+
+
+def test_ic22_document_scan_clean_control(tmp_path: Path) -> None:
+    """IC-22: a clean temporary document passes, including documentation syntax."""
+    doc = tmp_path / "clean.md"
+    doc.write_text(
+        "endpoint = task-1\n"
+        "owner = agent-a\n"
+        "ref = refs/heads/reviewed\n"
+        "version = 1\n"
+        "test = test_store.py::test_source_line_mismatch_is_refused\n"
+        "skip = test_migrations.py:42\n",
+        encoding="utf-8",
+    )
+    assert _scan_document(doc) == []
 
 
 def test_egress_scan_failure_aborts_the_transition(store, monkeypatch) -> None:
