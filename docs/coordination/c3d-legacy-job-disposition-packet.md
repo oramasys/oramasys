@@ -190,10 +190,13 @@ is private. For restore, check the actual `<store-dir>` separately from the
 backup directory. On POSIX verify operator ownership, mode 0700 and trusted
 ancestors, then use `umask 077`. On Windows verify operator ownership,
 trusted ancestors and an inheritable operator-only DACL on the actual NTFS
-destination. Create an empty probe as the restoring operator, verify its
-inherited ACL and remove it before continuing. Stop if privacy at creation
-cannot be confirmed. Verify the resulting file's owner and permissions again
-after writing.
+destination. Before the restore, create an empty probe in that directory
+with the same operator token and Python executable, using exclusive binary
+creation (`open(path, "xb")`). Verify the probe's owner and effective file
+DACL before removing it. Keep the verified directory and its permissions
+stable through the copy. Stop before writing store contents if the probe or
+directory check fails. Verify the restored file's owner and DACL again
+before opening it.
 
 For every move (quarantine, rejected, damaged and return to live names),
 require all three destination names (main, WAL and SHM) to be absent,
@@ -383,10 +386,10 @@ partial copy using fresh no-clobber names before retrying.
   in REFUSE, QUARANTINE, or a future MIGRATE.
 - Rollback: drain by waiting changes nothing in the file. But the recovery
   run (`recover_expired`) rewrites lease and task rows (and extends the
-  `expiry` maintenance ownership row), and external reconciliation decisions
-  change the store too. Whenever recovery **or** external reconciliation
-  changed the store, restore the section 5.2 step 2 owner-only backup taken
-  before drain started (take one first).
+  `expiry` maintenance ownership row). Reconciliation and delivery can also
+  change the store, including outbox acknowledgment state. Restore from the
+  sealed, verified pre-DRAIN backup whenever recovery, reconciliation, or
+  delivery changed persistent state and DRAIN must be rolled back.
   Restore (**OPERATOR-RUN**; the controller is stopped and nothing has
   `<store-db>` open). Apply section 5.0. First move the changed `<store-db>` **and** any
   `<store-db>-wal` and `<store-db>-shm` together to matching
@@ -394,9 +397,10 @@ partial copy using fresh no-clobber names before retrying.
   `damaged-<run-id>.db-shm` names (keep them, do not delete them), then list
   `<store-dir>` and confirm that none of the three `<store-db>` names exists
   (as in section 5.2). Restore under section 5.0 using the sealed pre-DRAIN
-  backup and compare with the pre-DRAIN report. Database rollback does not
-  undo external reconciliation or delivery. Reconcile those effects before
-  resuming a writer.
+  backup and compare with the pre-DRAIN report. Before choosing the next
+  disposition or resuming a writer, reconcile the effects of reconciliation
+  and delivery with their external records and acknowledgments. Keep that
+  record even when the local database needed no restore.
 
 ### 5.4 Option MIGRATE (not implemented; needs new code)
 
