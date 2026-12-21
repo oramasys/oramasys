@@ -25,7 +25,7 @@ REFUSAL_STATUS: Mapping[str, int] = MappingProxyType({
     "task.already_claimed": 409,
     "task.not_claimable": 409,
     "task.version_conflict": 409,
-    "task.source_mismatch": 409,
+    "task.source_mismatch": 400,
     "task.declaration_conflict": 409,
     "lease.unknown": 409,
     "lease.not_active": 409,

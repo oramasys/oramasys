@@ -218,7 +218,7 @@ The monotonic stamp is in-process admission data, not a persisted or cross-proce
 | `task.already_claimed` | 409 | task is claimed |
 | `task.not_claimable` | 409 | task is terminal or held for reconciliation |
 | `task.version_conflict` | 409 | stale `expected_task_version` |
-| `task.source_mismatch` | 409 | source line differs from the stored task |
+| `task.source_mismatch` | 400 | source line differs from the stored task |
 | `lease.unknown` | 409 | lease id not found for this task |
 | `lease.not_active` | 409 | lease already ended |
 | `lease.fenced` | 409 | lease fence differs from current task version |
