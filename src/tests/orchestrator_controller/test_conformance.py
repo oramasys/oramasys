@@ -34,6 +34,8 @@ from .doubles import ATTESTED, AUDIENCE, Grant, GrantTableVerifier, TransportDou
 from .support import (
     ALL_TABLES,
     BASE_SHA,
+    PAYLOAD_DIGEST,
+    SOURCE_REF,
     START,
     FakeClock,
     declare,
@@ -733,6 +735,64 @@ class IsolatedWorker:
         return outcome.task_state
 
 
+_GIT_ENV = {
+    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_AUTHOR_NAME": "worker", "GIT_AUTHOR_EMAIL": "worker@example.invalid",
+    "GIT_COMMITTER_NAME": "worker", "GIT_COMMITTER_EMAIL": "worker@example.invalid",
+    "GIT_AUTHOR_DATE": "2026-01-01T00:00:00+0000", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00+0000",
+}
+
+
+def _git(cwd: Path, *args: str) -> str:
+    """Run git in ``cwd`` with user and system config ignored; return stripped stdout."""
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+                          env={**os.environ, **_GIT_ENV}).stdout.strip()
+
+
+def _scratch_repository(tmp_path: Path) -> tuple[Path, str, str]:
+    """Create a two-commit repository; return its path and both commit SHAs."""
+    repo = tmp_path / "source-repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "file.txt").write_text("one\n", encoding="utf-8")
+    _git(repo, "add", "file.txt")
+    _git(repo, "commit", "-q", "-m", "one")
+    first = _git(repo, "rev-parse", "HEAD")
+    (repo / "file.txt").write_text("two\n", encoding="utf-8")
+    _git(repo, "commit", "-q", "-am", "two")
+    return repo, first, _git(repo, "rev-parse", "HEAD")
+
+
+class FreshWorktreeWorker:
+    """An IC-19 worker: claims, proves the declared base in a fresh worktree, then edits."""
+
+    def __init__(self, service: ControllerService, principal: str, repo: Path, *,
+                 checkout: str, expected_base_sha: str) -> None:
+        """Bind the worker to the service API, its identity, a repository and a commit."""
+        self.service = service
+        self.principal = principal
+        self.repo = repo
+        self.checkout = checkout
+        self.expected_base_sha = expected_base_sha
+
+    def run(self, worktree: Path) -> str:
+        """Return the final task state; edit only after ``rev-parse HEAD`` matches."""
+        claim = self.service.submit(_body(self.principal, expected_base_sha=self.expected_base_sha),
+                                    transport=ATTESTED)
+        lease = {"lease_id": claim.lease_id, "lease_token": claim.lease_token,
+                 "expected_task_version": claim.task_version,
+                 "expected_base_sha": self.expected_base_sha}
+        _git(self.repo, "worktree", "add", "-q", "--detach", str(worktree), self.checkout)
+        if _git(worktree, "rev-parse", "HEAD") != self.expected_base_sha:
+            outcome = self.service.submit(
+                _body(self.principal, "fail", failure_class="source_mismatch", **lease),
+                transport=ATTESTED)
+            return outcome.task_state
+        (worktree / "file.txt").write_text("edited\n", encoding="utf-8")
+        outcome = self.service.submit(_body(self.principal, "complete", **lease), transport=ATTESTED)
+        return outcome.task_state
+
+
 def test_isolated_worker_completes_with_a_verified_base(tmp_path) -> None:
     """Happy path: receipt-driven claim and completion, two redacted events published."""
     clock = FakeClock()
@@ -754,6 +814,39 @@ def test_isolated_worker_source_mismatch_fails_closed(tmp_path) -> None:
     service = _service(store, clock, _grants("agent-a"))
     assert IsolatedWorker(service, "agent-a", "1" * 40).run() == "failed"
     assert store.task("task-1").failure_class == "source_mismatch"
+    store.close()
+
+
+def _declare_at(store: ControllerStore, base_sha: str) -> None:
+    """Declare task-1 at a real commit of the scratch repository."""
+    store.declare_task("task-1", source_ref=SOURCE_REF, expected_base_sha=base_sha,
+                       payload_digest=PAYLOAD_DIGEST, effect_class="pure")
+
+
+def test_ic19_worker_proves_the_base_in_a_fresh_worktree_before_editing(tmp_path) -> None:
+    """IC-19: the worker checks ``git rev-parse HEAD`` in a fresh worktree, then edits."""
+    repo, first, _second = _scratch_repository(tmp_path)
+    clock = FakeClock()
+    store = open_store(tmp_path, clock)
+    _declare_at(store, first)
+    worker = FreshWorktreeWorker(_service(store, clock, _grants("agent-a")), "agent-a",
+                                 repo, checkout=first, expected_base_sha=first)
+    assert worker.run(tmp_path / "worktree") == "completed"
+    assert (tmp_path / "worktree" / "file.txt").read_text(encoding="utf-8") == "edited\n"
+    store.close()
+
+
+def test_ic19_worker_refuses_to_edit_a_worktree_at_another_base(tmp_path) -> None:
+    """IC-19: a fresh worktree at a different commit fails closed and is never edited."""
+    repo, first, second = _scratch_repository(tmp_path)
+    clock = FakeClock()
+    store = open_store(tmp_path, clock)
+    _declare_at(store, first)
+    worker = FreshWorktreeWorker(_service(store, clock, _grants("agent-a")), "agent-a",
+                                 repo, checkout=second, expected_base_sha=first)
+    assert worker.run(tmp_path / "worktree") == "failed"
+    assert store.task("task-1").failure_class == "source_mismatch"
+    assert _git(tmp_path / "worktree", "status", "--porcelain") == ""
     store.close()
 
 
