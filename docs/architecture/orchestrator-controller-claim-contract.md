@@ -306,7 +306,7 @@ Tests live under `src/tests/orchestrator_controller/`.
 | IC-26 | Covered for the import scan: stdlib, this package and `orama.graph.private_store` only; no PT, Phylax, Telos or Core imports (the header validator is injected). Doc 68 wording reconciled in a draft orama-system change, awaiting the contract owner. | `test_conformance.py::test_ic26_*`, `test_ic29.py::test_controller_package_does_not_import_core` |
 | IC-27 | Covered: the sanctioned application adapter composes through ControllerService and renders read-only views; no other module touches the store; the adapter imports no store/SQLite/outbox/expiry and issues no writes. | `test_conformance.py::test_ic27_*` |
 | IC-28 | Covered: task and principal projections reject before capability lookup; after transport verification, a round projection requires a resolver, exactly one canonical record and an exact id match before capability or state lookup. | `test_ports.py::test_ic28_*`, `test_conformance.py::test_ic27_*` |
-| IC-29 | Covered: an optional header is validated by an injected callable, excluded from the digest, and the whole suite passes with a Core-validated header attached. Without Core on the path the IC-29 runner skips. | `test_envelope.py`, `test_ic29.py` |
+| IC-29 | Covered: an optional header is validated by an injected callable, excluded from the digest, and the whole suite passes with a Core-validated header attached. Without Core on the path the IC-29 runner skips, unless `C3C_REQUIRE_IC29=1` makes that a failure; CI sets it in the `C3c header candidate` workflow. | `test_envelope.py`, `test_ic29.py` |
 
 ### Doc 68 §10 acceptance mapping
 
