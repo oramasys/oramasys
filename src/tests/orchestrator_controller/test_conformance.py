@@ -18,6 +18,7 @@ import threading
 import time
 from datetime import timedelta
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
@@ -377,6 +378,41 @@ def test_ic27_application_adapter_accepts_a_parsed_request(tmp_path, clock, gran
     receipt = adapter.submit_job(ClaimRequest.from_mapping(_body("agent-a")), ATTESTED)
     assert receipt.task_state == "claimed"
     assert adapter.render_view("task-1") is not None
+
+
+def _evidence_validator(header, *, task_id, principal_id):
+    """Stand in for an injected Core validator; return an immutable header (IC-29)."""
+    return MappingProxyType(dict(header, task_id=task_id, principal_id=principal_id))
+
+
+def test_ic27_adapter_resubmits_a_parsed_request_that_carries_a_header(
+    tmp_path, clock, grants
+) -> None:
+    """IC-27/IC-29: a parsed request's validated header is evidence, not a body field."""
+    store = open_store(tmp_path, clock)
+    declare(store)
+    adapter = ApplicationAdapter(_service(store, clock, grants), ReadOnlyTaskModel(store))
+    parsed = ClaimRequest.from_mapping(
+        _body("agent-a"), header={"envelope_id": "e-1"}, header_validator=_evidence_validator
+    )
+    assert parsed.claim_header is not None
+    receipt = adapter.submit_job(parsed, ATTESTED)
+    assert receipt.task_state == "claimed"
+
+
+def test_ic27_adapter_forwards_an_explicit_header_to_the_service(tmp_path, clock, grants) -> None:
+    """IC-27/IC-29: the adapter passes a header and validator through; no validator refuses."""
+    store = open_store(tmp_path, clock)
+    declare(store)
+    adapter = ApplicationAdapter(_service(store, clock, grants), ReadOnlyTaskModel(store))
+    with pytest.raises(ClaimRefused) as caught:
+        adapter.submit_job(_body("agent-a"), ATTESTED, header={"envelope_id": "e-1"})
+    assert caught.value.code == "header.missing_validator"
+    receipt = adapter.submit_job(
+        _body("agent-a"), ATTESTED, header={"envelope_id": "e-1"},
+        header_validator=_evidence_validator,
+    )
+    assert receipt.task_state == "claimed"
 
 
 def test_ic27_application_adapter_read_facade_has_no_write_path(tmp_path, clock, grants) -> None:

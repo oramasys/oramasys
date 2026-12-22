@@ -9,10 +9,10 @@ stay in the service and store; this adapter only composes and renders.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import asdict
+from dataclasses import fields
 from typing import Protocol, runtime_checkable
 
-from orama.orchestrator_controller.envelope import ClaimRequest
+from orama.orchestrator_controller.envelope import ClaimRequest, HeaderValidator
 from orama.orchestrator_controller.ports import TransportAttestation
 from orama.orchestrator_controller.service import ControllerService
 
@@ -69,10 +69,22 @@ class ApplicationAdapter:
         self,
         declaration: Mapping[str, object] | ClaimRequest,
         transport: TransportAttestation | None = None,
+        *,
+        header: Mapping[str, object] | None = None,
+        header_validator: HeaderValidator | None = None,
     ) -> ClaimReceipt:
-        """Submit one already-declared job through ControllerService and return its receipt."""
+        """Submit one already-declared job through ControllerService and return its receipt.
+
+        A validated header already attached to a parsed request is evidence, not a claim
+        field, so it is not copied into the body. To attach a header to this submission,
+        pass ``header`` and ``header_validator``; the service validates it (IC-29).
+        """
         body = self._declaration_body(declaration)
-        return self._service.submit(body, transport=transport)  # type: ignore[return-value]
+        if header is None and header_validator is None:
+            return self._service.submit(body, transport=transport)  # type: ignore[return-value]
+        return self._service.submit(  # type: ignore[return-value]
+            body, transport=transport, header=header, header_validator=header_validator
+        )
 
     def render_view(self, task_id: str) -> TaskView | None:
         """Return the read-only snapshot for ``task_id`` or ``None`` when undeclared."""
@@ -90,7 +102,11 @@ class ApplicationAdapter:
         if isinstance(declaration, Mapping):
             return dict(declaration)
         if isinstance(declaration, ClaimRequest):
-            body = asdict(declaration)
+            body = {
+                item.name: getattr(declaration, item.name)
+                for item in fields(declaration)
+                if item.name != "claim_header"
+            }
             body["lineage"] = None if body["lineage"] is None else dict(body["lineage"])
             return {key: value for key, value in body.items() if value is not None}
         raise TypeError("declaration must be a mapping or ClaimRequest")
