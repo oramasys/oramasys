@@ -39,6 +39,17 @@ def _core_source() -> str | None:
     return None
 
 
+def _core_source_or_skip() -> str:
+    """Return the Core source root, or skip; ``C3C_REQUIRE_IC29=1`` turns the skip into a failure."""
+    core_src = _core_source()
+    if core_src is not None:
+        return core_src
+    reason = "IC-29: Core validator unavailable; set C3C_CORE_SRC or install it on PYTHONPATH"
+    if os.environ.get("C3C_REQUIRE_IC29") == "1":
+        pytest.fail(reason + " (C3C_REQUIRE_IC29=1)")
+    pytest.skip(reason)
+
+
 def _controller_imports_core() -> list[str]:
     """Return controller-package files that mention the Core runtime (IC-26)."""
     violations = []
@@ -67,15 +78,24 @@ def test_controller_package_does_not_import_core() -> None:
     assert _controller_imports_core() == []
 
 
+def test_required_ic29_fails_instead_of_skipping_without_core(monkeypatch, tmp_path) -> None:
+    """With C3C_REQUIRE_IC29=1 a missing Core validator is a failure, never a skip."""
+    monkeypatch.setenv("C3C_CORE_SRC", str(tmp_path / "no-core"))
+    monkeypatch.setenv("C3C_REQUIRE_IC29", "1")
+    with pytest.raises(pytest.fail.Exception):
+        _core_source_or_skip()
+    monkeypatch.delenv("C3C_REQUIRE_IC29")
+    with pytest.raises(pytest.skip.Exception):
+        _core_source_or_skip()
+
+
 def test_ic29_full_suite_with_valid_header() -> None:
     """Run every controller test with a Core-validated header on each request."""
     if os.environ.get("C3C_IC29_CHILD") == "1":
         pytest.skip("IC-29 child process: the runner must not be re-entered")
     if os.environ.get("C3C_HEADER_ATTACHED") == "1":
         return
-    core_src = _core_source()
-    if core_src is None:
-        pytest.skip("IC-29: Core validator unavailable; set C3C_CORE_SRC or install it on PYTHONPATH")
+    core_src = _core_source_or_skip()
 
     env = os.environ.copy()
     env["C3C_HEADER_ATTACHED"] = "1"
