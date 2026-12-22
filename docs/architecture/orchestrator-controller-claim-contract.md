@@ -278,7 +278,7 @@ Tests live under `src/tests/orchestrator_controller/`.
 
 | IC | Coverage in this slice | Evidence |
 | --- | --- | --- |
-| IC-1 | Partial: only this package writes the claim tables; SQLite transactions serialize concurrent controller instances; database files are 0600 in 0700 directories and another OS user is denied (that test needs passwordless sudo and skips otherwise). Same-user process isolation and the installed service identity remain C3d and C6–C8. | `test_conformance.py::test_ic1_*`, `test_ic27_*` |
+| IC-1 | Partial: only this package writes the claim tables; SQLite transactions serialize concurrent controller instances; database files are 0600 in 0700 directories and another OS user is denied (that test needs passwordless sudo, skips otherwise, and passes on the Ubuntu CI runners). Same-user process isolation and the installed service identity remain C3d and C6–C8. | `test_conformance.py::test_ic1_*`, `test_ic27_*` |
 | IC-2 | Covered: an `availability` field is refused and leaves every table unchanged; no liveness input exists. | `test_conformance.py::test_ic2_*` |
 | IC-3 | Covered for missing, invalid, unverifiable, expired, revoked and insufficient proof. | `test_ports.py` |
 | IC-4 | Covered: denials precede task lookup (unknown task still yields `401`; store spy untouched). | `test_ports.py::test_ic4_*` |
