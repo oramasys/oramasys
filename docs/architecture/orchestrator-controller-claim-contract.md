@@ -183,10 +183,13 @@ Every request passes, in this order, before any task or idempotency row is read:
 
 Default ports deny everything. A port that raises is treated as a denial.
 
-Round projections (IC-28) are resolved through the injected RoundResolver before
-capability or state lookup. A missing resolver, zero or many canonical records, a
-resolver failure, or a canonical id that differs from the projection refuses `400`
-without calling capability or mutating the store.
+Round projections (IC-28) are resolved through the injected RoundResolver after
+transport verification and before capability or state lookup. A missing resolver,
+zero or many canonical records, a resolver failure, or a canonical id that differs
+from the projection refuses `400` without calling capability or mutating the store.
+An unverified transport is refused first, so it cannot probe which round records
+exist. A verified caller without a capability can still tell the round refusal codes
+apart; returning one uniform external code is an open choice for the IC-28 owner.
 
 **2026-11-06 operator-confirmed timing rule (CL-1).** The controller samples
 an aware clock again after capability verification and propagates the verified

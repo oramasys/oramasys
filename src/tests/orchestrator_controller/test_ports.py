@@ -300,6 +300,17 @@ def test_ic28_round_resolution_failure_fails_closed(store, clock, grants) -> Non
     assert table_snapshot(store, "tasks", "leases", "idempotency") == before
 
 
+@pytest.mark.parametrize("records", [[], [RoundRecord("round-1"), RoundRecord("round-1")]])
+def test_ic28_round_lookup_waits_for_a_verified_transport(store, clock, grants, records) -> None:
+    """IC-28: an unverified caller cannot probe round records; transport refuses first."""
+    resolver = RoundResolverDouble(records)
+    refusal = _refused(_round_service(store, clock, grants, resolver),
+                      raw(correlation_round_ref="round-1"), transport=None)
+    assert refusal.code == "transport.unverified"
+    assert resolver.calls == []
+    assert grants.calls == []
+
+
 def test_ic28_round_projection_is_optional_when_absent(store, clock, grants) -> None:
     """IC-28: no round projection skips the resolver and still admits the claim."""
     resolver = RoundResolverDouble([RoundRecord("round-1")])

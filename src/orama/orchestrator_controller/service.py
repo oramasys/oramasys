@@ -91,8 +91,8 @@ class ControllerService:
             request = ClaimRequest.from_mapping(
                 body, header=header, header_validator=header_validator
             )
-            self._check_round_projection(request)
             self._check_transport(transport)
+            self._check_round_projection(request)
             admission = self._check_capability(request)
             return self._store.apply_admitted(request, admission)
         except ClaimRefused as refusal:
@@ -100,7 +100,11 @@ class ControllerService:
             raise
 
     def _check_round_projection(self, request: ClaimRequest) -> None:
-        """Resolve a round projection before capability or state lookup (IC-28)."""
+        """Resolve a round projection before capability or state lookup (IC-28).
+
+        Runs after transport verification so an unverified caller cannot probe which
+        round records exist through the distinct round refusal codes.
+        """
         if request.correlation_round_ref is None:
             return
         if self._round_resolver is None:
