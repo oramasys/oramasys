@@ -150,6 +150,18 @@ _CATEGORY_ENUMERATION = re.compile(
 )
 # pytest node ids: ``test_ports.py::test_x`` and the ``::test_x`` shorthand.
 _NODE_ID = re.compile(r"::test[A-Za-z0-9_*]*")
+# Qualified code symbols (``module.py::name``, ``[Type]::Method``) use ``::`` like IPv6.
+_QUALIFIED_SYMBOL = re.compile(r"[\w.\[\]]+::[A-Za-z_][\w.]*")
+_HEX_OR_COLON = re.compile(r"[0-9A-Fa-f:]+")
+
+
+def _strip_code_symbols(line: str) -> str:
+    """Blank qualified code symbols; an all-hex ``a::b`` stays because it can be IPv6."""
+    return _QUALIFIED_SYMBOL.sub(
+        lambda match: match.group(0) if _HEX_OR_COLON.fullmatch(match.group(0)) else " ", line
+    )
+
+
 # source file:line references, which contain a colon that is not a port.
 _FILE_LINE = re.compile(
     r"`?[A-Za-z0-9_./-]+\.(?:py|md|txt|js|ts|json|ya?ml|toml|cfg|ini|sh):[0-9]+(?::[0-9]+)?`?"
@@ -173,7 +185,7 @@ def _scan_line(line: str) -> bool:
         return False
     if _ABSOLUTE_PATH.search(line) or _HOME_PATH.search(line):
         return True
-    candidate = _NODE_ID.sub(" ", _FILE_LINE.sub(" ", line))
+    candidate = _strip_code_symbols(_NODE_ID.sub(" ", _FILE_LINE.sub(" ", line)))
     if "\\" in candidate and not _PATH_LIKE_BACKSLASH.search(candidate):
         candidate = candidate.replace("\\", "")
     return contains_topology(candidate)
@@ -229,6 +241,8 @@ def test_ic22_published_controller_docs_are_clean() -> None:
         "10.0.0.7",
         "fe80::1",
         "build-host:8080",
+        "fe80::abcd",
+        "2001:db8::1",
         "localhost",
         "printer.local",
         "nas.lan",
@@ -252,7 +266,10 @@ def test_ic22_document_scan_clean_control(tmp_path: Path) -> None:
         "ref = refs/heads/reviewed\n"
         "version = 1\n"
         "test = test_store.py::test_source_line_mismatch_is_refused\n"
-        "skip = test_migrations.py:42\n",
+        "skip = test_migrations.py:42\n"
+        "symbol = `migrations.py::apply_migrations`\n"
+        "init = `store.py::ControllerStore.__init__` calls it\n"
+        "move = `[System.IO.File]::Move(source, destination)` without overwrite\n",
         encoding="utf-8",
     )
     assert _scan_document(doc) == []
