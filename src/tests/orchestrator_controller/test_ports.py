@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import timedelta
 from pathlib import Path
 
@@ -408,6 +409,38 @@ def test_ic25_denials_are_audited_without_proof_material(tmp_path, store, clock,
     for path in Path(tmp_path / "state").iterdir():
         data = path.read_bytes()
         assert secret.encode() not in data and PROOF.encode() not in data
+
+
+def test_ic25_refusal_under_write_contention_keeps_its_code_and_no_proof(
+    tmp_path, clock, grants
+) -> None:
+    """IC-25: under a held write lock the refusal is still returned with its own code.
+
+    Pins today's documented best-effort audit: the audit row for a refusal made while
+    another writer holds the lock is dropped, never retried later, and no proof material
+    reaches any table or database file. Whether that row must be durable is the contract
+    owner's decision (matrix IC-25).
+    """
+    store = ControllerStore(tmp_path / "state" / "c.db", clock=clock, busy_timeout=0.05)
+    declare(store)
+    service = _service(store, clock, grants)
+    secret = "forged-proof-under-contention-0123"
+    blocker = sqlite3.connect(tmp_path / "state" / "c.db", isolation_level=None)
+    blocker.execute("BEGIN IMMEDIATE")
+    try:
+        refusal = _refused(service, raw(capability_proof=secret))
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+    assert (refusal.code, refusal.status) == ("capability.invalid", 401)
+    assert _audit_outcomes(store) == []
+    _refused(service, raw(capability_proof=secret, idempotency_key="k2"))
+    assert _audit_outcomes(store) == [("agent-a", "claim", "refused:capability.invalid")]
+    blob = repr(table_snapshot(store, *ALL_TABLES))
+    assert secret not in blob and PROOF not in blob
+    for path in Path(tmp_path / "state").iterdir():
+        assert secret.encode() not in path.read_bytes()
+    store.close()
 
 
 def test_refusal_messages_carry_only_the_code(store, clock, grants) -> None:
