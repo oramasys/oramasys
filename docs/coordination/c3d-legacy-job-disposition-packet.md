@@ -222,6 +222,30 @@ matches the source hash recorded before the move. A skipped move can exit
 successfully. On a partial move stop, record all file locations and do not
 open the store. Keep all moved-aside files.
 
+**Refusal audit spool (IC-25).** Stores run by controller code with the
+durable refusal audit keep refusals that could not get the write lock in a
+fourth name beside the database: the directory
+`<store-db>.refusal-audit-spool`, one `event-*.json` file per refusal, each
+naming its own store id. Legacy schema-1 stores from before that change have
+none. Treat it as part of the store in every step:
+
+- Section 4 report: after quiescing, record whether the spool exists and the
+  number and SHA-256 of its `event-*.json` files. Any write transaction by
+  the same store moves its own records into `audit`, so a spool that is
+  empty before the backup leaves nothing outside the sealed backup.
+- Backup: the SQLite online backup does not contain spooled records. If the
+  spool is not empty, keep it with the original store (do not copy it into
+  the backup directory as if it were part of the backup) and record its
+  listing beside the backup hash.
+- Moves: require the destination spool name to be absent too, and move the
+  spool together with main, WAL and SHM to the matching
+  `quarantine-`, `rejected-` or `damaged-<run-id>.db.refusal-audit-spool`
+  name, or back to the live name, with the same no-clobber and verify rules.
+- New or restored store: confirm the live spool name is absent before the
+  first open. A fresh store ignores records whose store id is not its own and
+  leaves them in place, but they then sit beside the wrong store; move them
+  back to the store they name.
+
 For a backup restore, verify that the sealed backup is standalone (no WAL
 or SHM) and matches its recorded SHA-256. Quiesce all processes, preserve
 the current files as above and confirm all three live names are absent.
