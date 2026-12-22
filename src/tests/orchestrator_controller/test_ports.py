@@ -516,6 +516,30 @@ def test_ic25_refusal_that_cannot_be_spooled_is_a_determinate_busy(tmp_path, clo
     store.close()
 
 
+def test_ic25_spool_from_another_store_is_never_imported(tmp_path, clock, grants) -> None:
+    """IC-25: a spooled record carries its store id, so a new store at the same path ignores it.
+
+    This is the C3d quarantine case: the original store moves aside and an empty store is
+    created under the live name. Records left in the spool must not enter the new store.
+    """
+    store = _contended_store(tmp_path, clock)
+    blocker = _hold_write_lock(tmp_path)
+    try:
+        _refused(_service(store, clock, grants), raw(capability_proof="forged-quarantine"))
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+    store.close()
+    for name in ("c.db", "c.db-wal", "c.db-shm"):
+        live = tmp_path / "state" / name
+        if live.exists():
+            live.rename(tmp_path / "state" / f"quarantined-{name}")
+    fresh = ControllerStore(tmp_path / "state" / "c.db", clock=clock, busy_timeout=0.05)
+    assert _audit_outcomes(fresh) == []
+    assert len(_spool_files(tmp_path)) == 1
+    fresh.close()
+
+
 def test_ic25_malformed_spool_record_is_kept_and_does_not_block_writes(tmp_path, clock, grants) -> None:
     """IC-25: an unreadable spool record stays for review and never blocks a transaction."""
     store = _contended_store(tmp_path, clock)

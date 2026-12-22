@@ -55,7 +55,9 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 # one file per record, until the next write transaction moves them into ``audit``.
 _SPOOL_SUFFIX = ".refusal-audit-spool"
 _SPOOL_EVENT_ID = re.compile(r"event-[0-9a-f]{32}")
-_SPOOL_KEYS = frozenset({"event_id", "actor", "action", "outcome", "policy_version", "occurred_at"})
+_SPOOL_KEYS = frozenset(
+    {"store_id", "event_id", "actor", "action", "outcome", "policy_version", "occurred_at"}
+)
 _SPOOL_MAX_BYTES = 4096
 _MICRO = timedelta(microseconds=1)
 _READABLE_TABLES = frozenset(
@@ -745,7 +747,8 @@ class ControllerStore:
     def _spool_refusal(self, *, actor: str, action: str, outcome: str) -> None:
         """Durably park one refusal audit record; refuse ``controller.busy`` if that fails."""
         event_id = f"event-{secrets.token_hex(16)}"
-        record = {"event_id": event_id, "actor": actor, "action": action, "outcome": outcome,
+        record = {"store_id": self._store_id, "event_id": event_id, "actor": actor,
+                  "action": action, "outcome": outcome,
                   "policy_version": POLICY_VERSION, "occurred_at": to_micros(self._clock())}
         data = canonical_json(record).encode("utf-8")
         try:
@@ -787,11 +790,14 @@ class ControllerStore:
             return []
         if not stat.S_ISDIR(status.st_mode):
             return []
+        owner = db.execute("SELECT value FROM controller_meta WHERE key = 'store_id'").fetchone()
+        if owner is None:
+            return []  # a store without an identity yet cannot own any spooled record
         drained = []
         for path in sorted(self._spool.glob("event-*.json")):
-            row = _read_spooled_refusal(path)
+            row = _read_spooled_refusal(path, str(owner[0]))
             if row is None:
-                continue  # left in place for review; never blocks a transaction
+                continue  # malformed or another store's record: kept for review, never blocking
             db.execute(
                 "INSERT OR IGNORE INTO audit (event_id, actor, action, outcome, lineage,"
                 " policy_version, occurred_at) VALUES (?, ?, ?, ?, NULL, ?, ?)",
@@ -812,8 +818,8 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def _read_spooled_refusal(path: Path) -> tuple[str, str, str, str, str, int] | None:
-    """Return a spooled refusal as an audit row, or ``None`` when it is not well formed."""
+def _read_spooled_refusal(path: Path, store_id: str) -> tuple[str, str, str, str, str, int] | None:
+    """Return a spooled refusal as an audit row, or ``None`` if malformed or another store's."""
     try:
         status = os.lstat(path)
         if not stat.S_ISREG(status.st_mode) or status.st_size > _SPOOL_MAX_BYTES:
@@ -822,6 +828,8 @@ def _read_spooled_refusal(path: Path) -> tuple[str, str, str, str, str, int] | N
     except (OSError, ValueError):
         return None
     if not isinstance(record, dict) or set(record) != _SPOOL_KEYS:
+        return None
+    if record["store_id"] != store_id:
         return None
     event_id, actor, action = record["event_id"], record["actor"], record["action"]
     outcome, policy, occurred = record["outcome"], record["policy_version"], record["occurred_at"]
