@@ -6,13 +6,16 @@ document's section 9 maps every IC to its evidence or records it as out of slice
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import os
 import pwd
+import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -543,6 +546,27 @@ def _nobody_prefix() -> list[str]:
     return ["sudo", "-n", "-u", "nobody"]
 
 
+def _untraversable_ancestors(path: Path) -> list[Path]:
+    """Return ``path`` and its ancestors that other OS users cannot traverse (no o+x)."""
+    return [p for p in (path, *path.parents) if not stat.S_IMODE(p.stat().st_mode) & 0o001]
+
+
+@contextlib.contextmanager
+def _nobody_workspace():
+    """Yield a fresh 0711 directory under the shared temp root that other users can reach.
+
+    ``/tmp`` is world-traversable on POSIX hosts; pytest's ``tmp_path`` and the macOS
+    per-user ``TMPDIR`` are not. The directory and everything in it is removed afterwards.
+    """
+    root = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())
+    workspace = Path(tempfile.mkdtemp(prefix="ic1-sole-writer-", dir=root)).resolve()
+    try:
+        os.chmod(workspace, 0o711)
+        yield workspace
+    finally:
+        shutil.rmtree(workspace)
+
+
 def _run_as_nobody(code: str, *args: str) -> subprocess.CompletedProcess:
     """Run ``code`` as nobody through passwordless sudo."""
     return subprocess.run(
@@ -560,6 +584,19 @@ def test_ic1_controller_store_is_private_mode_0600_in_0700_dir(tmp_path) -> None
     store.close()
 
 
+def test_ic1_nobody_workspace_is_traversable_by_other_users(tmp_path) -> None:
+    """IC-1: the cross-user test needs a workspace every ancestor of which others can traverse.
+
+    pytest's ``tmp_path`` sits under 0700 per-user directories, so another OS user cannot
+    reach it at all; a denial there would prove nothing about the store's own mode.
+    """
+    assert _untraversable_ancestors(tmp_path) != []
+    with _nobody_workspace() as workspace:
+        assert _untraversable_ancestors(workspace) == []
+        assert stat.S_IMODE(workspace.stat().st_mode) == 0o711
+    assert not workspace.exists()
+
+
 def test_ic1_sole_writer_cross_principal_write_is_denied(tmp_path) -> None:
     """IC-1: nobody cannot write a controller-owned 0600 claim table while the controller holds it open.
 
@@ -569,59 +606,61 @@ def test_ic1_sole_writer_cross_principal_write_is_denied(tmp_path) -> None:
     or when the harness cannot drop privileges without passwordless sudo.
     """
     _nobody_prefix()
-    original_mode = stat.S_IMODE(tmp_path.stat().st_mode)
-    os.chmod(tmp_path, 0o711)
+    with _nobody_workspace() as workspace:
+        _assert_sole_writer_denial(workspace)
+
+
+def _assert_sole_writer_denial(workspace: Path) -> None:
+    """Run the positive control and the denial inside a workspace other users can reach."""
+    assert _untraversable_ancestors(workspace) == [], "nobody cannot reach the workspace"
+    open_dir = workspace / "open"
+    open_store = ControllerStore(open_dir / "controller.db", clock=FakeClock(), lease_ttl=timedelta(seconds=30))
+    declare(open_store)
+    open_store.close()
+    os.chmod(open_dir, 0o777)
+    os.chmod(open_dir / "controller.db", 0o666)
+    open_write = _run_as_nobody(_COMPETING_WRITER, str(open_dir / "controller.db"))
+    assert open_write.returncode == 0, open_write.stderr
+    assert json.loads(open_write.stdout)["ok"] is True, open_write.stdout
+
+    base = workspace / "restricted"
+    controller_db = base / "controller.db"
+    ready = base / "ready"
+    receipt_path = base / "receipt.json"
+    go = base / "go"
+    controller = subprocess.Popen(
+        [sys.executable, "-c", _SOLE_WRITER_CONTROLLER,
+         str(controller_db), str(ready), str(receipt_path), str(go)],
+        cwd=REPO_ROOT, env={"PYTHONPATH": str(REPO_ROOT / "src")},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
     try:
-        open_dir = tmp_path / "open"
-        open_store = ControllerStore(open_dir / "controller.db", clock=FakeClock(), lease_ttl=timedelta(seconds=30))
-        declare(open_store)
-        open_store.close()
-        os.chmod(open_dir, 0o777)
-        os.chmod(open_dir / "controller.db", 0o666)
-        open_write = _run_as_nobody(_COMPETING_WRITER, str(open_dir / "controller.db"))
-        assert open_write.returncode == 0, open_write.stderr
-        assert json.loads(open_write.stdout)["ok"] is True
+        deadline = time.monotonic() + 30
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.exists(), controller.stderr.read()
+        assert receipt_path.exists(), controller.stderr.read()
+        assert json.loads(receipt_path.read_text())["task_state"] == "claimed"
+        assert stat.S_IMODE(controller_db.stat().st_mode) == 0o600
+        os.chmod(base, 0o711)
 
-        base = tmp_path / "restricted"
-        controller_db = base / "controller.db"
-        ready = base / "ready"
-        receipt_path = base / "receipt.json"
-        go = base / "go"
-        controller = subprocess.Popen(
-            [sys.executable, "-c", _SOLE_WRITER_CONTROLLER,
-             str(controller_db), str(ready), str(receipt_path), str(go)],
-            cwd=REPO_ROOT, env={"PYTHONPATH": str(REPO_ROOT / "src")},
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
+        denied = _run_as_nobody(_COMPETING_WRITER, str(controller_db))
+        assert denied.returncode == 0, denied.stderr
+        refused = json.loads(denied.stdout)
+        assert refused["ok"] is False
+        assert ("OperationalError" in refused["error"] or "unable to open" in refused["error"]
+                or "readonly" in refused["error"])
+
+        con = sqlite3.connect(f"file:{controller_db}?mode=ro", uri=True)
         try:
-            deadline = time.monotonic() + 30
-            while not ready.exists() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert ready.exists(), controller.stderr.read()
-            assert receipt_path.exists(), controller.stderr.read()
-            assert json.loads(receipt_path.read_text())["task_state"] == "claimed"
-            assert stat.S_IMODE(controller_db.stat().st_mode) == 0o600
-            os.chmod(base, 0o711)
-
-            denied = _run_as_nobody(_COMPETING_WRITER, str(controller_db))
-            assert denied.returncode == 0, denied.stderr
-            refused = json.loads(denied.stdout)
-            assert refused["ok"] is False
-            assert ("OperationalError" in refused["error"] or "unable to open" in refused["error"]
-                    or "readonly" in refused["error"])
-
-            con = sqlite3.connect(f"file:{controller_db}?mode=ro", uri=True)
-            try:
-                assert con.execute("SELECT state FROM tasks WHERE task_id = 'task-1'").fetchone() == ("claimed",)
-                assert {row[0] for row in con.execute("SELECT task_id FROM tasks")} == {"task-1"}
-                assert con.execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 1
-            finally:
-                con.close()
+            assert con.execute("SELECT state FROM tasks WHERE task_id = 'task-1'").fetchone() == ("claimed",)
+            assert {row[0] for row in con.execute("SELECT task_id FROM tasks")} == {"task-1"}
+            assert con.execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 1
         finally:
-            go.touch()
-            assert controller.wait(timeout=30) == 0, controller.stderr.read()
+            con.close()
     finally:
-        os.chmod(tmp_path, original_mode)
+        go.touch()
+        assert controller.wait(timeout=30) == 0, controller.stderr.read()
 
 
 # --- IC-2: observations never mutate ---------------------------------------------------------
