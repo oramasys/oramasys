@@ -13,10 +13,14 @@ Job-claim leases here are separate from the execution run leases in
 """
 from __future__ import annotations
 
+import contextlib
 import hmac
 import json
+import os
+import re
 import secrets
 import sqlite3
+import stat
 import time
 import threading
 from collections.abc import Callable, Iterator
@@ -26,7 +30,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from orama.graph.private_store import prepare_private_store
+from orama.graph.private_store import prepare_private_store, safe_replace
 from orama.orchestrator_controller.envelope import (
     ClaimRequest,
     canonical_json,
@@ -38,7 +42,7 @@ from orama.orchestrator_controller.envelope import (
 )
 from orama.orchestrator_controller.migrations import apply_migrations
 from orama.orchestrator_controller.outbox import ALLOWLIST_DIGEST, OutboxEvent, build_redacted_payload
-from orama.orchestrator_controller.refusals import ClaimRefused
+from orama.orchestrator_controller.refusals import REFUSAL_STATUS, ClaimRefused
 
 Clock = Callable[[], datetime]
 POLICY_VERSION = "controller-claim-policy-v1"
@@ -47,6 +51,12 @@ MIN_LEASE_TTL = timedelta(seconds=1)
 MAX_LEASE_TTL = timedelta(days=1)
 MAX_SWEEP_LIMIT = 10_000
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+# IC-25: refusal audit records that could not be written under lock contention wait here,
+# one file per record, until the next write transaction moves them into ``audit``.
+_SPOOL_SUFFIX = ".refusal-audit-spool"
+_SPOOL_EVENT_ID = re.compile(r"event-[0-9a-f]{32}")
+_SPOOL_KEYS = frozenset({"event_id", "actor", "action", "outcome", "policy_version", "occurred_at"})
+_SPOOL_MAX_BYTES = 4096
 _MICRO = timedelta(microseconds=1)
 _READABLE_TABLES = frozenset(
     {"tasks", "leases", "idempotency", "outbox", "audit", "maintenance_owner",
@@ -181,6 +191,7 @@ class ControllerStore:
         self._ttl = lease_ttl // _MICRO
         self._lock = threading.Lock()
         prepared = prepare_private_store(path)
+        self._spool = prepared.with_name(prepared.name + _SPOOL_SUFFIX)
         self._db = sqlite3.connect(
             str(prepared), isolation_level=None, check_same_thread=False, timeout=float(busy_timeout)
         )
@@ -251,6 +262,7 @@ class ControllerStore:
                     raise ClaimRefused("controller.busy") from error
                 raise
             try:
+                drained = self._drain_refusal_spool(self._db)
                 yield self._db
             except BaseException:
                 self._db.execute("ROLLBACK")
@@ -262,6 +274,9 @@ class ControllerStore:
                 if "locked" in str(error) or "busy" in str(error):
                     raise ClaimRefused("controller.busy") from error
                 raise
+            for path in drained:
+                with contextlib.suppress(OSError):
+                    path.unlink()  # a leftover is re-drained and ignored by its unique event id
 
     def _now(self, db: sqlite3.Connection) -> int:
         """Return the effective controller time and persist the monotonic high-water mark."""
@@ -705,8 +720,11 @@ class ControllerStore:
         """Audit a refused request without proof material (IC-25).
 
         ``principal_hint`` is stored only when it is a valid opaque identifier; otherwise the
-        actor is recorded as ``unknown``. A busy database drops the audit row rather than
-        blocking the refusal; the refusal itself is still returned to the caller.
+        actor is recorded as ``unknown``. When the write lock cannot be obtained, the record is
+        spooled durably next to the store and enters ``audit`` in the next write transaction,
+        so the refusal keeps its own code and its audit row is never dropped. If the record can
+        be neither written nor spooled, the caller gets ``controller.busy`` instead of an
+        unaudited refusal.
         """
         try:
             actor = validate_opaque_id(principal_hint, "principal")
@@ -720,7 +738,111 @@ class ControllerStore:
                 self._record(db, now, actor=actor, action=action, outcome=f"refused:{code}",
                              lineage=None, policy_version=POLICY_VERSION, event=None)
         except ClaimRefused:
-            return
+            self._spool_refusal(actor=actor, action=action, outcome=f"refused:{code}")
+
+    # --- IC-25 refusal audit spool ---------------------------------------------------------
+
+    def _spool_refusal(self, *, actor: str, action: str, outcome: str) -> None:
+        """Durably park one refusal audit record; refuse ``controller.busy`` if that fails."""
+        event_id = f"event-{secrets.token_hex(16)}"
+        record = {"event_id": event_id, "actor": actor, "action": action, "outcome": outcome,
+                  "policy_version": POLICY_VERSION, "occurred_at": to_micros(self._clock())}
+        data = canonical_json(record).encode("utf-8")
+        try:
+            self._ensure_spool_directory()
+            temporary = self._spool / f".{event_id}.tmp"
+            flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_BINARY", 0))
+            descriptor = os.open(temporary, flags, 0o600)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(descriptor, view):]
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            safe_replace(temporary, self._spool / f"{event_id}.json")
+            _fsync_directory(self._spool)
+        except OSError as error:
+            raise ClaimRefused("controller.busy") from error
+
+    def _ensure_spool_directory(self) -> None:
+        """Create the private spool directory once; refuse links and widened permissions."""
+        try:
+            os.mkdir(self._spool, 0o700)
+            _fsync_directory(self._spool.parent)
+        except FileExistsError:
+            pass
+        status = os.lstat(self._spool)
+        if not stat.S_ISDIR(status.st_mode):
+            raise NotADirectoryError(f"{self._spool.name} is not a directory")
+        if os.name == "posix" and (stat.S_IMODE(status.st_mode) & 0o077 or status.st_uid != os.geteuid()):
+            raise PermissionError(f"{self._spool.name} is not private to the controller")
+
+    def _drain_refusal_spool(self, db: sqlite3.Connection) -> list[Path]:
+        """Insert every well-formed spooled record into ``audit``; return the files consumed."""
+        try:
+            status = os.lstat(self._spool)
+        except FileNotFoundError:
+            return []
+        if not stat.S_ISDIR(status.st_mode):
+            return []
+        drained = []
+        for path in sorted(self._spool.glob("event-*.json")):
+            row = _read_spooled_refusal(path)
+            if row is None:
+                continue  # left in place for review; never blocks a transaction
+            db.execute(
+                "INSERT OR IGNORE INTO audit (event_id, actor, action, outcome, lineage,"
+                " policy_version, occurred_at) VALUES (?, ?, ?, ?, NULL, ?, ?)",
+                row,
+            )
+            drained.append(path)
+        return drained
+
+
+def _fsync_directory(path: Path) -> None:
+    """Flush a directory entry on POSIX; Windows has no directory handle to flush."""
+    if os.name != "posix":
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _read_spooled_refusal(path: Path) -> tuple[str, str, str, str, str, int] | None:
+    """Return a spooled refusal as an audit row, or ``None`` when it is not well formed."""
+    try:
+        status = os.lstat(path)
+        if not stat.S_ISREG(status.st_mode) or status.st_size > _SPOOL_MAX_BYTES:
+            return None
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or set(record) != _SPOOL_KEYS:
+        return None
+    event_id, actor, action = record["event_id"], record["actor"], record["action"]
+    outcome, policy, occurred = record["outcome"], record["policy_version"], record["occurred_at"]
+    if not isinstance(event_id, str) or _SPOOL_EVENT_ID.fullmatch(event_id) is None:
+        return None
+    if path.name != f"{event_id}.json":
+        return None
+    if actor != "unknown":
+        try:
+            validate_opaque_id(actor, "principal")
+        except ValueError:
+            return None
+    if not isinstance(action, str) or not action.isidentifier():
+        return None
+    if not isinstance(outcome, str) or not outcome.startswith("refused:"):
+        return None
+    if outcome.removeprefix("refused:") not in REFUSAL_STATUS or policy != POLICY_VERSION:
+        return None
+    if isinstance(occurred, bool) or not isinstance(occurred, int) or occurred < 0:
+        return None
+    return event_id, actor, action, outcome, policy, occurred
 
 
 _TASK_SELECT = (

@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 from datetime import timedelta
 from pathlib import Path
 
@@ -411,35 +413,119 @@ def test_ic25_denials_are_audited_without_proof_material(tmp_path, store, clock,
         assert secret.encode() not in data and PROOF.encode() not in data
 
 
-def test_ic25_refusal_under_write_contention_keeps_its_code_and_no_proof(
-    tmp_path, clock, grants
-) -> None:
-    """IC-25: under a held write lock the refusal is still returned with its own code.
-
-    Pins today's documented best-effort audit: the audit row for a refusal made while
-    another writer holds the lock is dropped, never retried later, and no proof material
-    reaches any table or database file. Whether that row must be durable is the contract
-    owner's decision (matrix IC-25).
-    """
+def _contended_store(tmp_path, clock) -> ControllerStore:
+    """A store whose writers give up on the SQLite lock after 50 ms."""
     store = ControllerStore(tmp_path / "state" / "c.db", clock=clock, busy_timeout=0.05)
     declare(store)
-    service = _service(store, clock, grants)
-    secret = "forged-proof-under-contention-0123"
+    return store
+
+
+def _hold_write_lock(tmp_path):
+    """Open a second connection holding SQLite's write lock until it is rolled back."""
     blocker = sqlite3.connect(tmp_path / "state" / "c.db", isolation_level=None)
     blocker.execute("BEGIN IMMEDIATE")
+    return blocker
+
+
+def _spool_files(tmp_path) -> list[Path]:
+    """Return the spooled refusal records next to the test store."""
+    spool = tmp_path / "state" / "c.db.refusal-audit-spool"
+    return sorted(spool.glob("event-*.json")) if spool.is_dir() else []
+
+
+def test_ic25_refusal_under_write_contention_is_spooled_then_audited(tmp_path, clock, grants) -> None:
+    """IC-25: a refusal made while the write lock is held is never dropped from the audit.
+
+    The refusal keeps its own code; its audit record waits in a private spool and enters
+    the audit table in the next write transaction, with no proof material anywhere.
+    """
+    store = _contended_store(tmp_path, clock)
+    service = _service(store, clock, grants)
+    secret = "forged-proof-under-contention-0123"
+    blocker = _hold_write_lock(tmp_path)
     try:
         refusal = _refused(service, raw(capability_proof=secret))
+        assert (refusal.code, refusal.status) == ("capability.invalid", 401)
+        assert _audit_outcomes(store) == []
+        spooled = _spool_files(tmp_path)
+        assert len(spooled) == 1
+        if os.name == "posix":
+            assert stat.S_IMODE(spooled[0].stat().st_mode) == 0o600
+            assert stat.S_IMODE(spooled[0].parent.stat().st_mode) == 0o700
     finally:
         blocker.execute("ROLLBACK")
         blocker.close()
-    assert (refusal.code, refusal.status) == ("capability.invalid", 401)
-    assert _audit_outcomes(store) == []
     _refused(service, raw(capability_proof=secret, idempotency_key="k2"))
-    assert _audit_outcomes(store) == [("agent-a", "claim", "refused:capability.invalid")]
+    assert _audit_outcomes(store) == [("agent-a", "claim", "refused:capability.invalid")] * 2
+    assert _spool_files(tmp_path) == []
     blob = repr(table_snapshot(store, *ALL_TABLES))
     assert secret not in blob and PROOF not in blob
-    for path in Path(tmp_path / "state").iterdir():
-        assert secret.encode() not in path.read_bytes()
+    for path in Path(tmp_path / "state").rglob("*"):
+        if path.is_file():
+            assert secret.encode() not in path.read_bytes()
+    store.close()
+
+
+def test_ic25_spooled_refusal_is_audited_when_the_store_reopens(tmp_path, clock, grants) -> None:
+    """IC-25: a spooled refusal survives a restart and is drained when the store opens."""
+    store = _contended_store(tmp_path, clock)
+    blocker = _hold_write_lock(tmp_path)
+    try:
+        _refused(_service(store, clock, grants), raw(capability_proof="forged-reopen"))
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+    store.close()
+    reopened = ControllerStore(tmp_path / "state" / "c.db", clock=clock, busy_timeout=0.05)
+    assert _audit_outcomes(reopened) == [("agent-a", "claim", "refused:capability.invalid")]
+    assert _spool_files(tmp_path) == []
+    reopened.close()
+
+
+def test_ic25_replayed_spool_record_is_not_audited_twice(tmp_path, clock, grants) -> None:
+    """IC-25: a spool file left by a crash after commit is ignored by its unique event id."""
+    store = _contended_store(tmp_path, clock)
+    service = _service(store, clock, grants)
+    blocker = _hold_write_lock(tmp_path)
+    try:
+        _refused(service, raw(capability_proof="forged-replay"))
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+    (spooled,) = _spool_files(tmp_path)
+    saved = spooled.read_bytes()
+    _refused(service, raw(capability_proof="forged-replay", idempotency_key="k2"))
+    spooled.write_bytes(saved)
+    _refused(service, raw(capability_proof="forged-replay", idempotency_key="k3"))
+    assert len(_audit_outcomes(store)) == 3
+    assert _spool_files(tmp_path) == []
+    store.close()
+
+
+def test_ic25_refusal_that_cannot_be_spooled_is_a_determinate_busy(tmp_path, clock, grants) -> None:
+    """IC-25: if the audit record can be neither written nor spooled, the caller gets 503."""
+    store = _contended_store(tmp_path, clock)
+    (tmp_path / "state" / "c.db.refusal-audit-spool").write_text("not a directory", encoding="utf-8")
+    blocker = _hold_write_lock(tmp_path)
+    try:
+        refusal = _refused(_service(store, clock, grants), raw(capability_proof="forged-nospool"))
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+    assert (refusal.code, refusal.status) == ("controller.busy", 503)
+    store.close()
+
+
+def test_ic25_malformed_spool_record_is_kept_and_does_not_block_writes(tmp_path, clock, grants) -> None:
+    """IC-25: an unreadable spool record stays for review and never blocks a transaction."""
+    store = _contended_store(tmp_path, clock)
+    spool = tmp_path / "state" / "c.db.refusal-audit-spool"
+    spool.mkdir(mode=0o700)
+    bad = spool / f"event-{'0' * 32}.json"
+    bad.write_text('{"event_id": "event-zz"}', encoding="utf-8")
+    _refused(_service(store, clock, grants), raw(capability_proof="forged-bad"))
+    assert _audit_outcomes(store) == [("agent-a", "claim", "refused:capability.invalid")]
+    assert bad.exists()
     store.close()
 
 
