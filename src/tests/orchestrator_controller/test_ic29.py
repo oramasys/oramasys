@@ -121,6 +121,37 @@ _REQUEST_WORKER = harness.WORKER_PRELUDE + (
 )
 
 
+_STUB_VALIDATOR = '''"""Stand-in for the Core claim-header validator."""
+from types import MappingProxyType
+
+CLAIM_HEADER_ALLOWLIST_DIGEST = "0" * 64
+
+
+def validate_claim_header(header, *, task_id, principal_id):
+    """Accept a header bound to the request's task and principal."""
+    if header["correlation"]["task_id"] != task_id or header["actor"]["principal_id"] != principal_id:
+        raise ValueError("header is bound to another request")
+    return MappingProxyType(header)
+'''
+
+
+@pytest.fixture
+def stub_core(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Enable header mode against a stand-in Core source root and return that root.
+
+    These tests check the harness, not Core, so they must run in every environment. Skipping
+    them where the pinned Core has no validator would exceed the skip allowance of the
+    compatibility oracle cells. The real validator is exercised by the IC-29 runner.
+    """
+    package = tmp_path / "stub-core" / "perpetua_core"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "agent_envelope.py").write_text(_STUB_VALIDATOR, encoding="utf-8")
+    monkeypatch.setenv(harness.HEADER_ENV, "1")
+    monkeypatch.setenv("C3C_CORE_SRC", str(package.parent))
+    return str(package.parent)
+
+
 def _run_worker(script: str, env: dict[str, str]) -> subprocess.CompletedProcess:
     """Run a worker script in a fresh interpreter with exactly ``env``."""
     return subprocess.run([sys.executable, "-c", script], cwd=REPO_ROOT, env=env,
@@ -137,23 +168,18 @@ def test_worker_without_header_mode_runs_headerless_and_never_imports_core(monke
     assert '"header": false' in result.stdout
 
 
-def test_worker_in_header_mode_carries_a_validated_header(monkeypatch) -> None:
+def test_worker_in_header_mode_carries_a_validated_header(stub_core: str) -> None:
     """Header mode: the worker attaches the shared hook and its parsed request has a header."""
-    core_src = _core_source_or_skip()
-    monkeypatch.setenv(harness.HEADER_ENV, "1")
-    monkeypatch.setenv("C3C_CORE_SRC", core_src)
     env = harness.worker_env()
-    assert env[harness.HEADER_ENV] == "1" and core_src in env["PYTHONPATH"]
+    assert env[harness.HEADER_ENV] == "1" and stub_core in env["PYTHONPATH"]
     result = _run_worker(_REQUEST_WORKER, env)
     assert result.returncode == 0, result.stderr
     assert '"header": true' in result.stdout
 
 
-def test_worker_that_skips_the_attach_fails_loudly_in_header_mode(monkeypatch) -> None:
+@pytest.mark.usefixtures("stub_core")
+def test_worker_that_skips_the_attach_fails_loudly_in_header_mode() -> None:
     """The worker assertion bites: a worker that drops the header attach fails in header mode."""
-    core_src = _core_source_or_skip()
-    monkeypatch.setenv(harness.HEADER_ENV, "1")
-    monkeypatch.setenv("C3C_CORE_SRC", core_src)
     broken = _REQUEST_WORKER.replace("harness.attach_in_worker()", "pass", 1)
     assert broken != _REQUEST_WORKER
     result = _run_worker(broken, harness.worker_env())
