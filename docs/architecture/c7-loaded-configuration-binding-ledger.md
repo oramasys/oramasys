@@ -79,6 +79,23 @@ wheel/import verifier binding, Phylax pin observation, D6 approval, and both
 C8 hosts remain unobserved. A synthetic match is `qualification:
 incomplete-synthetic`.
 
+### Windows host inputs decided by the operator (2026-12-24)
+
+Decisions only. Nothing here is wired, observed or qualified, and the host row
+in section 2 stays `Pending` until the macOS decisions are in and C8 observes
+both hosts.
+
+| Input | Windows decision |
+| --- | --- |
+| Service identity | A dedicated non-admin local account |
+| Service manager | A Scheduled Task running as that account |
+| Loader chain, installed artifacts, environment overrides, reload | Open. No production entrypoint exists to choose |
+| Evidence location, access, integrity, retention | Private folder outside any user profile, limited to the service account, SYSTEM and Administrators; SHA-256 lists; kept one year after the host is qualified or replaced; operator-owned |
+| Filesystem identity proof | Not required yet. Stays `unsupported` until a separate tested design exists |
+| Capture failure at startup | Start, but hold all work until it is fixed. No work is served while held |
+
+The synthetic harness is unchanged: it still refuses consumption on a capture
+failure.
 
 The binding holds a private in-process snapshot of the complete synthetic
 effective result. It never serializes that snapshot into either evidence
