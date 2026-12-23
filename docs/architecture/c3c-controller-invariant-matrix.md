@@ -145,6 +145,9 @@ Linux container, CPython 3.12 and 3.11, controller code and tests at `a6d7672`:
 - The IC-1 denial body, run once by hand as root with `nobody` as the competing writer: the open positive control
   was written and the private store was refused, in both modes. The pytest case itself still runs in CI only.
 - Rest of the repository, `src/tests` without the controller suite: **2931 passed, 5 skipped, 0 failed** (3.12).
+- At `c602f84` two of the skipped tests no longer need Core: the controller suite gives **337 passed, 2 skipped,
+  0 failed** on both versions. The `production`, `core-r3` and `policy-r3` oracle cells met their result gate on 3.12,
+  with the IC-1 cross-user test left out because the run was root.
 
 Each batch also passed on its own before consolidation. Running them together found two
 defects that no single batch showed, both fixed here: the merged C3d packet tripped the
