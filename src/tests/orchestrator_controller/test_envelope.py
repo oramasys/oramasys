@@ -1,6 +1,7 @@
 """C2a: the claim request envelope (doc 68 section 4.2, IC-7/IC-8 partial, IC-28, IC-29)."""
 from __future__ import annotations
 
+from collections import UserDict
 from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
@@ -110,7 +111,7 @@ def test_valid_header_with_stub_validator_is_accepted_and_semantics_unchanged() 
     parsed = ClaimRequest.from_mapping(raw(), header=header, header_validator=_stub_validator)
     baseline = request()
     assert parsed.claim_header is not None
-    assert dict(parsed.claim_header) == header
+    assert _thaw(parsed.claim_header) == header  # lists become tuples in the sealed snapshot
     assert parsed.request_digest() == baseline.request_digest()
     assert parsed.operation == baseline.operation
     assert parsed.task_id == baseline.task_id
@@ -131,6 +132,139 @@ def test_mutable_header_returned_by_validator_is_refused() -> None:
 
     refusal = _refused_with_header(raw(), {"envelope_kind": "claim"}, validator)
     assert (refusal.code, refusal.status) == ("header.invalid", 400)
+
+
+def _thaw(value: object) -> object:
+    """Convert a sealed header snapshot back to plain dicts and lists for comparison."""
+    if isinstance(value, Mapping):
+        return {key: _thaw(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw(item) for item in value]
+    return value
+
+
+def _snapshot_of(result: object) -> Mapping[str, object]:
+    """Parse with a validator returning ``result`` and return the stored header snapshot."""
+    def validator(header: Mapping[str, object], *, task_id: str, principal_id: str) -> object:
+        """Return the configured result regardless of input."""
+        return result
+
+    parsed = ClaimRequest.from_mapping(raw(), header={"x": 1}, header_validator=validator)
+    assert parsed.claim_header is not None
+    return parsed.claim_header
+
+
+def _assert_sealed(header: Mapping[str, object]) -> None:
+    """Assert the root and a nested mapping and sequence reject mutation."""
+    with pytest.raises(TypeError):
+        header["new"] = 1  # type: ignore[index]
+    with pytest.raises(TypeError):
+        header["nested"]["inner"] = 2  # type: ignore[index]
+    with pytest.raises(TypeError):
+        header["nested"]["items"][0] = 9  # type: ignore[index]
+    with pytest.raises(AttributeError):
+        header["nested"]["items"].append(9)  # type: ignore[index,attr-defined]
+
+
+def test_header_snapshot_is_detached_and_recursively_immutable() -> None:
+    """IC-29: mutating the caller's header or the validator's result cannot change the evidence."""
+    original = {"nested": {"inner": 1, "items": [1, {"deep": "a"}]}, "flag": True, "none": None}
+    sealed_input = _stub_header("task-1", "agent-a", "card-stub-1")
+    parsed = ClaimRequest.from_mapping(raw(), header=sealed_input, header_validator=_stub_validator)
+    assert parsed.claim_header is not None
+    sealed_input["actor"]["principal_id"] = "someone-else"  # type: ignore[index]
+    sealed_input["out_of_scope_refs"].append("late")  # type: ignore[attr-defined]
+    assert parsed.claim_header["actor"]["principal_id"] == "agent-a"  # type: ignore[index]
+    assert parsed.claim_header["out_of_scope_refs"] == ()
+    result = MappingProxyType(original)
+    header = _snapshot_of(result)
+    original["nested"]["inner"] = 99  # type: ignore[index]
+    original["nested"]["items"].append(3)  # type: ignore[index,attr-defined]
+    original["nested"]["items"][1]["deep"] = "b"  # type: ignore[index]
+    original["added"] = 1
+    assert _thaw(header) == {"nested": {"inner": 1, "items": [1, {"deep": "a"}]}, "flag": True, "none": None}
+    _assert_sealed(header)
+    with pytest.raises(TypeError):
+        header["nested"]["items"][1]["deep"] = "c"  # type: ignore[index]
+
+
+def test_header_user_dict_result_is_detached_not_trusted() -> None:
+    """IC-29: a UserDict is not a ``dict`` but is still mutable, so only a snapshot is stored."""
+    source = UserDict({"nested": {"inner": 1, "items": [1]}})
+    header = _snapshot_of(source)
+    source["nested"]["inner"] = 5
+    source["nested"]["items"].append(2)
+    source["other"] = 1
+    assert _thaw(header) == {"nested": {"inner": 1, "items": [1]}}
+    assert not isinstance(header, UserDict)
+    _assert_sealed(header)
+
+
+def test_header_snapshot_works_with_nested_mapping_proxies_and_tuples() -> None:
+    """IC-29: an already sealed header (the Core validator's shape) is re-sealed without loss."""
+    sealed = MappingProxyType({"nested": MappingProxyType({"inner": 1, "items": (1, 2.5, "x", None, False)})})
+    header = _snapshot_of(sealed)
+    assert _thaw(header) == {"nested": {"inner": 1, "items": [1, 2.5, "x", None, False]}}
+    _assert_sealed(header)
+
+
+def _cyclic() -> Mapping[str, object]:
+    """Build a mapping that contains itself."""
+    loop: dict[str, object] = {}
+    loop["self"] = loop
+    return MappingProxyType({"loop": loop})
+
+
+def _deep(depth: int) -> Mapping[str, object]:
+    """Build a mapping nested ``depth`` levels."""
+    value: object = 1
+    for _ in range(depth):
+        value = [value]
+    return MappingProxyType({"deep": value})
+
+
+class _RaisingMapping(Mapping):
+    """A mapping whose iteration fails."""
+
+    def __getitem__(self, key: str) -> object:
+        """Fail like a broken validator result."""
+        raise RuntimeError("broken")
+
+    def __iter__(self):
+        """Yield a key whose value then fails."""
+        yield "a"
+
+    def __len__(self) -> int:
+        """Report one entry."""
+        return 1
+
+
+@pytest.mark.parametrize("result", [
+    MappingProxyType({1: "non-string key"}),
+    MappingProxyType({"nested": {2: "non-string key"}}),
+    MappingProxyType({"value": object()}),
+    MappingProxyType({"value": {"a", "set"}}),
+    MappingProxyType({"value": b"bytes"}),
+    MappingProxyType({"value": ("ok", frozenset())}),
+    _cyclic(),
+    _deep(100),
+    _RaisingMapping(),
+])
+def test_header_with_unsupported_or_unfreezable_content_is_refused(result: Mapping[str, object]) -> None:
+    """IC-29: non-string keys, unsupported types, cycles and excessive depth refuse ``header.invalid``."""
+    def validator(header: Mapping[str, object], *, task_id: str, principal_id: str) -> object:
+        """Return the configured result regardless of input."""
+        return result
+
+    refusal = _refused_with_header(raw(), {"x": 1}, validator)
+    assert (refusal.code, refusal.status) == ("header.invalid", 400)
+
+
+def test_header_shared_substructure_is_not_mistaken_for_a_cycle() -> None:
+    """IC-29: the same list referenced twice is a DAG, not a cycle, and is accepted."""
+    shared = [1, 2]
+    header = _snapshot_of(MappingProxyType({"a": shared, "b": shared}))
+    assert _thaw(header) == {"a": [1, 2], "b": [1, 2]}
 
 
 def test_digest_excludes_the_header() -> None:

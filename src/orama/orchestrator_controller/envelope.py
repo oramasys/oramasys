@@ -18,6 +18,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Literal, Protocol, cast
 
 from orama.orchestrator_controller.refusals import ClaimRefused
@@ -30,6 +31,9 @@ LINEAGE_KEYS: frozenset[str] = frozenset(
     {"on_behalf_of", "prior_agent", "prior_agent_status", "takeover", "superseded_ref"}
 )
 SCHEMA_VERSION = "1"
+_HEADER_MAX_DEPTH = 32
+_HEADER_MAX_NODES = 10_000
+_HEADER_SCALARS = (str, int, float, bool, type(None))
 
 _OPAQUE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _SOURCE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@+-]{0,199}")
@@ -85,8 +89,39 @@ class HeaderValidator(Protocol):
         task_id: str,
         principal_id: str,
     ) -> Mapping[str, object]:
-        """Return a validated immutable header; raise or refuse when invalid."""
+        """Return a validated non-``dict`` mapping; raise or refuse when invalid.
+
+        The controller stores a detached, recursively immutable snapshot of the result, so
+        the validator need not (and cannot) hand over mutable evidence by reference.
+        """
         ...
+
+
+def _freeze_header(value: object, depth: int, budget: list[int], path: frozenset[int]) -> object:
+    """Return a detached, recursively immutable copy of a JSON-like header value.
+
+    Mappings become ``MappingProxyType`` over a fresh ``dict``; lists and tuples become tuples;
+    ``str``, ``int``, ``float``, ``bool`` and ``None`` pass through. Anything else, a non-string
+    key, a cycle, or a structure deeper or larger than the fixed bounds raises ``ValueError``.
+    """
+    budget[0] -= 1
+    if budget[0] < 0 or depth > _HEADER_MAX_DEPTH:
+        raise ValueError("header is too large or too deep")
+    if type(value) in _HEADER_SCALARS:
+        return value
+    if isinstance(value, (Mapping, list, tuple)):
+        if id(value) in path:
+            raise ValueError("header is cyclic")
+        inner = path | {id(value)}
+        if isinstance(value, Mapping):
+            frozen: dict[str, object] = {}
+            for key, item in value.items():
+                if type(key) is not str:
+                    raise ValueError("header keys must be strings")
+                frozen[key] = _freeze_header(item, depth + 1, budget, inner)
+            return MappingProxyType(frozen)
+        return tuple(_freeze_header(item, depth + 1, budget, inner) for item in value)
+    raise ValueError("header carries an unsupported value type")
 
 
 def contains_topology(text: str) -> bool:
@@ -170,9 +205,9 @@ class ClaimRequest:
     """One validated, immutable controller mutation request.
 
     ``capability_proof`` and ``lease_token`` are excluded from ``repr`` so they cannot reach
-    logs through formatting. An optional ``claim_header`` carries validated Doc 69 evidence;
-    it is excluded from the request digest and from equality. Construct instances through
-    ``from_mapping``.
+    logs through formatting. An optional ``claim_header`` carries a detached, recursively
+    immutable snapshot of validated Doc 69 evidence; it is excluded from the request digest
+    and from equality. Construct instances through ``from_mapping``.
     """
 
     schema_version: str
@@ -207,7 +242,8 @@ class ClaimRequest:
         ``envelope.invalid``. The round projection is resolved by the injected RoundResolver in
         the service before capability or state lookup. When ``header`` is supplied, the
         injected ``header_validator`` must validate it against the canonical task/principal;
-        the validated immutable header is attached as evidence and excluded from the digest.
+        a detached, recursively immutable snapshot of the validated header is attached as
+        evidence and excluded from the digest.
         A header without a validator fails closed with ``header.missing_validator``.
         Nothing is looked up here.
         """
@@ -244,14 +280,23 @@ class ClaimRequest:
         task_id: str,
         principal_id: str,
     ) -> Mapping[str, object]:
-        """Run the injected validator and require an immutable validated mapping."""
+        """Run the injected validator and return a detached immutable snapshot of its result.
+
+        The result must be a mapping other than a plain ``dict``. It is copied recursively
+        (see ``_freeze_header``) so later mutation of the validator's own objects, or of the
+        caller's input, cannot change the stored evidence. A defect refuses ``header.invalid``.
+        """
         try:
             validated = validator(header, task_id=task_id, principal_id=principal_id)
         except Exception as error:  # noqa: BLE001 - a failing validator is a denial, not a 500
             raise ClaimRefused("header.invalid") from error
         if not isinstance(validated, Mapping) or isinstance(validated, dict):
             raise ClaimRefused("header.invalid")
-        return validated
+        try:
+            snapshot = _freeze_header(validated, 0, [_HEADER_MAX_NODES], frozenset())
+        except Exception as error:  # noqa: BLE001 - hostile mapping
+            raise ClaimRefused("header.invalid") from error
+        return cast(Mapping[str, object], snapshot)
 
     @classmethod
     def _parse(cls, body: Mapping[str, object]) -> ClaimRequest:
