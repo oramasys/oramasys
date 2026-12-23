@@ -7,41 +7,25 @@ import Core (IC-26); the validator is injected as a callable.
 """
 from __future__ import annotations
 
-import importlib.util
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
+
+from . import harness
+from .harness import core_source, header_mode
 
 TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CONTROLLER_PACKAGE = REPO_ROOT / "src" / "orama" / "orchestrator_controller"
 
 
-def _core_source() -> str | None:
-    """Return the Core source root holding the claim-header validator, if present.
-
-    ``C3C_CORE_SRC`` names a Core checkout's ``src`` directory. Without it, an importable
-    ``perpetua_core`` package is used when it ships ``agent_envelope.py``.
-    """
-    configured = os.environ.get("C3C_CORE_SRC")
-    if configured:
-        roots = [Path(configured)]
-    else:
-        spec = importlib.util.find_spec("perpetua_core")
-        origin = spec.origin if spec is not None else None
-        roots = [Path(origin).parent.parent] if origin else []
-    for root in roots:
-        if (root / "perpetua_core" / "agent_envelope.py").is_file():
-            return str(root)
-    return None
-
-
 def _core_source_or_skip() -> str:
     """Return the Core source root, or skip; ``C3C_REQUIRE_IC29=1`` turns the skip into a failure."""
-    core_src = _core_source()
+    core_src = core_source()
     if core_src is not None:
         return core_src
     reason = "IC-29: Core validator unavailable; set C3C_CORE_SRC or install it on PYTHONPATH"
@@ -67,7 +51,7 @@ def test_header_hook_mode_is_consistent() -> None:
     from .support import raw
 
     parsed = ClaimRequest.from_mapping(raw())
-    if os.environ.get("C3C_HEADER_ATTACHED") == "1":
+    if header_mode():
         assert parsed.claim_header is not None
     else:
         assert parsed.claim_header is None
@@ -121,3 +105,153 @@ def test_ic29_full_suite_with_valid_header() -> None:
         "IC-29: header-attached child reported no passing tests\n"
         f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
     )
+
+
+# --- workers and process helpers (harness.py) ------------------------------------------------
+
+_REQUEST_WORKER = harness.WORKER_PRELUDE + (
+    "from orama.orchestrator_controller.envelope import ClaimRequest\n"
+    "import json\n"
+    "body = {'schema_version': '1', 'operation': 'claim', 'task_id': 'task-1', 'principal': 'agent-a',\n"
+    "        'idempotency_key': 'k', 'expected_task_version': 1, 'source_ref': 'refs/heads/reviewed',\n"
+    "        'expected_base_sha': '0123456789abcdef0123456789abcdef01234567'}\n"
+    "request = ClaimRequest.from_mapping(body)\n"
+    "harness.check_request_mode(request)\n"
+    "print(json.dumps({'header': request.claim_header is not None}))\n"
+)
+
+
+def _run_worker(script: str, env: dict[str, str]) -> subprocess.CompletedProcess:
+    """Run a worker script in a fresh interpreter with exactly ``env``."""
+    return subprocess.run([sys.executable, "-c", script], cwd=REPO_ROOT, env=env,
+                          capture_output=True, text=True, timeout=60, check=False)
+
+
+def test_worker_without_header_mode_runs_headerless_and_never_imports_core(monkeypatch) -> None:
+    """Default mode: the worker's request has no header and Core is not imported."""
+    monkeypatch.delenv(harness.HEADER_ENV, raising=False)
+    env = harness.worker_env()
+    assert harness.HEADER_ENV not in env
+    result = _run_worker(_REQUEST_WORKER, env)
+    assert result.returncode == 0, result.stderr
+    assert '"header": false' in result.stdout
+
+
+def test_worker_in_header_mode_carries_a_validated_header(monkeypatch) -> None:
+    """Header mode: the worker attaches the shared hook and its parsed request has a header."""
+    core_src = _core_source_or_skip()
+    monkeypatch.setenv(harness.HEADER_ENV, "1")
+    monkeypatch.setenv("C3C_CORE_SRC", core_src)
+    env = harness.worker_env()
+    assert env[harness.HEADER_ENV] == "1" and core_src in env["PYTHONPATH"]
+    result = _run_worker(_REQUEST_WORKER, env)
+    assert result.returncode == 0, result.stderr
+    assert '"header": true' in result.stdout
+
+
+def test_worker_that_skips_the_attach_fails_loudly_in_header_mode(monkeypatch) -> None:
+    """The worker assertion bites: a worker that drops the header attach fails in header mode."""
+    core_src = _core_source_or_skip()
+    monkeypatch.setenv(harness.HEADER_ENV, "1")
+    monkeypatch.setenv("C3C_CORE_SRC", core_src)
+    broken = _REQUEST_WORKER.replace("harness.attach_in_worker()", "pass", 1)
+    assert broken != _REQUEST_WORKER
+    result = _run_worker(broken, harness.worker_env())
+    assert result.returncode != 0
+    assert "no validated claim header" in result.stderr
+
+
+def test_unavailable_validator_in_a_header_mode_worker_is_a_failure(monkeypatch, tmp_path) -> None:
+    """Header mode never silently downgrades: no Core on the worker's path is a hard failure."""
+    monkeypatch.setenv(harness.HEADER_ENV, "1")
+    monkeypatch.setenv("C3C_CORE_SRC", str(tmp_path / "no-core"))
+    with pytest.raises(harness.HeaderValidatorUnavailable):
+        harness.worker_env()
+    # Shadow any installed Core with one that ships no validator, so the outcome does not
+    # depend on which Core version the environment happens to provide.
+    shadow = tmp_path / "core-without-validator" / "perpetua_core"
+    shadow.mkdir(parents=True)
+    (shadow / "__init__.py").write_text("", encoding="utf-8")
+    env = {harness.HARNESS_ENV: str(Path(harness.__file__).resolve()), harness.HEADER_ENV: "1",
+           "PYTHONPATH": os.pathsep.join((str(shadow.parent), str(REPO_ROOT / "src")))}
+    result = _run_worker(_REQUEST_WORKER, env)
+    assert result.returncode != 0
+    assert "HeaderValidatorUnavailable" in result.stderr
+
+
+_SILENT_CHILD = (
+    "import sys, time\nsys.stderr.write('boot banner\\n'); sys.stderr.flush()\ntime.sleep(600)\n"
+)
+
+
+def _spawn(code: str) -> subprocess.Popen:
+    """Start a child that writes to piped stdout and stderr."""
+    return subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+
+
+def test_require_file_stops_and_reaps_a_child_that_never_signals_ready(tmp_path) -> None:
+    """A silent live child times out quickly, is reaped, and its stderr is reported (no pipe hang)."""
+    child = _spawn(_SILENT_CHILD)
+    started = time.monotonic()
+    with pytest.raises(AssertionError, match="timed out") as caught:
+        harness.require_file(tmp_path / "ready", child, timeout=1.0, what="probe")
+    assert time.monotonic() - started < 30
+    assert child.poll() is not None, "the child must be reaped, not orphaned"
+    assert "boot banner" in str(caught.value)
+
+
+def test_require_file_reports_a_child_that_exits_early(tmp_path) -> None:
+    """A child that dies before signalling is reported at once with its returncode and stderr."""
+    child = _spawn("import sys; sys.stderr.write('crashed early'); sys.exit(7)")
+    with pytest.raises(AssertionError, match=r"exited early \(returncode=7\)") as caught:
+        harness.require_file(tmp_path / "ready", child, timeout=30, what="probe")
+    assert "crashed early" in str(caught.value)
+
+
+def test_finish_child_times_out_reaps_and_reports(tmp_path) -> None:
+    """A child that never exits is stopped, reaped and reported rather than waited on forever."""
+    child = _spawn(_SILENT_CHILD)
+    with pytest.raises(AssertionError, match="did not exit") as caught:
+        harness.finish_child(child, timeout=1.0, what="probe")
+    assert child.poll() is not None
+    assert "boot banner" in str(caught.value)
+
+
+def test_reaping_stops_children_on_error() -> None:
+    """Children started inside the block are stopped even when the block raises."""
+    children: list[subprocess.Popen] = []
+    with pytest.raises(RuntimeError), harness.reaping(children):
+        children.append(_spawn(_SILENT_CHILD))
+        raise RuntimeError("boom")
+    assert children[0].poll() is not None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX users")
+def test_nobody_prefix_skips_when_sudo_is_missing(monkeypatch, tmp_path) -> None:
+    """A non-root host without sudo skips instead of raising FileNotFoundError."""
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(pytest.skip.Exception, match="sudo is not installed"):
+        harness.nobody_prefix()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX users")
+def test_nobody_prefix_probe_is_bounded_by_a_timeout(monkeypatch) -> None:
+    """The sudo probe passes a timeout, and a hung probe skips instead of hanging the suite."""
+    import pwd
+
+    seen: dict[str, object] = {}
+
+    def hung(command, **kwargs):
+        """Record the probe's keyword arguments, then behave as if sudo hung."""
+        seen.update(kwargs)
+        raise subprocess.TimeoutExpired(command, kwargs.get("timeout", 0))
+
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(harness.shutil, "which", lambda name: "/synthetic/bin/sudo")
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: object())
+    monkeypatch.setattr(subprocess, "run", hung)
+    with pytest.raises(pytest.skip.Exception, match="timed out"):
+        harness.nobody_prefix()
+    assert isinstance(seen.get("timeout"), (int, float)) and seen["timeout"] > 0

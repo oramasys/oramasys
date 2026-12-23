@@ -1,6 +1,7 @@
 """C3b: transactional outbox, redaction before egress and delivery safety (IC-5, IC-17, IC-21..IC-23)."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import sqlite3
@@ -28,6 +29,7 @@ from orama.orchestrator_controller.service import ControllerService
 from orama.orchestrator_controller.store import ControllerStore
 
 from .doubles import ATTESTED, AUDIENCE, Grant, GrantTableVerifier, TransportDouble
+from .harness import WORKER_PRELUDE, worker_env
 from .support import (
     ALL_TABLES,
     CLAIM_TABLES,
@@ -143,22 +145,53 @@ def test_ic22_topology_in_identifiers_is_refused_at_intake(field_name, value) ->
 
 # --- published documents ---------------------------------------------------------------------
 
-# A line that lists the categories the scanner rejects is documentation, not a value.
-_CATEGORY_ENUMERATION = re.compile(
-    r"(?:fragments?|literals|hosts)\b.*(?:localhost|\.local|\.lan|\.internal|\.home|\.localdomain|host:port)",
-    re.IGNORECASE | re.DOTALL,
+# A line that lists the categories the scanner rejects is documentation, not a value. Only the
+# bare category names are exempt (a wrapped list may name them before the keyword); every other
+# token on the line is still scanned.
+_ENUMERATION_CONTEXT = re.compile(r"(?:fragments?|literals|hosts)\b", re.IGNORECASE)
+_ENUMERATION_TOKEN = re.compile(
+    r"(?<![\w.-])(?:localhost|\.(?:local|lan|internal|home|localdomain)|host:port)(?![\w-]|:[0-9])",
+    re.IGNORECASE,
 )
 # pytest node ids: ``test_ports.py::test_x`` and the ``::test_x`` shorthand.
 _NODE_ID = re.compile(r"::test[A-Za-z0-9_*]*")
 # Qualified code symbols (``module.py::name``, ``[Type]::Method``) use ``::`` like IPv6.
 _QUALIFIED_SYMBOL = re.compile(r"[\w.\[\]]+::[A-Za-z_][\w.]*")
-_HEX_OR_COLON = re.compile(r"[0-9A-Fa-f:]+")
+
+
+def _strip_enumeration_tokens(line: str) -> str:
+    """Blank the bare category names listed after an enumeration keyword; keep everything else."""
+    if _ENUMERATION_CONTEXT.search(line) is None:
+        return line
+    return _ENUMERATION_TOKEN.sub(" ", line)
+
+
+# A colon-hex token standing on its own: after a space, quote, ``[`` or ``=``, but not after a
+# word, dot, colon or ``]`` (those are the left side of a qualified symbol).
+_IPV6_CANDIDATE = re.compile(r"(?<![\w.:\]])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,}(?![0-9A-Za-z:])")
+
+
+def _has_ipv6_literal(line: str) -> bool:
+    """Return whether ``line`` holds a standalone IPv6 literal, whatever punctuation follows it."""
+    return any(
+        any(char != ":" for char in match.group(0)) and _is_ipv6_literal(match.group(0))
+        for match in _IPV6_CANDIDATE.finditer(line)
+    )
+
+
+def _is_ipv6_literal(text: str) -> bool:
+    """Return whether ``text`` (optionally after a ``[``) parses as an IPv6 address."""
+    try:
+        ipaddress.IPv6Address(text.removeprefix("["))
+    except ValueError:
+        return False
+    return True
 
 
 def _strip_code_symbols(line: str) -> str:
-    """Blank qualified code symbols; an all-hex ``a::b`` stays because it can be IPv6."""
+    """Blank qualified code symbols; anything that parses as an IPv6 literal stays visible."""
     return _QUALIFIED_SYMBOL.sub(
-        lambda match: match.group(0) if _HEX_OR_COLON.fullmatch(match.group(0)) else " ", line
+        lambda match: match.group(0) if _is_ipv6_literal(match.group(0)) else " ", line
     )
 
 
@@ -181,11 +214,12 @@ _ABSOLUTE_PATH = re.compile(
 
 def _scan_line(line: str) -> bool:
     """Return whether one documentation line contains a topology fragment."""
-    if _CATEGORY_ENUMERATION.search(line):
-        return False
+    line = _strip_enumeration_tokens(line)
     if _ABSOLUTE_PATH.search(line) or _HOME_PATH.search(line):
         return True
     candidate = _strip_code_symbols(_NODE_ID.sub(" ", _FILE_LINE.sub(" ", line)))
+    if _has_ipv6_literal(_NODE_ID.sub(" ", _FILE_LINE.sub(" ", line))):
+        return True
     if "\\" in candidate and not _PATH_LIKE_BACKSLASH.search(candidate):
         candidate = candidate.replace("\\", "")
     return contains_topology(candidate)
@@ -273,6 +307,51 @@ def test_ic22_document_scan_clean_control(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert _scan_document(doc) == []
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    ["[fe80::abcd]", "[fe80::abcd]:8080", "[2001:db8::abcd]:443", "[::abcd]", "fe80::abcd%eth0",
+     "[fe80::abcd%eth0]", "2001:db8::", "fe80::abcd:1", "2001:db8:0:0:0:0:0:1",
+     "fe80::abcd.", "gw[fe80::abcd]", "fe80::abcd_", "2001:db8::beef."],
+)
+def test_ic22_document_scan_keeps_ipv6_literals_visible(tmp_path: Path, fragment: str) -> None:
+    """IC-22: bracketed, ported, zoned and compressed IPv6 literals are never stripped as symbols."""
+    doc = tmp_path / "dirty.md"
+    doc.write_text(f"endpoint = {fragment}\n", encoding="utf-8")
+    assert _scan_document(doc), f"scanner hid IPv6 literal {fragment!r}"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "hosts: localhost, 10.0.0.7; logs=/home/agent/secret",
+        "hosts: localhost, 10.0.0.7",
+        "hosts: localhost; logs=/home/agent/secret",
+        "fragments: localhost then printer.local",
+        "literals include localhost:8080",
+        "hosts: `.lan` and nas.lan",
+        "fragments (`.local`, `host:port`) at build-host:8080",
+        "hosts `.home` ~/secret",
+    ],
+)
+def test_ic22_enumeration_exempts_only_the_category_names(line: str) -> None:
+    """IC-22: a category-enumeration line is still scanned for everything but the bare names."""
+    assert _scan_line(line), f"enumeration line hid a real fragment: {line!r}"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "fragments (absolute or home paths, IPv4/IPv6 literals, `localhost`, `.local`/`.lan`/",
+        "`.internal`/`.home` hosts, `host:port`); a match aborts the transaction.",
+        "hosts: localhost, .local, .lan, .internal, .home, .localdomain, host:port",
+        "`[System.IO.File]::Add`, `[Type]::Dead`, `module.py::add` and `test_x.py::Face`",
+    ],
+)
+def test_ic22_enumeration_syntax_alone_is_clean(line: str) -> None:
+    """IC-22: naming the rejected categories, including a wrapped list, is documentation."""
+    assert not _scan_line(line)
 
 
 def test_egress_scan_failure_aborts_the_transition(store, monkeypatch) -> None:
@@ -468,7 +547,7 @@ def test_ic17_pending_outbox_survives_restart(tmp_path, clock) -> None:
 def test_ic17_process_killed_mid_publish(tmp_path) -> None:
     """Kill the controller inside the sink; restart delivers the row and reissues no lease."""
     state = tmp_path / "state"
-    script = textwrap.dedent(
+    script = WORKER_PRELUDE + textwrap.dedent(
         f"""
         import os
         from datetime import UTC, datetime, timedelta
@@ -485,17 +564,22 @@ def test_ic17_process_killed_mid_publish(tmp_path) -> None:
                  "principal": "agent-a", "idempotency_key": "k1", "expected_task_version": 1,
                  "source_ref": "refs/heads/reviewed",
                  "expected_base_sha": "0123456789abcdef0123456789abcdef01234567"}}
-        store.apply_admitted(ClaimRequest.from_mapping(body), Admission("agent-a"))
+        parsed = ClaimRequest.from_mapping(body)
+        harness.check_request_mode(parsed)
+        store.apply_admitted(parsed, Admission("agent-a"))
 
         class Dying:
+            '''Sink that kills the process on the first delivery.'''
+
             def publish(self, event):
+                '''Die mid-publish.'''
                 os._exit(9)
 
         OutboxPublisher(store, Dying()).publish_pending(limit=10)
         """
     )
     result = subprocess.run([sys.executable, "-c", script], cwd=REPO_ROOT,
-                            env={"PYTHONPATH": str(REPO_ROOT / "src")}, capture_output=True, text=True)
+                            env=worker_env(), capture_output=True, text=True, timeout=60)
     assert result.returncode == 9, result.stderr
     reopened = ControllerStore(state / "controller.db", clock=lambda: datetime.now(UTC),
                                lease_ttl=timedelta(minutes=10))

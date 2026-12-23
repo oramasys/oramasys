@@ -9,7 +9,6 @@ import ast
 import contextlib
 import json
 import os
-import pwd
 import shutil
 import sqlite3
 import stat
@@ -34,6 +33,15 @@ from orama.orchestrator_controller.service import ControllerService
 from orama.orchestrator_controller.store import ControllerStore
 
 from .doubles import ATTESTED, AUDIENCE, Grant, GrantTableVerifier, TransportDouble
+from .harness import (
+    WORKER_PRELUDE,
+    finish_child,
+    nobody_prefix as _nobody_prefix,
+    reaping,
+    require_file,
+    stop_child,
+    worker_env,
+)
 from .support import (
     ALL_TABLES,
     BASE_SHA,
@@ -52,6 +60,8 @@ PACKAGE_DIR = Path(controller_package.__file__).parent
 ALL_OPS = frozenset({"claim", "renew", "complete", "release", "fail"})
 RACE_VOCABULARY = {"task.already_claimed", "task.version_conflict", "controller.busy"}
 WORKERS = [f"worker-{index}" for index in range(10)]
+# POSIX permission modes, effective uids and the ``nobody`` account do not exist on Windows.
+posix_only = pytest.mark.skipif(os.name == "nt", reason="needs POSIX file modes, geteuid and the nobody account")
 
 
 def _grants(*principals: str, tasks: frozenset[str] = frozenset({"task-1"})) -> GrantTableVerifier:
@@ -159,7 +169,7 @@ def test_ten_worker_race_separate_connections(tmp_path) -> None:
         store.close()
 
 
-_PROCESS_WORKER = textwrap.dedent(
+_PROCESS_WORKER = WORKER_PRELUDE + textwrap.dedent(
     """
     import json, sys, time
     from datetime import UTC, datetime, timedelta
@@ -174,6 +184,7 @@ _PROCESS_WORKER = textwrap.dedent(
             "idempotency_key": "claim-" + worker, "expected_task_version": 1,
             "source_ref": "refs/heads/reviewed", "expected_base_sha": sys.argv[5]}
     request = ClaimRequest.from_mapping(body)
+    harness.check_request_mode(request)
     Path(ready).touch()
     deadline = time.monotonic() + 30
     while not Path(go).exists() and time.monotonic() < deadline:
@@ -195,22 +206,24 @@ def test_ten_worker_race_isolated_processes(tmp_path) -> None:
     db = tmp_path / "state" / "controller.db"
     go = tmp_path / "go"
     procs = []
-    for worker in WORKERS:
-        ready = tmp_path / f"ready-{worker}"
-        procs.append((ready, subprocess.Popen(
-            [sys.executable, "-c", _PROCESS_WORKER, str(db), str(go), str(ready), worker, BASE_SHA],
-            cwd=REPO_ROOT, env={"PYTHONPATH": str(REPO_ROOT / "src")},
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )))
-    deadline = time.monotonic() + 60
-    while not all(ready.exists() for ready, _ in procs) and time.monotonic() < deadline:
-        time.sleep(0.01)
-    go.touch()
+    children: list[subprocess.Popen] = []
     outcomes = []
-    for _, proc in procs:
-        out, err = proc.communicate(timeout=60)
-        assert proc.returncode == 0, err
-        outcomes.append(json.loads(out)["outcome"])
+    with reaping(children):
+        for worker in WORKERS:
+            ready = tmp_path / f"ready-{worker}"
+            procs.append((ready, subprocess.Popen(
+                [sys.executable, "-c", _PROCESS_WORKER, str(db), str(go), str(ready), worker, BASE_SHA],
+                cwd=REPO_ROOT, env=worker_env(),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )))
+            children.append(procs[-1][1])
+        for ready, proc in procs:
+            require_file(ready, proc, timeout=60, what="race worker never became ready")
+        go.touch()
+        for _, proc in procs:
+            out, err = proc.communicate(timeout=60)
+            assert proc.returncode == 0, err
+            outcomes.append(json.loads(out)["outcome"])
     assert len(outcomes) == len(WORKERS)
     assert outcomes.count("claimed") == 1
     assert set(outcomes) - {"claimed"} <= RACE_VOCABULARY
@@ -440,12 +453,13 @@ def test_ic27_application_adapter_read_facade_has_no_write_path(tmp_path, clock,
 # --- IC-1 sole-writer OS permission isolation ------------------------------------------------
 
 
-_SOLE_WRITER_CONTROLLER = textwrap.dedent(
+_SOLE_WRITER_CONTROLLER = WORKER_PRELUDE + textwrap.dedent(
     """
     import json, sys, time
     from datetime import UTC, datetime, timedelta
     from pathlib import Path
 
+    from orama.orchestrator_controller.envelope import ClaimRequest
     from orama.orchestrator_controller.ports import (
         CapabilityDecision,
         CapabilityQuery,
@@ -460,7 +474,10 @@ _SOLE_WRITER_CONTROLLER = textwrap.dedent(
 
 
     class Grants:
+        '''Allow every claim for the asking principal.'''
+
         def verify(self, query: CapabilityQuery) -> CapabilityDecision:
+            '''Return an allow decision for the asking principal.'''
             return CapabilityDecision(
                 allowed=True,
                 principal_id=query.principal_id,
@@ -472,7 +489,10 @@ _SOLE_WRITER_CONTROLLER = textwrap.dedent(
 
 
     class Transport:
+        '''Accept every transport attestation.'''
+
         def verify(self, attestation: TransportAttestation) -> TransportDecision:
+            '''Return a verified decision.'''
             return TransportDecision(verified=True)
 
 
@@ -498,10 +518,14 @@ _SOLE_WRITER_CONTROLLER = textwrap.dedent(
         "expected_base_sha": "0123456789abcdef0123456789abcdef01234567",
         "capability_proof": "proof-a",
     }
+    harness.check_request_mode(ClaimRequest.from_mapping(body))
     receipt = service.submit(body, transport=TransportAttestation("channel"))
     Path(receipt_path).write_text(json.dumps({"task_state": receipt.task_state, "lease_id": receipt.lease_id}))
     Path(ready).touch()
+    deadline = time.monotonic() + 60
     while not Path(go).exists():
+        if time.monotonic() > deadline:
+            sys.exit("parent never signalled go; exiting instead of waiting forever")
         time.sleep(0.01)
     store.close()
     """
@@ -530,20 +554,6 @@ _COMPETING_WRITER = textwrap.dedent(
         print(json.dumps({"ok": False, "error": str(error)}))
     """
 )
-
-
-def _nobody_prefix() -> list[str]:
-    """Return the command prefix that runs a child as nobody, skipping when unavailable."""
-    if os.geteuid() == 0:
-        pytest.skip("sole-writer isolation skips when the test itself runs as root")
-    try:
-        pwd.getpwnam("nobody")
-    except KeyError:
-        pytest.skip("nobody account is unavailable")
-    probe = subprocess.run(["sudo", "-n", "-u", "nobody", "true"], capture_output=True)
-    if probe.returncode != 0:
-        pytest.skip("cannot drop to nobody without passwordless sudo")
-    return ["sudo", "-n", "-u", "nobody"]
 
 
 def _untraversable_ancestors(path: Path) -> list[Path]:
@@ -575,6 +585,7 @@ def _run_as_nobody(code: str, *args: str) -> subprocess.CompletedProcess:
     )
 
 
+@posix_only
 def test_ic1_controller_store_is_private_mode_0600_in_0700_dir(tmp_path) -> None:
     """IC-1: the controller creates its database 0600 inside a 0700 directory."""
     store = open_store(tmp_path, FakeClock())
@@ -584,6 +595,7 @@ def test_ic1_controller_store_is_private_mode_0600_in_0700_dir(tmp_path) -> None
     store.close()
 
 
+@posix_only
 def test_ic1_nobody_workspace_is_traversable_by_other_users(tmp_path) -> None:
     """IC-1: the cross-user test needs a workspace every ancestor of which others can traverse.
 
@@ -597,6 +609,7 @@ def test_ic1_nobody_workspace_is_traversable_by_other_users(tmp_path) -> None:
     assert not workspace.exists()
 
 
+@posix_only
 def test_ic1_sole_writer_cross_principal_write_is_denied(tmp_path) -> None:
     """IC-1: nobody cannot write a controller-owned 0600 claim table while the controller holds it open.
 
@@ -631,15 +644,13 @@ def _assert_sole_writer_denial(workspace: Path) -> None:
     controller = subprocess.Popen(
         [sys.executable, "-c", _SOLE_WRITER_CONTROLLER,
          str(controller_db), str(ready), str(receipt_path), str(go)],
-        cwd=REPO_ROOT, env={"PYTHONPATH": str(REPO_ROOT / "src")},
+        cwd=REPO_ROOT, env=worker_env(),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
+    clean = False
     try:
-        deadline = time.monotonic() + 30
-        while not ready.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert ready.exists(), controller.stderr.read()
-        assert receipt_path.exists(), controller.stderr.read()
+        require_file(ready, controller, timeout=30, what="sole-writer controller never became ready")
+        require_file(receipt_path, controller, timeout=0, what="sole-writer controller wrote no receipt")
         assert json.loads(receipt_path.read_text())["task_state"] == "claimed"
         assert stat.S_IMODE(controller_db.stat().st_mode) == 0o600
         os.chmod(base, 0o711)
@@ -658,9 +669,14 @@ def _assert_sole_writer_denial(workspace: Path) -> None:
             assert con.execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 1
         finally:
             con.close()
+        clean = True
     finally:
-        go.touch()
-        assert controller.wait(timeout=30) == 0, controller.stderr.read()
+        with contextlib.suppress(OSError):
+            go.touch()
+        if clean:
+            finish_child(controller, timeout=30, what="sole-writer controller")
+        else:
+            stop_child(controller)
 
 
 # --- IC-2: observations never mutate ---------------------------------------------------------
