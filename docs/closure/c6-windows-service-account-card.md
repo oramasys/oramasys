@@ -26,6 +26,12 @@ the private manifest, never in shared text.
 4. Open a PowerShell session as `<service-account>` by the method your
    operator procedure approves. Do not use `runas` credentials that are
    typed into a script.
+5. Grant access by account SID, or by `<computer>\<account>`. Windows `icacls`
+   rejects the `.\<account>` form ("No mapping between account names and
+   security IDs was done") and grants nothing, so check its exit code.
+6. If a scheduled task supplies the session, set the task priority to 4
+   (normal). The Task Scheduler default of 7 is below normal and would distort
+   the latency cells. Record the process priority with the run context.
 
 ## 1. Record the execution context
 
@@ -95,8 +101,15 @@ manifest (`--senders 8 --sends 300 --send-interval 0.2 --retries 2
 & "<python>" "<run-root>\launch_cell.py" candidate1 "<evidence-out>" "<python>" scripts/benchmark_revocation_availability.py --events 256 --retries 2 --refresher separate --senders 8 --sends 300 --send-interval 0.2 --refresh-interval 15 --label "candidate 1 service-account" --samples-jsonl "<evidence-out>\candidate1.samples.jsonl"
 ```
 
-Repeat the second form for `candidate2` and `candidate3`. Control B is part of
-the full qualification plan and runs only if the manifest lists it.
+Repeat the second form for `candidate2` and `candidate3`.
+
+Control B is part of the full qualification plan and runs only if the manifest
+lists it. The operator added it to the 2026-12-24 manifest. It uses one sender
+with refresh, so its receipt holds 300 sends, not 2,400:
+
+```powershell
+& "<python>" "<run-root>\launch_cell.py" controlB "<evidence-out>" "<python>" scripts/benchmark_revocation_availability.py --events 256 --retries 2 --refresher separate --senders 1 --sends 300 --send-interval 0.2 --refresh-interval 15 --label "control B service-account" --samples-jsonl "<evidence-out>\controlB.samples.jsonl"
+```
 
 ## 4. Check and compare
 
