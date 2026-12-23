@@ -59,6 +59,7 @@ _SPOOL_KEYS = frozenset(
     {"store_id", "event_id", "actor", "action", "outcome", "policy_version", "occurred_at"}
 )
 _SPOOL_MAX_BYTES = 4096
+_SQLITE_INT_MAX = 2**63 - 1
 _MICRO = timedelta(microseconds=1)
 _READABLE_TABLES = frozenset(
     {"tasks", "leases", "idempotency", "outbox", "audit", "maintenance_owner",
@@ -819,13 +820,23 @@ def _fsync_directory(path: Path) -> None:
 
 
 def _read_spooled_refusal(path: Path, store_id: str) -> tuple[str, str, str, str, str, int] | None:
-    """Return a spooled refusal as an audit row, or ``None`` if malformed or another store's."""
+    """Return a spooled refusal as an audit row, or ``None`` if malformed or another store's.
+
+    Never raises for file content: ``None`` leaves the file in place for review and must not
+    block a write or a reopen. ``occurred_at`` is capped at SQLite's signed 64-bit maximum
+    so the later insert cannot overflow.
+    """
     try:
         status = os.lstat(path)
         if not stat.S_ISREG(status.st_mode) or status.st_size > _SPOOL_MAX_BYTES:
             return None
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        with path.open("rb") as handle:
+            data = handle.read(_SPOOL_MAX_BYTES + 1)  # bound the read even if the file grew
+        if len(data) > _SPOOL_MAX_BYTES:
+            return None
+        record = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        # RecursionError is not a ValueError: deeply nested JSON must not block writes
         return None
     if not isinstance(record, dict) or set(record) != _SPOOL_KEYS:
         return None
@@ -848,7 +859,7 @@ def _read_spooled_refusal(path: Path, store_id: str) -> tuple[str, str, str, str
         return None
     if outcome.removeprefix("refused:") not in REFUSAL_STATUS or policy != POLICY_VERSION:
         return None
-    if isinstance(occurred, bool) or not isinstance(occurred, int) or occurred < 0:
+    if isinstance(occurred, bool) or not isinstance(occurred, int) or not 0 <= occurred <= _SQLITE_INT_MAX:
         return None
     return event_id, actor, action, outcome, policy, occurred
 

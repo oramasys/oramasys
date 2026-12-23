@@ -18,6 +18,7 @@ from __future__ import annotations
 import time
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
+from itertools import islice
 
 from orama.orchestrator_controller.envelope import (
     ClaimRequest,
@@ -103,7 +104,12 @@ class ControllerService:
         """Resolve a round projection before capability or state lookup (IC-28).
 
         Runs after transport verification so an unverified caller cannot probe which
-        round records exist through the distinct round refusal codes.
+        round records exist through the distinct round refusal codes. The resolver and
+        everything read from its result (iteration, ``round_id``) are untrusted: any
+        exception raised there, including a foreign ``ClaimRefused``, becomes
+        ``round.resolution_failed`` with the cause chained, so no other stage is blamed.
+        Only the controller's own ``round.not_unique`` and ``envelope.projection_mismatch``
+        are raised outside that boundary.
         """
         if request.correlation_round_ref is None:
             return
@@ -111,22 +117,13 @@ class ControllerService:
             raise ClaimRefused("round.resolver_absent")
         try:
             records = self._round_resolver.resolve(request.correlation_round_ref)
-        except ClaimRefused:
-            raise
-        except Exception as error:
+            candidates = _first_two_records(records)
+            found = getattr(candidates[0], "round_id", None) if len(candidates) == 1 else None
+        except Exception as error:  # noqa: BLE001 - the resolver and its result are untrusted
             raise ClaimRefused("round.resolution_failed") from error
-        if isinstance(records, (list, tuple)):
-            candidates = tuple(records)
-        elif records is None or hasattr(records, "round_id"):
-            candidates = () if records is None else (records,)
-        else:
-            try:
-                candidates = tuple(records)
-            except TypeError as error:
-                raise ClaimRefused("round.resolution_failed") from error
         if len(candidates) != 1:
             raise ClaimRefused("round.not_unique")
-        if getattr(candidates[0], "round_id", None) != request.correlation_round_ref:
+        if type(found) is not str or found != request.correlation_round_ref:
             raise ClaimRefused("envelope.projection_mismatch")
 
     def _check_transport(self, attestation: TransportAttestation | None) -> None:
@@ -181,6 +178,20 @@ class ControllerService:
             raise ClaimRefused("capability.insufficient")
         return Admission(principal_id=request.principal, expires_at=expires, verified_at=post_verify_now,
                          max_age=self._max_admission_age, verified_monotonic=verification_started)
+
+
+def _first_two_records(records: object) -> tuple[object, ...]:
+    """Read at most two records from a resolver result; two already prove non-uniqueness.
+
+    ``None`` is no record and an object exposing ``round_id`` is a single record; anything
+    else is iterated lazily, so an unbounded iterator cannot stall the controller. Errors
+    from iteration or attribute access propagate to the caller's boundary.
+    """
+    if records is None:
+        return ()
+    if not isinstance(records, (list, tuple)) and hasattr(records, "round_id"):
+        return (records,)
+    return tuple(islice(iter(records), 2))  # type: ignore[call-overload]
 
 
 def _capability_instant(value: object) -> datetime:

@@ -20,7 +20,7 @@ from orama.orchestrator_controller.ports import (
 )
 from orama.orchestrator_controller.refusals import ClaimRefused
 from orama.orchestrator_controller.service import ControllerService
-from orama.orchestrator_controller.store import ControllerStore
+from orama.orchestrator_controller.store import POLICY_VERSION, ControllerStore
 
 from .doubles import ATTESTED, AUDIENCE, FixedDecisionVerifier, Grant, GrantTableVerifier, TransportDouble
 from .support import ALL_TABLES, START, FakeClock, declare, open_store, raw, table_snapshot
@@ -303,6 +303,104 @@ def test_ic28_round_resolution_failure_fails_closed(store, clock, grants) -> Non
     assert table_snapshot(store, "tasks", "leases", "idempotency") == before
 
 
+class RaisingRoundResolver:
+    """A RoundResolver double that raises a configured exception from ``resolve``."""
+
+    def __init__(self, error: BaseException) -> None:
+        """Keep the exception to raise."""
+        self.error = error
+
+    def resolve(self, round_ref: str) -> object:
+        """Raise the configured exception."""
+        raise self.error
+
+
+class _LazyFailure:
+    """A resolver result that fails while it is iterated."""
+
+    def __iter__(self):
+        """Yield one record, then fail with a foreign refusal."""
+        yield RoundRecord("round-1")
+        raise ClaimRefused("task.already_claimed")
+
+
+class _FailingAttribute:
+    """A resolver result whose ``round_id`` raises on access."""
+
+    @property
+    def round_id(self) -> str:
+        """Fail like a broken adapter object."""
+        raise RuntimeError("broken record")
+
+
+class _NoIter:
+    """A resolver result that is neither a record nor iterable."""
+
+
+class _Endless:
+    """An unbounded resolver result that counts how many records were read."""
+
+    def __init__(self) -> None:
+        """Start with nothing read."""
+        self.read = 0
+
+    def __iter__(self):
+        """Yield matching records forever."""
+        while True:
+            self.read += 1
+            yield RoundRecord("round-1")
+
+
+def _assert_round_refusal(store, grants, refusal, before_state, before_audit, code) -> None:
+    """Assert public code, 400 status, audit row, and that nothing after the stage ran."""
+    assert (refusal.code, refusal.status) == (code, 400)
+    assert grants.calls == []
+    assert table_snapshot(store, "tasks", "leases", "idempotency") == before_state
+    assert _audit_outcomes(store)[len(before_audit):] == [("agent-a", "claim", f"refused:{code}")]
+
+
+@pytest.mark.parametrize("make", [
+    lambda: RaisingRoundResolver(ClaimRefused("task.already_claimed")),
+    lambda: RaisingRoundResolver(ClaimRefused("capability.invalid")),
+    lambda: RaisingRoundResolver(RuntimeError("boom")),
+    lambda: RoundResolverDouble(_LazyFailure()),
+    lambda: RoundResolverDouble(_FailingAttribute()),
+    lambda: RoundResolverDouble(_NoIter()),
+])
+def test_ic28_every_resolver_failure_is_round_resolution_failed(store, clock, grants, make) -> None:
+    """IC-28: any failure from the resolver or its result is ``round.resolution_failed``.
+
+    A foreign refusal code must not blame a stage that never ran, in the response or the audit.
+    """
+    before_state = table_snapshot(store, "tasks", "leases", "idempotency")
+    before_audit = _audit_outcomes(store)
+    refusal = _refused(_round_service(store, clock, grants, make()), raw(correlation_round_ref="round-1"))
+    _assert_round_refusal(store, grants, refusal, before_state, before_audit, "round.resolution_failed")
+    assert refusal.__cause__ is not None
+
+
+def test_ic28_lazy_failure_after_two_records_is_not_read(store, clock, grants) -> None:
+    """IC-28: two records already prove non-uniqueness, so later iteration errors are not reached."""
+    def records():
+        """Yield two records, then fail if anything reads further."""
+        yield RoundRecord("round-1")
+        yield RoundRecord("round-1")
+        raise RuntimeError("must not be read")
+
+    refusal = _refused(_round_service(store, clock, grants, RoundResolverDouble(records())),
+                      raw(correlation_round_ref="round-1"))
+    assert refusal.code == "round.not_unique"
+
+
+def test_ic28_unbounded_result_reads_only_what_proves_non_uniqueness(store, clock, grants) -> None:
+    """IC-28: an endless result is refused ``round.not_unique`` after reading two records."""
+    endless = _Endless()
+    refusal = _refused(_round_service(store, clock, grants, RoundResolverDouble(endless)),
+                      raw(correlation_round_ref="round-1"))
+    assert refusal.code == "round.not_unique"
+    assert endless.read == 2
+
+
 @pytest.mark.parametrize("records", [[], [RoundRecord("round-1"), RoundRecord("round-1")]])
 def test_ic28_round_lookup_waits_for_a_verified_transport(store, clock, grants, records) -> None:
     """IC-28: an unverified caller cannot probe round records; transport refuses first."""
@@ -550,6 +648,88 @@ def test_ic25_malformed_spool_record_is_kept_and_does_not_block_writes(tmp_path,
     _refused(_service(store, clock, grants), raw(capability_proof="forged-bad"))
     assert _audit_outcomes(store) == [("agent-a", "claim", "refused:capability.invalid")]
     assert bad.exists()
+    store.close()
+
+
+def _spool_record(store: ControllerStore, tmp_path, suffix: str, **override: object) -> Path:
+    """Write one well-formed spool record for ``store`` (with ``override`` fields) and return it."""
+    (owner,) = store._db.execute("SELECT value FROM controller_meta WHERE key = 'store_id'").fetchone()
+    event_id = f"event-{suffix * 32}"
+    record = {"store_id": owner, "event_id": event_id, "actor": "agent-a", "action": "claim",
+              "outcome": "refused:capability.invalid", "policy_version": POLICY_VERSION,
+              "occurred_at": 1}
+    record.update(override)
+    spool = tmp_path / "state" / "c.db.refusal-audit-spool"
+    spool.mkdir(mode=0o700, exist_ok=True)
+    path = spool / f"{event_id}.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    return path
+
+
+def _malformed_spool_files(store, tmp_path) -> list[Path]:
+    """Write malformed spool records that once raised or might raise; return their paths."""
+    paths = [
+        _spool_record(store, tmp_path, "a", occurred_at=2**63),
+        _spool_record(store, tmp_path, "b", occurred_at=2**200),
+        _spool_record(store, tmp_path, "c", actor=["nested"]),
+        _spool_record(store, tmp_path, "d", outcome={"x": 1}),
+    ]
+    deep = paths[0].with_name(f"event-{'e' * 32}.json")
+    deep.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+    nested_value = paths[0].with_name(f"event-{'f' * 32}.json")
+    nested_value.write_text('{"store_id":' + "[" * 1500 + "]" * 1500 + "}", encoding="utf-8")
+    oversized = paths[0].with_name(f"event-{'9' * 32}.json")
+    oversized.write_text(" " * 5000, encoding="utf-8")
+    return [*paths, deep, nested_value, oversized]
+
+
+def test_ic25_malformed_spool_files_never_block_writes_or_reopen(tmp_path, clock, grants) -> None:
+    """IC-25: out-of-range, mistyped, deep or oversized spool files are left alone and block nothing.
+
+    A valid record beside them still drains; no audit row is made from a malformed one.
+    """
+    store = _contended_store(tmp_path, clock)
+    bad = _malformed_spool_files(store, tmp_path)
+    good = _spool_record(store, tmp_path, "1", occurred_at=7)
+    _refused(_service(store, clock, grants), raw(capability_proof="forged-after-bad"))
+    assert [row[7] for row in store._read_all("audit")].count(7) == 1
+    assert len(store._read_all("audit")) == 2
+    assert not good.exists()
+    assert all(path.exists() for path in bad)
+    store.close()
+    reopened = ControllerStore(tmp_path / "state" / "c.db", clock=clock, busy_timeout=0.05)
+    assert len(reopened._read_all("audit")) == 2
+    assert all(path.exists() for path in bad)
+    reopened.close()
+
+
+def test_ic25_recursion_error_while_decoding_a_spool_file_is_malformed(
+    tmp_path, clock, grants, monkeypatch,
+) -> None:
+    """IC-25: a decoder that hits the recursion limit (older Pythons) leaves the file for review."""
+    store = _contended_store(tmp_path, clock)
+    path = _spool_record(store, tmp_path, "2")
+
+    def too_deep(text: str) -> object:
+        """Fail like a JSON decoder on deeply nested input."""
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr("orama.orchestrator_controller.store.json.loads", too_deep)
+    _refused(_service(store, clock, grants), raw(capability_proof="forged-deep"))
+    assert len(store._read_all("audit")) == 1
+    assert path.exists()
+    store.close()
+
+
+def test_ic25_spool_occurred_at_accepts_the_sqlite_integer_maximum(tmp_path, clock, grants) -> None:
+    """IC-25: ``occurred_at`` of exactly 2**63-1 drains; one more is left for review."""
+    store = _contended_store(tmp_path, clock)
+    edge = _spool_record(store, tmp_path, "3", occurred_at=2**63 - 1)
+    over = _spool_record(store, tmp_path, "4", occurred_at=2**63)
+    _refused(_service(store, clock, grants), raw(capability_proof="forged-edge"))
+    assert 2**63 - 1 in [row[7] for row in store._read_all("audit")]
+    assert not edge.exists()
+    assert over.exists()
     store.close()
 
 
