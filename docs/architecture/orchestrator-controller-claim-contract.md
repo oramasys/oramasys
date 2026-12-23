@@ -189,6 +189,9 @@ Round projections (IC-28) are resolved through the injected RoundResolver after
 transport verification and before capability or state lookup. A missing resolver,
 zero or many canonical records, a resolver failure, or a canonical id that differs
 from the projection refuses `400` without calling capability or mutating the store.
+Every failure the resolver raises, including a `ClaimRefused` carrying another
+stage's code, is reported as `round.resolution_failed` in the response and in the
+audit row, so the resolver cannot emit a transport, capability or store code.
 An unverified transport is refused first, so it cannot probe which round records
 exist. A verified caller without a capability can still tell the round refusal codes
 apart; returning one uniform external code is an open choice for the IC-28 owner.
@@ -219,7 +222,7 @@ The monotonic stamp is in-process admission data, not a persisted or cross-proce
 | `header.invalid` | 400 | the injected validator rejected the header or returned a mutable value |
 | `round.resolver_absent` | 400 | a round projection was supplied without a `RoundResolver` |
 | `round.not_unique` | 400 | zero or many canonical round records |
-| `round.resolution_failed` | 400 | the round resolver failed |
+| `round.resolution_failed` | 400 | the round resolver raised any error, including a `ClaimRefused` carrying another stage's code, or returned a value that is not a record sequence |
 | `transport.unverified` | 401 | no Telos attestation, or verification failed |
 | `capability.missing` | 401 | no proof presented |
 | `capability.invalid` | 401 | proof rejected |
@@ -296,17 +299,17 @@ Tests live under `src/tests/orchestrator_controller/`.
 | IC-16 | Covered: client timeout replays rather than reissues; external-effect expiry is held in `reconcile`. | `test_expiry.py`, `test_conformance.py` |
 | IC-17 | Covered: reopen preserves pending outbox and never reissues an unexpired lease, including after process kill. | `test_outbox.py`, `test_conformance.py::test_ic17_*` |
 | IC-18 | Covered: no client operation expires a lease; recovery needs the maintenance owner; clock high-water rule. | `test_expiry.py` |
-| IC-19 | Covered: source line required, mismatch refused `400` on every lease operation, and a worker proves `git rev-parse HEAD` equals `expected_base_sha` in a fresh worktree before editing. | `test_store.py::test_source_line_mismatch_is_refused`; `test_conformance.py::test_ic19_*` |
+| IC-19 | Partial (GAP): source line required and a mismatch refused `400` on every lease operation. The claimant-side proof that `git rev-parse HEAD` equals `expected_base_sha` in a fresh worktree before editing exists only in a test-local worker class; no production claimant implements it. | `test_store.py::test_source_line_mismatch_is_refused`; `test_conformance.py::test_ic19_*` |
 | IC-20 | Not in this slice: legacy-job disposition is owner-held under C3d. | — |
 | IC-21 | Covered: allowlisted payloads; proof and token absent from audit and outbox. | `test_outbox.py::test_ic21_*`, `test_ports.py::test_ic25_*` |
-| IC-22 | Covered: controller-emitted envelopes, receipts and events, plus published controller and C3d documents, carry opaque refs. | `test_outbox.py::test_ic22_*` |
+| IC-22 | Partial (GAP): paths, drive letters, IP literals, host-and-port pairs, the loopback name and local-domain suffixes are refused at intake and by the egress scan, and published controller and C3d documents are scanned. A bare hostname without a local suffix is not detected, so it can reach receipts and events as a `task_id`; an input contract or another control must close this. | `test_outbox.py::test_ic22_*` |
 | IC-23 | Covered with Core: payload and allowlist digests on outbox rows; the Core header carries a digest over every panel, `redaction.allowlist_digest` and frozen values. | `test_outbox.py`; Core `test_agent_envelope.py::test_tamper_*` |
 | IC-24 | Covered: vocabulary in §7; no generic success. | `test_ports.py`, `test_store.py` |
 | IC-25 | Covered: denials audited without proof material. Under write contention the refusal keeps its code and its audit record is spooled privately and written in the next write transaction (also on reopen); if it cannot be spooled the caller gets `controller.busy`. | `test_ports.py::test_ic25_*` |
 | IC-26 | Covered: import scan allows stdlib, this package and `orama.graph.private_store` only; no PT, Phylax, Telos or Core imports (the header validator is injected). Doc 68 wording accepted by the contract owner on 2026-12-22 (orama-system#546). | `test_conformance.py::test_ic26_*`, `test_ic29.py::test_controller_package_does_not_import_core` |
 | IC-27 | Covered: the sanctioned application adapter composes through ControllerService and renders read-only views; no other module touches the store; the adapter imports no store/SQLite/outbox/expiry and issues no writes. | `test_conformance.py::test_ic27_*` |
 | IC-28 | Covered: task and principal projections reject before capability lookup; after transport verification, a round projection requires a resolver, exactly one canonical record and an exact id match before capability or state lookup. | `test_ports.py::test_ic28_*`, `test_conformance.py::test_ic27_*` |
-| IC-29 | Covered: an optional header is validated by an injected callable, excluded from the digest, and the whole suite passes with a Core-validated header attached. Without Core on the path the IC-29 runner skips, unless `C3C_REQUIRE_IC29=1` makes that a failure; CI sets it in the `C3c header candidate` workflow. | `test_envelope.py`, `test_ic29.py` |
+| IC-29 | Covered: an optional header is validated by an injected callable, excluded from the digest, and the in-process tests pass with a Core-validated header attached. The controller keeps a detached, recursively immutable snapshot of the header. The four subprocess workers are covered only from the test commit `a6d7672`; earlier runs did not cover them. Without Core on the path the IC-29 runner skips, unless `C3C_REQUIRE_IC29=1` makes that a failure; CI sets it in the `C3c header candidate` workflow. | `test_envelope.py`, `test_ic29.py` |
 
 ### Doc 68 §10 acceptance mapping
 
@@ -318,7 +321,7 @@ Tests live under `src/tests/orchestrator_controller/`.
 | Restart preserves pending outbox; no unexpired lease reissued | `test_outbox.py`, `test_conformance.py::test_ic17_*` |
 | Gossip replay cannot create, renew, complete or release | `test_outbox.py::test_ic5_*` |
 | Unauthorized, revoked, expired fail closed and are audited without proof | `test_ports.py` |
-| Event egress is redacted; topology scans clean | `test_outbox.py` (published-document topology scan included; portable-memory scan still open) |
+| Event egress is redacted; topology scans clean | `test_outbox.py` (published-document topology scan included; a bare hostname without a local suffix is not detected, IC-22; portable-memory scan still open) |
 | Testable without v1 runtime repositories | `test_conformance.py::test_section10_*`, `test_ic26_*` |
 
 ## 10. Rollback (draft, C3d not closed)
