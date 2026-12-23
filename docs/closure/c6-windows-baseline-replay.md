@@ -294,3 +294,46 @@ Scheduled p95 and send p95 are above the 150 ms targets by 1.97 ms and
   figure. The November count must be re-measured in the service-account run.
 - Still open and unchanged: the service-account run, Control B, real-host
   qualification, independent review, promotion and serving authorization.
+
+## 7. 2026-12-23 rehearsal of the service-account cells (not service-account evidence)
+
+The cell set prepared for the service-account run was rehearsed on 2026-12-23
+(UTC) in the interactive operator logon. Two separate rehearsals checked the
+launcher, the driver and the result collector. The Tier 3 cell labels say
+"service-account" because the rehearsal used the same driver, but **no cell here ran as
+the service account**. These results qualify nothing and do not close the
+service-account run.
+
+Trees: Oramasys `f53bd7ae5ce52b59f7500295f7713b1a145fa5e2` and Phylax
+`2c11d15820532f43e588a732f7b2b6509551a1f2`, both fresh clean clones. Runtime:
+CPython 3.13.14, SQLite 3.53.1, normal process priority. The host was in use
+and was not controlled.
+
+| Cell | rc | `argv_sha256` |
+| --- | --- | --- |
+| `tier1-run1` | 0 | `b1ee8e9efd92c2611d52f569662013340af8deb0cfb52dcd7d563e4edb75e7a6` |
+| `tier1-run2` | 0 | `ef07e5468a63621d206051eb05773795bc7131d08525a0a5de21e1741dd3bbfd` |
+| `tier1-run3` | 0 | `6f52874125ae2746ac98b4620386e82b6f81ac2001004785f73b179c6058ef6c` |
+| `tier2-import-check` | 0 | `ca709a71286716a9de85992ec77ddb0d226ffd52cb152ac83696e09c53103ae1` |
+| `controlA` | 0 | `e6c972346f9a7e8cec88d55af4306f18f18212f4fd6128e0521c276bd09e843e` |
+| `controlB` | 0 | `39910c33b36876f54d774f31ea43574bd27ac59d5569ef34f801e19427550321` |
+
+For every cell the recorded and recomputed argv digests agree. For both
+controls the receipt digest agrees as well.
+
+| Measure | Control A (8 senders, no refresh) | Control B (1 sender, refresh every 15 s) |
+| --- | --- | --- |
+| Sends that ended `sent` | 2,399 of 2,400 | 300 of 300 |
+| Final errors | 1 (`approval_verifier_unavailable`), rate 0.042%, upper 95% bound 0.198% | 0, upper 95% bound 0.994% |
+| Scheduled p95 / p99 | 143.50 ms / 173.39 ms | 10.48 ms / 28.06 ms |
+| Send p95 | 140.62 ms | 9.38 ms |
+| Checker (`--platform windows-native`) | rc 0, `within_budget` true, `qualifies_run` false | rc 0 |
+
+The upper bounds assume independent trials. Candidates 1 to 3 were not
+rehearsed. `tests/windows` gave 44 passed and 3 skipped in both rehearsals; the
+skips are the missing `SeRestorePrivilege`, a token whose default owner already
+equals the user, and the unsupplied foreign-owner fixture.
+
+Evidence `SHA256SUMS` SHA-256 digests, each list verified file by file:
+`0a523745be18439b9d49601e70b06f32d789f5a927a05a583b4ca1a7d2b6ca00` (Tier 1, Tier 2, control A) and
+`968aac14d608ab7f4b1bf2736c2ae67099559159e84febb1f6f8da9432878e13` (control B, with its own Tier 2 check).
