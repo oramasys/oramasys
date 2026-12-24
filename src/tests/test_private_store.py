@@ -1470,3 +1470,39 @@ def test_grant_lib_cross_platform_locking(
     assert locked_calls[0][2] == 1
     assert locked_calls[1][1] == FakeMsvcrt.LK_UNLCK
     assert locked_calls[1][2] == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX callers flush the directory instead")
+def test_durable_safe_replace_is_a_plain_replace_on_posix(tmp_path: Path) -> None:
+    """The durable option changes only the Windows call."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.write_text("new", encoding="utf-8")
+    safe_replace(src, dst, durable=True)
+    assert dst.read_text(encoding="utf-8") == "new" and not src.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs the native Windows rename")
+def test_durable_safe_replace_on_windows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A durable replace is the native write-through move: it replaces, retries and reports errors."""
+    def plain_replace(src: Any, dst: Any) -> None:
+        """Fail if the call falls back to a rename without write-through."""
+        raise AssertionError("plain os.replace used")
+
+    monkeypatch.setattr(os, "replace", plain_replace)
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.write_text("new", encoding="utf-8")
+    dst.write_text("old", encoding="utf-8")
+    slept: list[float] = []
+    with dst.open(encoding="utf-8") as held:  # an open target denies the replacement
+
+        def release(delay: float) -> None:
+            """Close the target during the first wait, as a passing scanner would."""
+            slept.append(delay)
+            held.close()
+
+        safe_replace(src, dst, durable=True, _sleep=release)
+    assert len(slept) == 1
+    assert dst.read_text(encoding="utf-8") == "new" and not src.exists()
+    with pytest.raises(FileNotFoundError):
+        safe_replace(src, dst, durable=True, _sleep=slept.append)
+    assert len(slept) == 1 and dst.read_text(encoding="utf-8") == "new"

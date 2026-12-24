@@ -204,6 +204,13 @@ def _lstat_at(parent_fd: int, name: str) -> os.stat_result | None:
         return None
 
 
+def _replace_write_through(src: Path, dst: Path) -> None:
+    """Rename on Windows and wait until the new name is on disk."""
+    from .windows_private import replace_write_through
+
+    replace_write_through(src, dst)
+
+
 def safe_replace(
     src: Path | str,
     dst: Path | str,
@@ -211,6 +218,7 @@ def safe_replace(
     max_retries: int = 5,
     initial_delay: float = 0.002,
     backoff_factor: float = 2.0,
+    durable: bool = False,
     _sleep: Any = time.sleep,
 ) -> None:
     """Atomically replace ``dst`` with ``src`` with bounded exponential backoff on Windows.
@@ -221,7 +229,11 @@ def safe_replace(
     errors, including POSIX EACCES, propagate immediately. The default five
     deterministic delays total 62 ms; no jitter is applied. WinError 5 can also
     be a permanent ACL denial, so it is retried only within this bounded budget.
+
+    ``durable`` asks Windows to finish the rename on disk before returning. On POSIX it
+    changes nothing: the caller flushes the directory there.
     """
+    replace = _replace_write_through if durable and _is_windows() else os.replace
     src_path = Path(src)
     dst_path = Path(dst)
     delay = initial_delay
@@ -230,7 +242,7 @@ def safe_replace(
 
     for attempt in range(max_retries + 1):
         try:
-            os.replace(src_path, dst_path)
+            replace(src_path, dst_path)
             return
         except OSError as err:
             is_contention = getattr(err, "winerror", None) in (5, 32)

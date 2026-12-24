@@ -13,6 +13,14 @@ from pathlib import Path
 from typing import Any, Iterator
 
 
+def replace_write_through(src: Path, dst: Path) -> None:
+    """Rename like ``os.replace``, but return only once Windows reports the move is on disk."""
+    move = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+    move.restype, move.argtypes = wintypes.BOOL, [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+    if not move(str(src), str(dst), 0x1 | 0x8):  # REPLACE_EXISTING | WRITE_THROUGH
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def acl_is_private(aces: list[tuple[int, int, str]], user: str) -> bool:
     """Reject unknown ACE forms and nonzero grants to unrelated principals.
 

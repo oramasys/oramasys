@@ -802,7 +802,7 @@ class ControllerStore:
                 os.fsync(descriptor)
             finally:
                 os.close(descriptor)
-            safe_replace(temporary, self._spool / f"{event_id}.json")
+            safe_replace(temporary, self._spool / f"{event_id}.json", durable=True)
             _fsync_directory(self._spool)
         except OSError as error:
             raise ClaimRefused("controller.busy") from error

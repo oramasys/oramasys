@@ -1329,3 +1329,19 @@ def test_ic25_linked_spool_folder_is_never_used(tmp_path, clock) -> None:
     assert store._read_all("audit") == []
     assert [path.name for path in target.iterdir()] == [record.name]
     store.close()
+
+
+def test_ic25_spooled_record_gets_its_name_durably(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: the final rename of a spooled record asks for power-loss durability."""
+    real, durable = store_module.safe_replace, []
+
+    def replace(src, dst, **options) -> None:
+        """Note the durability option, then rename for real."""
+        durable.append(options.get("durable"))
+        real(src, dst, **options)
+
+    monkeypatch.setattr(store_module, "safe_replace", replace)
+    store = _contended_store(tmp_path, clock)
+    _refuse_under_contention(tmp_path, store, "claim")
+    assert durable == [True] and len(_spool_files(tmp_path)) == 1
+    store.close()
