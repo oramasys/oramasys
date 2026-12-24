@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import UserDict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -277,6 +277,29 @@ def test_digest_excludes_the_header() -> None:
     assert first.request_digest() == request().request_digest()
 
 
+def test_malformed_body_is_reported_before_a_missing_header_validator() -> None:
+    """A bad body refuses first, whatever is wrong with the header."""
+    with pytest.raises(ClaimRefused) as caught:
+        ClaimRequest.from_mapping({}, header={"envelope_kind": "claim"})
+    assert caught.value.code == "envelope.invalid"
+
+
+class _UntouchableHeader(Mapping[str, object]):
+    """A header that fails the test if anything reads it."""
+
+    def __getitem__(self, key: str) -> object:
+        """Refuse a lookup."""
+        raise AssertionError("header read")
+
+    def __iter__(self) -> Iterator[str]:
+        """Refuse a traversal."""
+        raise AssertionError("header read")
+
+    def __len__(self) -> int:
+        """Refuse a size check."""
+        raise AssertionError("header read")
+
+
 @pytest.mark.parametrize("with_validator", [True, False])
 def test_header_is_not_examined_for_an_unverified_transport(
     tmp_path: Path, with_validator: bool,
@@ -295,7 +318,7 @@ def test_header_is_not_examined_for_an_unverified_transport(
         raise ValueError("not a validated header")
 
     with pytest.raises(ClaimRefused) as caught:
-        service.submit(raw(), transport=None, header={"envelope_kind": "claim"},
+        service.submit(raw(), transport=None, header=_UntouchableHeader(),
                        header_validator=validator if with_validator else None)
     assert (caught.value.code, caught.value.status) == ("transport.unverified", 401)
     assert calls == []

@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
@@ -91,7 +92,11 @@ def build_header(task_id: str, principal_id: str, allowlist_digest: str) -> dict
 
 
 def attach_headers() -> Callable[[], None]:
-    """Patch ``ClaimRequest.from_mapping`` to attach a Core-validated header; return an undo callable.
+    """Attach a Core-validated header to every request; return an undo callable.
+
+    ``ControllerService.submit`` is given the header as an argument, so it is validated where
+    the service validates it, after the transport. A direct ``ClaimRequest.from_mapping`` call
+    attaches it while parsing.
 
     Raises ``HeaderValidatorUnavailable`` when the Core validator cannot be imported, so a
     worker can never silently run headerless in header mode.
@@ -105,24 +110,45 @@ def attach_headers() -> Callable[[], None]:
         raise HeaderValidatorUnavailable(f"IC-29: Core claim-header validator is unavailable: {error}") from error
 
     from orama.orchestrator_controller.envelope import ClaimRequest
+    from orama.orchestrator_controller.service import ControllerService
 
     original = ClaimRequest.__dict__["from_mapping"]
+    original_submit = ControllerService.submit
+    submitting = threading.local()
+
+    def fresh(body: object, header: object, header_validator: object) -> tuple[Any, Any]:
+        """Return a new header and the Core validator unless the caller supplied its own."""
+        if header is None and header_validator is None and isinstance(body, Mapping) \
+                and isinstance(body.get("task_id"), str) and isinstance(body.get("principal"), str):
+            return (build_header(body["task_id"], body["principal"], CLAIM_HEADER_ALLOWLIST_DIGEST),
+                    validate_claim_header)
+        return header, header_validator
 
     def attached(cls: type, body: Mapping[str, object], *, header: object = None,
                  header_validator: object = None) -> Any:
-        """Attach a fresh validated header unless the caller supplied its own."""
-        if header is None and header_validator is None:
-            if isinstance(body, Mapping) and isinstance(body.get("task_id"), str) \
-                    and isinstance(body.get("principal"), str):
-                header = build_header(body["task_id"], body["principal"], CLAIM_HEADER_ALLOWLIST_DIGEST)
-                header_validator = validate_claim_header
+        """Attach a header while parsing, except inside ``submit``, which does it later."""
+        if not getattr(submitting, "active", False):
+            header, header_validator = fresh(body, header, header_validator)
         return original.__func__(cls, body, header=header, header_validator=header_validator)
 
+    def submit(self: Any, body: Mapping[str, object], *, transport: Any, header: Any = None,
+               header_validator: Any = None) -> Any:
+        """Pass a header to the real ``submit`` and let the service decide when to check it."""
+        header, header_validator = fresh(body, header, header_validator)
+        submitting.active = True
+        try:
+            return original_submit(self, body, transport=transport, header=header,
+                                   header_validator=header_validator)
+        finally:
+            submitting.active = False
+
     ClaimRequest.from_mapping = classmethod(attached)  # type: ignore[method-assign,assignment]
+    ControllerService.submit = submit  # type: ignore[method-assign]
 
     def undo() -> None:
-        """Restore the original classmethod."""
+        """Restore both original methods."""
         ClaimRequest.from_mapping = original  # type: ignore[method-assign,assignment]
+        ControllerService.submit = original_submit  # type: ignore[method-assign]
 
     return undo
 

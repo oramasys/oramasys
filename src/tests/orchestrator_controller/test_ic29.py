@@ -7,6 +7,7 @@ import Core (IC-26); the validator is injected as a callable.
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -125,10 +126,12 @@ _STUB_VALIDATOR = '''"""Stand-in for the Core claim-header validator."""
 from types import MappingProxyType
 
 CLAIM_HEADER_ALLOWLIST_DIGEST = "0" * 64
+CALLS = []
 
 
 def validate_claim_header(header, *, task_id, principal_id):
     """Accept a header bound to the request's task and principal."""
+    CALLS.append(task_id)
     if header["correlation"]["task_id"] != task_id or header["actor"]["principal_id"] != principal_id:
         raise ValueError("header is bound to another request")
     return MappingProxyType(header)
@@ -150,6 +153,35 @@ def stub_core(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     monkeypatch.setenv(harness.HEADER_ENV, "1")
     monkeypatch.setenv("C3C_CORE_SRC", str(package.parent))
     return str(package.parent)
+
+
+_SUBMIT_WORKER = harness.WORKER_PRELUDE + (
+    "import json, pathlib, tempfile\n"
+    "from datetime import UTC, datetime\n"
+    "from perpetua_core.agent_envelope import CALLS\n"
+    "from orama.orchestrator_controller.ports import TransportAttestation, TransportDecision\n"
+    "from orama.orchestrator_controller.refusals import ClaimRefused\n"
+    "from orama.orchestrator_controller.service import ControllerService\n"
+    "from orama.orchestrator_controller.store import ControllerStore\n"
+    "class Transport:\n"
+    "    def verify(self, attestation):\n"
+    "        return TransportDecision(verified=True)\n"
+    "clock = lambda: datetime.now(UTC)\n"
+    "scratch = tempfile.TemporaryDirectory()\n"
+    "store = ControllerStore(pathlib.Path(scratch.name) / 'state' / 'c.db', clock=clock)\n"
+    "service = ControllerService(store, audience='controller-1', clock=clock, transport_verifier=Transport())\n"
+    "body = {'schema_version': '1', 'operation': 'claim', 'task_id': 'task-1', 'principal': 'agent-a',\n"
+    "        'idempotency_key': 'k', 'expected_task_version': 1, 'source_ref': 'refs/heads/reviewed',\n"
+    "        'expected_base_sha': '0123456789abcdef0123456789abcdef01234567'}\n"
+    "seen = []\n"
+    "for transport in (None, TransportAttestation('peer-1', 'evidence')):\n"
+    "    try:\n"
+    "        service.submit(body, transport=transport)\n"
+    "    except ClaimRefused as refusal:\n"
+    "        seen.append([refusal.code, len(CALLS)])\n"
+    "store.close()\n"
+    "print(json.dumps(seen))\n"
+)
 
 
 def _run_worker(script: str, env: dict[str, str]) -> subprocess.CompletedProcess:
@@ -175,6 +207,14 @@ def test_worker_in_header_mode_carries_a_validated_header(stub_core: str) -> Non
     result = _run_worker(_REQUEST_WORKER, env)
     assert result.returncode == 0, result.stderr
     assert '"header": true' in result.stdout
+
+
+@pytest.mark.usefixtures("stub_core")
+def test_header_mode_submits_through_the_real_check_order() -> None:
+    """Header mode hands the header to ``submit``, so the transport is still verified first."""
+    result = _run_worker(_SUBMIT_WORKER, harness.worker_env())
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == [["transport.unverified", 0], ["capability.missing", 1]]
 
 
 @pytest.mark.usefixtures("stub_core")

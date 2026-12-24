@@ -2,12 +2,13 @@
 
 Order is fixed and every step precedes any task or idempotency lookup (IC-3, IC-4, IC-28):
 
-1. strict envelope validation and projection equality (``400``), including round
-   resolution through the injected RoundResolver (IC-28);
+1. strict envelope validation and task/principal projection equality (``400``);
 2. the Telos transport port (``401 transport.unverified``);
-3. the Phylax capability port, after which the controller re-checks the decision's
+3. the optional header, through the injected validator (IC-29), then the round projection,
+   through the injected RoundResolver (IC-28) (``400``);
+4. the Phylax capability port, after which the controller re-checks the decision's
    principal, operation, task scope, audience, revocation and expiry (``401``/``403``);
-4. the atomic store transition (``404``/``409`` or a receipt).
+5. the atomic store transition (``404``/``409`` or a receipt).
 
 Any port that raises or answers with something unusable is a denial. Every refusal is
 audited with an opaque principal (or ``unknown``), the operation and the code, never with
