@@ -193,8 +193,11 @@ Every failure the resolver raises, including a `ClaimRefused` carrying another
 stage's code, is reported as `round.resolution_failed` in the response and in the
 audit row, so the resolver cannot emit a transport, capability or store code.
 An unverified transport is refused first, so it cannot probe which round records
-exist. A verified caller without a capability can still tell the round refusal codes
-apart; returning one uniform external code is an open choice for the IC-28 owner.
+exist. **Operator decision 2026-12-24:** the distinct round refusal codes are
+accepted. A transport-verified caller without a capability may learn whether a
+round id it names resolves to exactly one record, and nothing else. The resolver
+runs before the capability check, as doc 68 IC-28 requires, so one uniform code
+would still not hide existence.
 
 **2026-11-06 operator-confirmed timing rule (CL-1).** The controller samples
 an aware clock again after capability verification and propagates the verified
@@ -256,6 +259,19 @@ Refusals at stages 2–4 are audited with the opaque principal (or `unknown`), t
 operation and the code; proof material and lease tokens never enter the audit
 row (IC-25).
 
+A refusal that cannot get the write lock is kept as one file in a private spool,
+the directory `<store-db>.refusal-audit-spool`. Each write transaction reads at
+most 32 spooled files and moves their records into `audit`. A file with bad
+content, or one naming another store, is moved into the spool's `rejected`
+subfolder under its name plus a random suffix; nothing there is deleted or
+overwritten. A file that cannot be read just now stays and is retried.
+`ControllerStore.drain_refusal_spool` repeats bounded transactions until no
+importable record is left and reports how many remain and how many are in
+`rejected`; opening the store alone does not empty a large spool.
+
+Known limit: the spool's total size on disk, including `rejected` and temporary
+files left by a crash, is not capped. The host owner must watch it.
+
 ## 8. Outbox and egress
 
 The task mutation, its audit row and its outbox row commit in one transaction.
@@ -305,7 +321,7 @@ Tests live under `src/tests/orchestrator_controller/`.
 | IC-22 | Partial (GAP): paths, drive letters, IP literals, host-and-port pairs, the loopback name and local-domain suffixes are refused at intake and by the egress scan, and published controller and C3d documents are scanned. A bare hostname without a local suffix is not detected, so it can reach receipts and events as a `task_id`; an input contract or another control must close this. | `test_outbox.py::test_ic22_*` |
 | IC-23 | Covered with Core: payload and allowlist digests on outbox rows; the Core header carries a digest over every panel, `redaction.allowlist_digest` and frozen values. | `test_outbox.py`; Core `test_agent_envelope.py::test_tamper_*` |
 | IC-24 | Covered: vocabulary in §7; no generic success. | `test_ports.py`, `test_store.py` |
-| IC-25 | Covered: denials audited without proof material. Under write contention the refusal keeps its code and its audit record is spooled privately and written in the next write transaction (also on reopen); if it cannot be spooled the caller gets `controller.busy`. | `test_ports.py::test_ic25_*` |
+| IC-25 | Covered: denials audited without proof material. Under write contention the refusal keeps its code and its audit record is spooled privately and written by a later write transaction (at most 32 spooled files each, also after reopen; `drain_refusal_spool` empties a backlog); bad or foreign files are set aside in `rejected`; if it cannot be spooled the caller gets `controller.busy`. The spool's size on disk is not capped. | `test_ports.py::test_ic25_*` |
 | IC-26 | Covered: import scan allows stdlib, this package and `orama.graph.private_store` only; no PT, Phylax, Telos or Core imports (the header validator is injected). Doc 68 wording accepted by the contract owner on 2026-12-22 (orama-system#546). | `test_conformance.py::test_ic26_*`, `test_ic29.py::test_controller_package_does_not_import_core` |
 | IC-27 | Covered: the sanctioned application adapter composes through ControllerService and renders read-only views; no other module touches the store; the adapter imports no store/SQLite/outbox/expiry and issues no writes. | `test_conformance.py::test_ic27_*` |
 | IC-28 | Covered: task and principal projections reject before capability lookup; after transport verification, a round projection requires a resolver, exactly one canonical record and an exact id match before capability or state lookup. | `test_ports.py::test_ic28_*`, `test_conformance.py::test_ic27_*` |
@@ -354,6 +370,9 @@ read or written, so v1 coordination is unaffected by rollback.
   no automatic resolution for them.
 - Back up the database file with SQLite's online backup, not a file copy, while
   WAL is active.
+- The backup does not contain spooled refusals. Before sealing one, stop writers
+  and empty the spool with `drain_refusal_spool`, or preserve a separate copy of
+  it (C3d packet, section 5.0).
 
 Missing for C3d: accepted security review, legacy-job disposition, accepted
 rollback and runbook, Telos/Phylax contract review, and real adapters composed

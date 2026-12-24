@@ -216,7 +216,8 @@ require all three destination names (main, WAL and SHM) to be absent,
 including dangling links and reparse points, even if a source sidecar is
 missing. Stop on collisions and choose fresh move-aside names. Move on the
 same filesystem with no overwrite (`mv -n` on POSIX or
-`[System.IO.File]::Move(source, destination)` without overwrite on Windows).
+`[System.IO.File]::Move(source, destination)` without overwrite on Windows;
+the refusal audit spool is a directory and is moved as described below).
 After each move confirm the source disappeared and the destination hash
 matches the source hash recorded before the move. A skipped move can exit
 successfully. On a partial move stop, record all file locations and do not
@@ -226,25 +227,78 @@ open the store. Keep all moved-aside files.
 durable refusal audit keep refusals that could not get the write lock in a
 fourth name beside the database: the directory
 `<store-db>.refusal-audit-spool`, one `event-*.json` file per refusal, each
-naming its own store id. Legacy schema-1 stores from before that change have
-none. Treat it as part of the store in every step:
+naming its own store id and event id. Its `rejected` subfolder holds files the
+controller set aside (bad content, or another store's), each under its earlier
+name plus a random suffix. Legacy schema-1 stores from before that change have
+no spool. Treat it as part of the store in every step:
 
-- Section 4 report: after quiescing, record whether the spool exists and the
-  number and SHA-256 of its `event-*.json` files. Any write transaction by
-  the same store moves its own records into `audit`, so a spool that is
-  empty before the backup leaves nothing outside the sealed backup.
-- Backup: the SQLite online backup does not contain spooled records. If the
-  spool is not empty, keep it with the original store (do not copy it into
-  the backup directory as if it were part of the backup) and record its
-  listing beside the backup hash.
+- Section 4 report: after quiescing, record whether the spool exists, and the
+  number and per-file SHA-256 of every file under it, including `rejected` and
+  any leftover temporary file. Take this record again immediately before a move.
+- Backup: the SQLite online backup does not contain spooled records, and a
+  restore from the backup alone cannot recover them. Empty the spool before the
+  backup (below). One write transaction handles only a few files, so opening
+  the store is not enough.
 - Moves: require the destination spool name to be absent too, and move the
   spool together with main, WAL and SHM to the matching
   `quarantine-`, `rejected-` or `damaged-<run-id>.db.refusal-audit-spool`
-  name, or back to the live name, with the same no-clobber and verify rules.
+  name, or back to the live name. It is a directory: use `mv -n` on POSIX or
+  `[System.IO.Directory]::Move(source, destination)` on Windows
+  (`[System.IO.File]::Move` cannot move it). Afterwards confirm the source
+  disappeared and the destination's file count and per-file SHA-256 match the
+  section 4 record.
 - New or restored store: confirm the live spool name is absent before the
-  first open. A fresh store ignores records whose store id is not its own and
-  leaves them in place, but they then sit beside the wrong store; move them
-  back to the store they name.
+  first open. A fresh store never imports records that name another store; its
+  next write moves them into that spool's `rejected` subfolder. They then sit
+  beside the wrong store: move them back to the store they name, under their
+  `event-*.json` names (without the random suffix).
+
+**Emptying the spool before a backup** (**OPERATOR-RUN**). Writers stay
+stopped. Do this only when the spool exists and the section 4 report shows
+versions 1 and 2: opening a store with the controller code writes to it, and
+would migrate an empty schema-1 store. Use an interpreter that has the reviewed
+code revision installed:
+
+```sh
+python -I - "<store-db>" <<'PY'
+import sys
+from datetime import UTC, datetime
+from orama.orchestrator_controller.store import ControllerStore
+store = ControllerStore(sys.argv[1], clock=lambda: datetime.now(UTC))
+try:
+    print(store.drain_refusal_spool())
+finally:
+    store.close()
+PY
+```
+
+The spool is empty only when this prints `remaining=0` and `rejected=0`. Then
+run the section 4 report again (the drain adds audit rows), use that as the
+pre-change report, and take the backup.
+
+**When the spool cannot be emptied** (this code refuses to open the store, or
+records are unreadable or rejected), the sealed backup is **not complete
+evidence on its own**. Before sealing, copy the whole spool directory to a new
+private `<evidence-dir>/<run-id>/spool-copy` beside the backup, not into it.
+Record the per-file SHA-256 of the copy and compare it with the original,
+record any file that could not be copied and why the spool could not be
+emptied, and state with the backup hash that the sealed backup does not contain
+those records.
+
+**Reconciling those records after a restore** (**OPERATOR-RUN**). A restored
+backup keeps the store id, so the copied records still belong to it, and the
+unique event id imports each one once (one already in the backup's audit table
+is ignored). First complete the restore checks below. Then, with writers
+stopped and the live spool name absent, copy (do not move) `spool-copy` to
+`<store-db>.refusal-audit-spool`, keep it private (directory 0700 and files
+0600 on POSIX, the operator-only DACL on Windows), verify the hashes and run
+the command above. Audit rows now exceed the pre-change report by the number
+imported. Files under `rejected` are not read. To retry one that names this
+store, move it up into the spool under its `event-*.json` name and run the
+command again; if it is set aside again, keep it as evidence only. A spool
+moved aside with a damaged or replaced store may also hold refusals made after
+the backup; they can be added from a copy the same way. Record that choice.
+Never place a spool beside a store its records do not name.
 
 For a backup restore, verify that the sealed backup is standalone (no WAL
 or SHM) and matches its recorded SHA-256. Quiesce all processes, preserve
@@ -349,7 +403,8 @@ partial copy using fresh no-clobber names before retrying.
   never `<store-db>`. If none is available, do not start: choose REFUSE.
 - Steps (**OPERATOR-RUN**):
   1. Stop every process that has `<store-db>` open. Confirm with the host's
-     own process/handle tooling.
+     own process/handle tooling. If the refusal audit spool exists, empty it
+     now, or preserve a copy beside the backup (section 5.0), before step 2.
   2. Prepare an owner-only destination **before** writing the backup,
      because the backup contains receipt bodies and lease tokens: on POSIX,
      `umask 077`, create `<evidence-dir>/<run-id>` with mode 0700, and
@@ -636,7 +691,10 @@ Windows-specific observations:
 The damaged-file move-aside before a backup restore (section 5.2) and the
 DRAIN rollback move-aside and absent-names check (section 5.3) were added after
 these rehearsals and were not part of them. The later section 5.0 safeguards
-and outbox disposition gate were also outside those runs.
+and outbox disposition gate were also outside those runs. The spool steps of
+section 5.0 (the drain command, the directory move and reconciliation after a
+restore) were not rehearsed either; unit tests on synthetic stores cover the
+drain and the reconciliation only.
 
 The PowerShell form in section 4, the section 5.1 evidence forms and the
 composition precondition in section 5.2 are later still and were not part of
