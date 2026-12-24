@@ -298,8 +298,56 @@ there, only archiving or removing them restores room:
    outside the spool, and compare per-file SHA-256. Do not archive inside the
    spool: files left there still count.
 4. Only then remove the files you archived from `rejected`. Keep the folder.
-5. Run the command again and confirm that `rejected` has dropped. Find out why
-   the files were bad before restarting writers.
+5. Run the command again and add up `remaining + rejected + other`. The total
+   must be below 10,000 before writers restart; a lower `rejected` alone does not
+   show that there is room. If temporary files (`other`) hold the space, handle
+   them first as described under "Reconciling a temporary file".
+6. Find out why the files were bad before restarting writers.
+
+**Reviewing refusals from unverified callers** (**OPERATOR-RUN**). Callers
+without a verified transport share one audit record. Later ones are not written
+until an operator reviews it, so a waiting record is a signal to look, not a count:
+
+1. Save the script below as `review.py` outside the repository. Run it with the
+   reviewed code revision and only the store path. It prints the waiting record:
+   event id, principal, operation, refusal and time. The principal is unproven.
+   All `None` means that no record is waiting. The record is read from `audit`,
+   where it cannot change. If the script raises `controller.busy`, a writer holds
+   the lock or the spool is unsafe; resolve that first.
+2. Check the transport's own logs for who connected, how often and since when.
+   Block or fix the source first.
+3. Then run it again with that exact event id and your own opaque operator id. It
+   prints `True` when the review was recorded and one new record is allowed, and
+   `False`, with no review recorded, when that event id is not the one waiting now.
+
+```sh
+python -I review.py "<store-db>"
+python -I review.py "<store-db>" "<event-id>" "<operator-id>"
+```
+
+```python
+import os
+import sys
+from datetime import UTC, datetime
+from orama.graph.private_store import validate_private_directory
+from orama.orchestrator_controller.store import ControllerStore
+spool = sys.argv[1] + ".refusal-audit-spool"
+for folder in (spool, os.path.join(spool, "rejected")):
+    if os.path.lexists(folder):
+        validate_private_directory(folder)  # before opening, which already imports
+store = ControllerStore(sys.argv[1], clock=lambda: datetime.now(UTC))
+try:
+    if len(sys.argv) == 2:
+        print(store.unverified_refusals())
+    else:
+        print(store.review_unverified_refusals(sys.argv[3], sys.argv[2]))
+finally:
+    store.close()
+```
+
+`suppressed` is always 0 here, because each process counts its own repeats. If a
+new record appears soon after a review, the source is still active; do not keep
+reviewing it away. Do not run this on a populated schema-1 store.
 
 **When the spool cannot be emptied** (this code refuses to open the store,
 records are unreadable or rejected, or other entries remain), the sealed backup is **not complete

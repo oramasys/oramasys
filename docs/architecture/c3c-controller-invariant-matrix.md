@@ -235,13 +235,32 @@ These limit the IC-25 guarantee. They do not change its status or the counts.
   cannot be spooled, and no audit record is deleted. Operator decision 2026-12-24: both the limit and this answer are
   confirmed. A drain makes room by importing good records, but it never empties `rejected`: if bad files accumulate there,
   room returns only when the operator archives or removes the reviewed files. The limit
-  is per store, and processes that check at the same moment can each go over it by one record. It limits entries, not free
+  is per store and approximate: writers that check at the same moment can each go over it by one record. A `rejected` folder
+  that is linked or not private is refused with `controller.busy`, not counted. It limits entries, not free
   disk space: a volume that is already nearly full can still fill up.
 - **Power loss on Windows.** From `b487988` the final rename is `MoveFileExW` with write-through, so Windows is asked to finish it
   on disk before the refusal is returned. Microsoft promises a flush only for moves made by copying, not for a rename in
   one folder, so this is best effort. It has not been tested with a real power cut, and a drive that ignores flushes can
   still lose the name. A power loss before the rename leaves at most a temporary file for the operator to reconcile; that
   refusal had not been returned.
+- **Unverified callers get one record.** Operator decision 2026-12-24: refusals before the transport is verified, malformed
+  bodies included, share one audit record per store until an operator reviews it. The repeats are only counted, in memory
+  and per store instance, so the count is lost on restart. Refusals after the transport check are still audited one by
+  one and have no rate limit. The one record always goes through the spool, so with a full or unsafe spool these callers get
+  `controller.busy` and no record. Processes that start at the same moment can each save the file once; the event id is
+  unique, so `audit` gets one row, and the operator is only ever shown that row. Tests: `test_ports.py::test_ic25_unverified_callers_get_one_audit_record_until_it_is_reviewed`,
+  `::test_ic25_malformed_and_unverified_requests_share_the_one_record`,
+  `::test_ic25_a_used_allowance_never_hides_a_verified_callers_refusal`,
+  `::test_ic25_concurrent_unverified_callers_save_one_file_under_write_contention`,
+  `::test_ic25_a_record_on_its_way_from_the_spool_to_audit_is_still_seen`,
+  `::test_ic25_two_instances_in_one_process_save_one_file`,
+  `::test_ic25_a_late_process_cannot_change_what_the_operator_reviews`,
+  `::test_ic25_a_repeat_does_not_wait_for_a_busy_store`,
+  `::test_ic25_the_waiting_record_is_never_imported_from_an_unsafe_spool`,
+  `::test_ic25_a_review_without_a_record_imports_nothing`,
+  `::test_ic25_a_damaged_shared_file_does_not_count_as_the_record`,
+  `::test_ic25_a_backlog_does_not_delay_the_waiting_record` and
+  `::test_ic25_an_unusable_spool_refuses_unverified_callers_without_a_write`.
 - **An unsafe spool waits quietly.** Normal transactions succeed and skip it, so its records reach `audit` only after its owner and
   access are fixed. A direct `drain_refusal_spool` call reports the problem by raising `PermissionError`.
 

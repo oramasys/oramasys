@@ -262,6 +262,29 @@ Refusals at stages 2–5 are audited with the opaque principal (or `unknown`), t
 operation and the code; proof material and lease tokens never enter the audit
 row (IC-25).
 
+Refusals before a transport is verified are different, because an unknown caller
+could repeat them at will and fill the audit table or the spool. This covers
+`transport.unverified` and every malformed body (stage 1). **Operator decision
+2026-12-24:** they get one audit record per store, not one per request. The caller
+still gets the same refusal code each time. The record uses an event id that is
+fixed until the next review. It is always saved to the spool first (below) and
+then imported, so the limit holds across processes, restarts and the spool, and
+repeats write nothing and wait for no writer. Processes that start at the same
+moment can each save the file once, but the event id is unique in `audit`, so one
+row remains. If the record cannot be saved (a full or unsafe spool), the caller
+gets `controller.busy`.
+
+`ControllerStore.unverified_refusals` returns the waiting record, always from
+`audit`, where it can no longer change, and how many repeats this store instance left out; that count is in memory only.
+`ControllerStore.review_unverified_refusals` takes the event id the operator
+looked at, records the review as its own audit row and allows one new record. It
+does nothing for any other event id.
+
+The one record names the first refusal only, and its principal is a claim nobody
+verified. A malformed body can use the allowance before a `transport.unverified`
+does. Who sent the repeats must come from the transport's own logs. Callers with a
+verified transport are not limited here: each of their later refusals is audited.
+
 A refusal that cannot get the write lock is kept as one file in a private spool,
 the directory `<store-db>.refusal-audit-spool`. An operation name that is not an
 identifier of at most 64 characters is audited as `unknown`. Only a record the
@@ -279,8 +302,10 @@ importable record is left and reports how many remain, how many are in
 `rejected` and how many other entries (such as temporary files) the spool holds;
 opening the store alone does not empty a large spool.
 
-The spool holds at most 10,000 entries, including temporary files left by a crash
-and the files in `rejected`. At that limit a refusal that needs the spool returns
+The spool holds about 10,000 entries at most, including temporary files left by a
+crash and the files in `rejected`. The limit is approximate: writers that check at
+the same moment can each go over it by one record. A `rejected` folder that is linked
+or not private is not counted; the refusal returns `controller.busy` instead. At that limit a refusal that needs the spool returns
 `controller.busy`; no audit record is deleted to make room. **Operator decision
 2026-12-24:** both the limit and this answer are confirmed.
 
@@ -343,7 +368,7 @@ Tests live under `src/tests/orchestrator_controller/`.
 | IC-22 | Partial (GAP): paths, drive letters, IP literals, host-and-port pairs, the loopback name and local-domain suffixes are refused at intake and by the egress scan, and published controller and C3d documents are scanned. A bare hostname without a local suffix is not detected, so it can reach receipts and events as a `task_id`; an input contract or another control must close this. | `test_outbox.py::test_ic22_*` |
 | IC-23 | Covered with Core: payload and allowlist digests on outbox rows; the Core header carries a digest over every panel, `redaction.allowlist_digest` and frozen values. | `test_outbox.py`; Core `test_agent_envelope.py::test_tamper_*` |
 | IC-24 | Covered: vocabulary in §7; no generic success. | `test_ports.py`, `test_store.py` |
-| IC-25 | Covered: denials audited without proof material. Under write contention the refusal keeps its code and its audit record is spooled privately and written by a later write transaction (at most 32 spooled files each, chosen before the write lock, also after reopen; `drain_refusal_spool` empties a backlog and reports what is left, including temporary files); bad or foreign files are set aside in `rejected`; if it cannot be spooled in a form the drain accepts the caller gets `controller.busy`. The spool holds at most 10,000 entries; at the limit the caller also gets `controller.busy`. | `test_ports.py::test_ic25_*` |
+| IC-25 | Covered: denials audited without proof material; callers without a verified transport share one record until an operator reviews it (operator decision 2026-12-24). Under write contention the refusal keeps its code and its audit record is spooled privately and written by a later write transaction (at most 32 spooled files each, chosen before the write lock, also after reopen; `drain_refusal_spool` empties a backlog and reports what is left, including temporary files); bad or foreign files are set aside in `rejected`; if it cannot be spooled in a form the drain accepts the caller gets `controller.busy`. The spool holds at most 10,000 entries; at the limit the caller also gets `controller.busy`. | `test_ports.py::test_ic25_*` |
 | IC-26 | Covered: import scan allows stdlib, this package and `orama.graph.private_store` only; no PT, Phylax, Telos or Core imports (the header validator is injected). Doc 68 wording accepted by the contract owner on 2026-12-22 (orama-system#546). | `test_conformance.py::test_ic26_*`, `test_ic29.py::test_controller_package_does_not_import_core` |
 | IC-27 | Covered: the sanctioned application adapter composes through ControllerService and renders read-only views; no other module touches the store; the adapter imports no store/SQLite/outbox/expiry and issues no writes. | `test_conformance.py::test_ic27_*` |
 | IC-28 | Covered: task and principal projections reject before capability lookup; after transport verification, a round projection requires a resolver, exactly one canonical record and an exact id match before capability or state lookup. | `test_ports.py::test_ic28_*`, `test_conformance.py::test_ic27_*` |
