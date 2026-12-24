@@ -9,6 +9,8 @@ from typing import Any
 
 __all__ = [
     "prepare_private_store",
+    "prepare_private_directory",
+    "validate_private_directory",
     "safe_replace",
     "replace_file",
 ]
@@ -263,6 +265,27 @@ def _create_windows_file(path: Path) -> None:
     from .windows_private import WindowsSecurity
 
     WindowsSecurity().create_file(path)
+
+
+def validate_private_directory(path: Path | str) -> None:
+    """Require an existing private directory, never repairing it; ``OSError`` otherwise."""
+    directory = Path(path)
+    _validate_directory(directory, os.lstat(directory))
+
+
+def prepare_private_directory(path: Path | str) -> bool:
+    """Create a private directory if absent, then validate it; True if this call created it."""
+    directory = Path(path)
+    created = True
+    try:
+        if _is_windows():
+            _create_windows_directory(directory)
+        else:
+            os.mkdir(directory, _DIRECTORY_MODE)
+    except FileExistsError:
+        created = False
+    validate_private_directory(directory)
+    return created
 
 
 def _prepare_private_store_posix(store: Path) -> Path:

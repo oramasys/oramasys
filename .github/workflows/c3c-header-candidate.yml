@@ -1,0 +1,48 @@
+name: C3c header candidate
+
+# Runs the whole orchestrator-controller suite with a Doc 69 claim header attached to
+# every request (IC-29), validated by the candidate Core claim-header validator
+# (oramasys/perpetua-core#15, merged). The production Core pin is unchanged: the
+# candidate is checked out beside this repository and handed to the IC-29 runner
+# through C3C_CORE_SRC. C3C_REQUIRE_IC29 makes a missing validator a failure, never
+# a silent skip. CORE_HEADER_CANDIDATE is the merge commit of #15; move it on purpose.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ic29-header-attached:
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    runs-on: ubuntu-latest
+    env:
+      C3C_REQUIRE_IC29: "1"
+      # oramasys/perpetua-core#15 merge commit: Doc 69 claim-header validator
+      CORE_HEADER_CANDIDATE: efdc5b6980b8a325c5ea77e5ed3b5330246f592d
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: oramasys/perpetua-core
+          ref: ${{ env.CORE_HEADER_CANDIDATE }}
+          path: core-candidate
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install Oramasys with the production Core pin
+        run: python -m pip install --no-cache-dir '.[dev]'
+      - name: Controller suite with a candidate-validated header on every request
+        run: |
+          test -f core-candidate/src/perpetua_core/agent_envelope.py
+          C3C_CORE_SRC="$GITHUB_WORKSPACE/core-candidate/src" \
+            python -m pytest -q -p no:cacheprovider -rs src/tests/orchestrator_controller

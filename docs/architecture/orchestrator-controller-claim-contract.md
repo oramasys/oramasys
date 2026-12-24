@@ -110,6 +110,7 @@ The claim kind panel is the doc 68 §4.2 request. Unknown fields are refused
 | `failure_class` | `worker_error`, `source_mismatch`, `abandoned`, `timeout`; `fail` only |
 | `lineage` | optional; keys `on_behalf_of`, `prior_agent`, `prior_agent_status`, `takeover`, `superseded_ref` |
 | `correlation_task_id`, `actor_principal_id` | optional projections; exact equality with `task_id` / `principal` |
+| `correlation_round_ref` | optional round projection; when present, the injected RoundResolver must return exactly one canonical record whose `round_id` equals it, else `400` (`round.resolver_absent`, `round.not_unique`, `round.resolution_failed`, or `envelope.projection_mismatch`) |
 
 **Claim-scope idempotency (IC-12, IC-13).** The key is
 `(principal_id, operation, idempotency_key)`. The request digest is SHA-256 over
@@ -174,13 +175,32 @@ worker may start.
 
 Every request passes, in this order, before any task or idempotency row is read:
 
-1. envelope validation and projection equality (IC-7, IC-8 partial, IC-28) → `400`;
+1. envelope validation and task/principal projection equality (IC-28) → `400`;
 2. Telos transport attestation via `TransportVerifier` → `401`;
-3. Phylax capability via `CapabilityVerifier`, then the controller re-checks the
+3. the optional Doc 69 header through the injected `HeaderValidator` (IC-29), so an
+   unverified caller cannot drive the validator → `400`;
+4. round projection through the injected `RoundResolver` (IC-28) → `400`;
+5. Phylax capability via `CapabilityVerifier`, then the controller re-checks the
    decision's principal, operation, task scope, audience and expiry → `401`/`403`;
-4. the store transaction (idempotency, task, lease, version) → `404`/`409` or a receipt.
+6. the store transaction (idempotency, task, lease, version) → `404`/`409` or a receipt.
 
 Default ports deny everything. A port that raises is treated as a denial.
+
+Round projections (IC-28) are resolved through the injected RoundResolver after
+transport verification and before capability or state lookup. A missing resolver,
+zero or many canonical records, a resolver failure, or a canonical id that differs
+from the projection refuses `400` without calling capability or mutating the store.
+Every failure the resolver raises, including a `ClaimRefused` carrying another
+stage's code, is reported as `round.resolution_failed` in the response and in the
+audit row, so the resolver cannot emit a transport, capability or store code.
+An unverified transport is refused first, so it cannot probe which round records
+exist. **Operator decision 2026-12-24:** the distinct round refusal codes are
+accepted. A transport-verified caller without a capability may learn whether a
+round id it names resolves to exactly one record, and whether a resolver is
+installed and working. No record content is returned and no authority is granted.
+The resolver
+runs before the capability check, as doc 68 IC-28 requires, so one uniform code
+would still not hide existence.
 
 **2026-11-06 operator-confirmed timing rule (CL-1).** The controller samples
 an aware clock again after capability verification and propagates the verified
@@ -204,6 +224,11 @@ The monotonic stamp is in-process admission data, not a persisted or cross-proce
 | --- | --- | --- |
 | `envelope.invalid` | 400 | malformed, missing or unknown field |
 | `envelope.projection_mismatch` | 400 | projected task/principal differs from canonical value |
+| `header.missing_validator` | 400 | a header was supplied without an injected validator |
+| `header.invalid` | 400 | the injected validator rejected the header or returned a mutable value; Core's profile is stricter about IDs than this contract, so a dotted or credential-like ID (`job.alpha`, `token-rotation`) is refused once a header is attached |
+| `round.resolver_absent` | 400 | a round projection was supplied without a `RoundResolver` |
+| `round.not_unique` | 400 | zero or many canonical round records |
+| `round.resolution_failed` | 400 | the round resolver raised any error, including a `ClaimRefused` carrying another stage's code, returned a value that is not a record sequence, or returned a record whose `round_id` is missing or cannot be read |
 | `transport.unverified` | 401 | no Telos attestation, or verification failed |
 | `capability.missing` | 401 | no proof presented |
 | `capability.invalid` | 401 | proof rejected |
@@ -218,7 +243,7 @@ The monotonic stamp is in-process admission data, not a persisted or cross-proce
 | `task.already_claimed` | 409 | task is claimed |
 | `task.not_claimable` | 409 | task is terminal or held for reconciliation |
 | `task.version_conflict` | 409 | stale `expected_task_version` |
-| `task.source_mismatch` | 409 | source line differs from the stored task |
+| `task.source_mismatch` | 400 | source line differs from the stored task; repeating the same request cannot succeed (operator decision, 2026-12-24) |
 | `lease.unknown` | 409 | lease id not found for this task |
 | `lease.not_active` | 409 | lease already ended |
 | `lease.fenced` | 409 | lease fence differs from current task version |
@@ -233,9 +258,32 @@ IC-24 names 400/401/403/409. `404 task.unknown` and `503 controller.busy` are
 additions recorded here: both are determinate refusals that change no state.
 No path returns a generic success for an indeterminate outcome.
 
-Refusals at stages 2–4 are audited with the opaque principal (or `unknown`), the
+Refusals at stages 2–5 are audited with the opaque principal (or `unknown`), the
 operation and the code; proof material and lease tokens never enter the audit
 row (IC-25).
+
+A refusal that cannot get the write lock is kept as one file in a private spool,
+the directory `<store-db>.refusal-audit-spool`. An operation name that is not an
+identifier of at most 64 characters is audited as `unknown`. Only a record the
+drain will accept is spooled; otherwise (for example a clock before 1970) the
+caller gets `controller.busy`. The files are chosen before the write transaction
+begins, so no directory is listed under the write lock. Each write transaction
+reads at most 32 spooled files and moves their records into `audit`. The writer
+saves at most 4 KiB per file; the reader accepts up to 64 KiB, because earlier code
+on this branch could save longer records. A file over that limit, one with bad
+content, or one naming another store, is moved into the spool's `rejected`
+subfolder under its name plus a random suffix; nothing there is deleted or
+overwritten. A file that cannot be read just now stays and is retried.
+`ControllerStore.drain_refusal_spool` repeats bounded transactions until no
+importable record is left and reports how many remain, how many are in
+`rejected` and how many other entries (such as temporary files) the spool holds;
+opening the store alone does not empty a large spool.
+
+Known limits: the spool's total size on disk, including `rejected` and temporary
+files left by a crash, is not capped, and the listing made before the write lock
+still grows with files that cannot be imported (unreadable, unmovable, temporary
+or unrelated). It delays the calls of that store instance, not writers in other
+processes. The host owner must watch the spool.
 
 ## 8. Outbox and egress
 
@@ -262,35 +310,35 @@ Tests live under `src/tests/orchestrator_controller/`.
 
 | IC | Coverage in this slice | Evidence |
 | --- | --- | --- |
-| IC-1 | Partial: only this package writes the claim tables; SQLite transactions serialize concurrent controller instances. Single-process enforcement is a deployment decision (C3d). | `test_conformance.py::test_ic1_*`, `test_ic27_*` |
+| IC-1 | Partial: only this package writes the claim tables; SQLite transactions serialize concurrent controller instances; database files are 0600 in 0700 directories and another OS user is denied (that test needs passwordless sudo, skips otherwise, and passes on the Ubuntu CI runners). Same-user process isolation and the installed service identity remain C3d and C6–C8. | `test_conformance.py::test_ic1_*`, `test_ic27_*` |
 | IC-2 | Covered: an `availability` field is refused and leaves every table unchanged; no liveness input exists. | `test_conformance.py::test_ic2_*` |
 | IC-3 | Covered for missing, invalid, unverifiable, expired, revoked and insufficient proof. | `test_ports.py` |
 | IC-4 | Covered: denials precede task lookup (unknown task still yields `401`; store spy untouched). | `test_ports.py::test_ic4_*` |
 | IC-5 | Covered: replayed, reordered and forged events cannot mutate state. | `test_outbox.py::test_ic5_*` |
 | IC-6 | Covered: a verified transport alone never authorizes; capability requests carry no topology. | `test_ports.py::test_ic6_*` |
-| IC-7 | Partial: claim envelope required fields carry no default. Common-header Tier U validator is owned by Core — not in this slice. | `test_envelope.py` |
-| IC-8 | Partial: unknown fields refused; Tier C header declaration is Core's — not in this slice. | `test_envelope.py` |
-| IC-9 | Not in this slice: the author/actor `lineage` requirement is a Core header validator. The controller persists supplied lineage in audit and outbox. | `test_conformance.py::test_lineage_*` |
-| IC-10 | Covered: a handoff successor needs its own capability; lineage grants nothing. | `test_ports.py::test_ic10_*` |
+| IC-7 | Covered with Core: claim envelope required fields carry no default; the Core claim-header validator enforces Tier U with no defaults, injected through `HeaderValidator`. | `test_envelope.py`; Core `test_agent_envelope.py` |
+| IC-8 | Covered with Core: unknown fields refused; the Core validator requires explicit Tier C declarations under forbid-unknown. | `test_envelope.py`; Core `test_agent_envelope.py` |
+| IC-9 | Covered with Core: the Core validator requires lineage when author and actor differ. The controller persists supplied lineage in audit and outbox. | `test_conformance.py::test_lineage_*`; Core `test_agent_envelope.py::test_lineage_*` |
+| IC-10 | Covered: a handoff successor needs its own capability; lineage grants nothing. Core keeps author credit and an unknown author separate from the actor. | `test_ports.py::test_ic10_*`; Core `test_agent_envelope.py::test_ic10_*` |
 | IC-11 | Covered: one transaction decides a claim; ten-worker races in threads and processes. | `test_store.py`, `test_conformance.py::test_ten_worker_*` |
 | IC-12 | Covered: claim scope is principal + operation + key; no workflow table exists. | `test_store.py::test_ic12_*` |
-| IC-13 | Candidate: same outcome replays; one admitted retry may receive its token; changed content refused. | `test_store.py` |
+| IC-13 | Covered: same outcome replays; one admitted retry may receive its token; changed content refused. Doc 68 wording accepted by the contract owner on 2026-12-22 (orama-system#546). | `test_store.py` |
 | IC-14 | Covered: stale version returns `409` with state unchanged. | `test_store.py` |
 | IC-15 | Covered: lease token, principal, fence and expiry required for every lease-bound operation. | `test_store.py`, `test_expiry.py` |
 | IC-16 | Covered: client timeout replays rather than reissues; external-effect expiry is held in `reconcile`. | `test_expiry.py`, `test_conformance.py` |
 | IC-17 | Covered: reopen preserves pending outbox and never reissues an unexpired lease, including after process kill. | `test_outbox.py`, `test_conformance.py::test_ic17_*` |
 | IC-18 | Covered: no client operation expires a lease; recovery needs the maintenance owner; clock high-water rule. | `test_expiry.py` |
-| IC-19 | Partial: source line required and mismatch refused. The worker-side fresh-worktree base proof is outside the controller. | `test_store.py`, `test_conformance.py` |
+| IC-19 | Partial (GAP): source line required and a mismatch refused `400` on every lease operation. The claimant-side proof that `git rev-parse HEAD` equals `expected_base_sha` in a fresh worktree before editing exists only in a test-local worker class; no production claimant implements it. | `test_store.py::test_source_line_mismatch_is_refused`; `test_conformance.py::test_ic19_*` |
 | IC-20 | Not in this slice: legacy-job disposition is owner-held under C3d. | — |
 | IC-21 | Covered: allowlisted payloads; proof and token absent from audit and outbox. | `test_outbox.py::test_ic21_*`, `test_ports.py::test_ic25_*` |
-| IC-22 | Covered for controller-emitted envelopes, receipts and events (topology scan). Published-document scans are repository hygiene, not this module. | `test_outbox.py::test_ic22_*` |
-| IC-23 | Partial: payload and allowlist digests on outbox rows; card-level tamper evidence is Core's header. | `test_outbox.py` |
+| IC-22 | Partial (GAP): paths, drive letters, IP literals, host-and-port pairs, the loopback name and local-domain suffixes are refused at intake and by the egress scan, and published controller and C3d documents are scanned. A bare hostname without a local suffix is not detected, so it can reach receipts and events as a `task_id`; an input contract or another control must close this. | `test_outbox.py::test_ic22_*` |
+| IC-23 | Covered with Core: payload and allowlist digests on outbox rows; the Core header carries a digest over every panel, `redaction.allowlist_digest` and frozen values. | `test_outbox.py`; Core `test_agent_envelope.py::test_tamper_*` |
 | IC-24 | Covered: vocabulary in §7; no generic success. | `test_ports.py`, `test_store.py` |
-| IC-25 | Covered: denials audited without proof material. | `test_ports.py::test_ic25_*` |
-| IC-26 | Covered: import scan allows stdlib, this package and `orama.graph.private_store` only; no PT, Phylax or Telos imports. | `test_conformance.py::test_ic26_*` |
-| IC-27 | Partial: no other `src/orama` module touches the claim tables; application composition is not built yet. | `test_conformance.py::test_ic27_*` |
-| IC-28 | Partial: task and principal projections reject before capability lookup; round projections do not occur on claims. | `test_envelope.py`, `test_ports.py` |
-| IC-29 | Not in this slice: the common header is not accepted until Core's header validator exists; the envelope refuses it, so it cannot alter §4.2 semantics. | `test_envelope.py::test_header_not_accepted_*` |
+| IC-25 | Covered: denials audited without proof material. Under write contention the refusal keeps its code and its audit record is spooled privately and written by a later write transaction (at most 32 spooled files each, chosen before the write lock, also after reopen; `drain_refusal_spool` empties a backlog and reports what is left, including temporary files); bad or foreign files are set aside in `rejected`; if it cannot be spooled in a form the drain accepts the caller gets `controller.busy`. Neither the spool's size on disk nor the listing before the lock is capped. | `test_ports.py::test_ic25_*` |
+| IC-26 | Covered: import scan allows stdlib, this package and `orama.graph.private_store` only; no PT, Phylax, Telos or Core imports (the header validator is injected). Doc 68 wording accepted by the contract owner on 2026-12-22 (orama-system#546). | `test_conformance.py::test_ic26_*`, `test_ic29.py::test_controller_package_does_not_import_core` |
+| IC-27 | Covered: the sanctioned application adapter composes through ControllerService and renders read-only views; no other module touches the store; the adapter imports no store/SQLite/outbox/expiry and issues no writes. | `test_conformance.py::test_ic27_*` |
+| IC-28 | Covered: task and principal projections reject before capability lookup; after transport verification, a round projection requires a resolver, exactly one canonical record and an exact id match before capability or state lookup. | `test_ports.py::test_ic28_*`, `test_conformance.py::test_ic27_*` |
+| IC-29 | Covered: an optional header is validated by an injected callable after transport verification, excluded from the digest, and the in-process tests pass with a Core-validated header attached. The controller keeps a detached, recursively immutable snapshot of the header. The four subprocess workers are covered only from the test commit `a6d7672`; earlier runs did not cover them. Without Core on the path the IC-29 runner skips, unless `C3C_REQUIRE_IC29=1` makes that a failure; CI sets it in the `C3c header candidate` workflow. | `test_envelope.py`, `test_ic29.py` |
 
 ### Doc 68 §10 acceptance mapping
 
@@ -302,7 +350,7 @@ Tests live under `src/tests/orchestrator_controller/`.
 | Restart preserves pending outbox; no unexpired lease reissued | `test_outbox.py`, `test_conformance.py::test_ic17_*` |
 | Gossip replay cannot create, renew, complete or release | `test_outbox.py::test_ic5_*` |
 | Unauthorized, revoked, expired fail closed and are audited without proof | `test_ports.py` |
-| Event egress is redacted; topology scans clean | `test_outbox.py` |
+| Event egress is redacted; topology scans clean | `test_outbox.py` (published-document topology scan included; a bare hostname without a local suffix is not detected, IC-22; portable-memory scan still open) |
 | Testable without v1 runtime repositories | `test_conformance.py::test_section10_*`, `test_ic26_*` |
 
 ## 10. Rollback (draft, C3d not closed)
@@ -335,6 +383,9 @@ read or written, so v1 coordination is unaffected by rollback.
   no automatic resolution for them.
 - Back up the database file with SQLite's online backup, not a file copy, while
   WAL is active.
+- The backup does not contain spooled refusals. Before sealing one, stop writers
+  and empty the spool with `drain_refusal_spool`, or preserve a separate copy of
+  it (C3d packet, section 5.0).
 
 Missing for C3d: accepted security review, legacy-job disposition, accepted
 rollback and runbook, Telos/Phylax contract review, and real adapters composed
