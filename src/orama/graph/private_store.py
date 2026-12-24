@@ -377,10 +377,11 @@ def _validate_windows_sidecar(sidecar: Path) -> None:
     precondition of ``_prepare_private_store_windows`` still applies.
     """
     refusal: PermissionError | None = None  # outlives a try only if not yet confirmed
+    refused: os.stat_result | None = None  # the file that earned ``refusal``
     for remaining in reversed(range(_SIDECAR_TRIES)):
         try:
             status = os.lstat(sidecar)
-            if refusal is None or not _same_file(refused, status):
+            if refusal is None or refused is None or not _same_file(refused, status):
                 refused, refusal = status, _sidecar_refusal(sidecar, status)
             current = os.lstat(sidecar)
         except FileNotFoundError:
