@@ -190,7 +190,7 @@ starts the child, so a crash or abort cannot lose it. Fields:
 | `schema` | `c6-argv-v1` |
 | `cell_id` | The manifest row id, for example `tier2-import-check` |
 | `orig_argv` | JSON array of strings: the interpreter and every flag exactly as launched, in order (`sys.orig_argv` form, so `-I` and similar interpreter flags are kept). Inline `-c` code is one element of this array, verbatim. |
-| `script_sha256` | SHA-256 of each script file named in `orig_argv`, keyed by element index. For inline `-c` code the code is already inside `orig_argv`; prefer a saved script file for Tier 2 so it can be hashed and diffed. |
+| `script_sha256` | SHA-256 of the launched script, whatever its suffix, and of any other `.py` file named in `orig_argv`, keyed by element index. For inline `-c` code the code is already inside `orig_argv`; prefer a saved script file for Tier 2 so it can be hashed and diffed. |
 | `env_delta` | Names only, never values: variables set, unset or overridden for the child (for example `ORAMA_GRANT_SERVING` unset, `PYTHONPATH` set). |
 | `cwd_class` | A label such as `oramasys-clone`, not a path |
 | `launched_utc` | UTC timestamp |
@@ -432,6 +432,10 @@ The operator accepted the 152-161 ms p95 results of this run as within the
 ### What remains open
 
 - Real-host qualification, independent review, promotion and serving authorization.
+- The benchmark does not record where it created its databases. The preflight
+  check runs once, so a later cell could still fall back to another directory
+  if the pinned one stopped accepting writes. A small follow-up should make the
+  harness use the pinned directory or fail, and record that in the receipt.
 
 ## 9. 2026-12-24 cause of the Windows latency (diagnostic, not evidence for a budget)
 

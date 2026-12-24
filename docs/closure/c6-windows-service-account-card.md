@@ -79,11 +79,16 @@ cannot abort the cell (the first 2026-12-16 control A launch died that way).
 ```python
 import hashlib, json, os, subprocess, sys, datetime
 cell, out_dir, *argv = sys.argv[1:]          # argv = full child command
+at = 1                                       # the launched script: first argument after these flags
+while argv[at:] and argv[at] in ("-I", "-B", "-u"):
+    at += 1
+if not argv[at:] or (argv[at] not in ("-c", "-m") and not os.path.isfile(argv[at])):
+    sys.exit("launch_cell: no script file, -c or -m after the interpreter flags")
+scripts = [i for i, a in enumerate(argv) if i and os.path.isfile(a) and (i == at or a.lower().endswith(".py"))]
 canon = json.dumps(argv, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 record = {"schema": "c6-argv-v1", "cell_id": cell, "orig_argv": argv,
           "argv_sha256": hashlib.sha256(canon).hexdigest(),
-          "script_sha256": {str(i): hashlib.sha256(open(a, "rb").read()).hexdigest()
-                            for i, a in enumerate(argv) if a.endswith(".py") and os.path.isfile(a)},
+          "script_sha256": {str(i): hashlib.sha256(open(argv[i], "rb").read()).hexdigest() for i in scripts},
           "env_delta": {"unset": ["ORAMA_GRANT_SERVING", "TMPDIR"],
                         "set": ["PYTHONPATH", "TEMP", "TMP"]},
           "cwd_class": "oramasys-clone",
@@ -101,7 +106,12 @@ sys.exit(rc)
 
 Run it from `<oramasys-root>` with `PYTHONPATH` set to the checkouts named in
 the manifest. Every output file uses exclusive create, so a rerun needs a new
-cell id. Never overwrite a failed attempt.
+cell id. A Tier 3 rerun also needs a new `--samples-jsonl` path, because the
+harness refuses a samples file that already exists. Never overwrite, move or
+delete the files of a failed attempt.
+
+The launcher hashes the launched script whatever its suffix, and any other
+`.py` file named in the command. It stops before the cell if there is no script.
 
 ## 3. Cells, serially, one at a time
 
@@ -128,7 +138,8 @@ manifest (`--senders 8 --sends 300 --send-interval 0.2 --retries 2
 & "<python>" "<run-root>\launch_cell.py" candidate1 "<evidence-out>" "<python>" scripts/benchmark_revocation_availability.py --events 256 --retries 2 --refresher separate --senders 8 --sends 300 --send-interval 0.2 --refresh-interval 15 --label "candidate 1 service-account" --samples-jsonl "<evidence-out>\candidate1.samples.jsonl"
 ```
 
-Repeat the second form for `candidate2` and `candidate3`.
+Repeat the second form for `candidate2` and `candidate3`. Each run, and each
+retry, needs its own cell id, label and `--samples-jsonl` path.
 
 Control B is part of the full qualification plan and runs only if the manifest
 lists it. The operator added it to the 2026-12-24 manifest. It uses one sender
