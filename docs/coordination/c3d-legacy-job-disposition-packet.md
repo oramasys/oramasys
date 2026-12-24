@@ -272,12 +272,14 @@ finally:
 PY
 ```
 
-The spool is empty only when this prints `remaining=0` and `rejected=0`. Then
-run the section 4 report again (the drain adds audit rows), use that as the
-pre-change report, and take the backup.
+The spool is empty only when this prints `remaining=0`, `rejected=0` and
+`other=0`. `other` counts every entry that is neither an event record nor the
+`rejected` folder, such as a temporary file left by a crash. Then run the
+section 4 report again (the drain adds audit rows), use that as the pre-change
+report, and take the backup.
 
-**When the spool cannot be emptied** (this code refuses to open the store, or
-records are unreadable or rejected), the sealed backup is **not complete
+**When the spool cannot be emptied** (this code refuses to open the store,
+records are unreadable or rejected, or other entries remain), the sealed backup is **not complete
 evidence on its own**. Before sealing, copy the whole spool directory to a new
 private `<evidence-dir>/<run-id>/spool-copy` beside the backup, not into it.
 Record the per-file SHA-256 of the copy and compare it with the original,
@@ -299,6 +301,15 @@ command again; if it is set aside again, keep it as evidence only. A spool
 moved aside with a damaged or replaced store may also hold refusals made after
 the backup; they can be added from a copy the same way. Record that choice.
 Never place a spool beside a store its records do not name.
+
+**Reconciling a temporary file** (**OPERATOR-RUN**). A crash just before the
+final rename leaves `.event-<id>.tmp`, which may hold a complete record. The
+drain does not read it. With writers stopped, and only after a hash-verified
+`spool-copy` of it exists (never rename inside `spool-copy`), rename the file
+in the live spool to `event-<id>.json` (`<id>` unchanged, no overwrite) and run
+the command above. A complete record is imported once; a partial one moves to
+`rejected` and stays as evidence. This applies before a backup and to a spool
+put back after a restore.
 
 For a backup restore, verify that the sealed backup is standalone (no WAL
 or SHM) and matches its recorded SHA-256. Quiesce all processes, preserve
