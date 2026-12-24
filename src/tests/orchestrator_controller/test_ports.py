@@ -8,7 +8,7 @@ import sqlite3
 import stat
 import subprocess
 import threading
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -26,7 +26,7 @@ from orama.orchestrator_controller.ports import (
 )
 from orama.orchestrator_controller.refusals import ClaimRefused
 from orama.orchestrator_controller.service import ControllerService
-from orama.orchestrator_controller.store import POLICY_VERSION, ControllerStore
+from orama.orchestrator_controller.store import POLICY_VERSION, ControllerStore, UnverifiedRefusals
 
 from .doubles import ATTESTED, AUDIENCE, FixedDecisionVerifier, Grant, GrantTableVerifier, TransportDouble
 from .support import ALL_TABLES, START, FakeClock, declare, open_store, raw, table_snapshot
@@ -115,6 +115,15 @@ def _unverified(service: ControllerService, count: int) -> None:
         assert refusal.status in (400, 401)
 
 
+def _collect_code(service: ControllerService, codes: list[str]) -> None:
+    """Send one request without a transport from a thread and keep its refusal code.
+
+    An assertion that fails in a thread does not fail the test, so the main thread must compare
+    ``codes`` with what it expects. A thread that raised or did not finish leaves no code.
+    """
+    codes.append(_refused(service, raw(), transport=None).code)
+
+
 def test_ic25_unverified_callers_get_one_audit_record_until_it_is_reviewed(tmp_path, clock, grants) -> None:
     """Repeats write nothing, also in a second instance and after a reopen; a review allows one more."""
     store = open_store(tmp_path, clock=clock)
@@ -184,7 +193,7 @@ def test_ic25_concurrent_unverified_callers_save_one_file_under_write_contention
     def call() -> None:
         """Submit once all threads are ready."""
         ready.wait(timeout=10)
-        codes.append(_refused(service, raw(), transport=None).code)
+        _collect_code(service, codes)
 
     with _hold_write_lock(tmp_path):
         threads = [threading.Thread(target=call) for _ in range(8)]
@@ -238,11 +247,12 @@ def test_ic25_two_instances_in_one_process_save_one_file(tmp_path, clock, grants
     second = ControllerStore(tmp_path / "state" / "c.db", clock=clock, busy_timeout=0.05)
     saves = [_count_saves(store, monkeypatch) for store in (first, second)]
     ready = threading.Barrier(8)
+    codes: list[str] = []
 
     def call(service) -> None:
         """Submit once all threads are ready."""
         ready.wait(timeout=10)
-        _unverified(service, 1)
+        _collect_code(service, codes)
 
     services = [_service(store, clock, grants) for store in (first, second)]
     with _hold_write_lock(tmp_path):
@@ -251,6 +261,7 @@ def test_ic25_two_instances_in_one_process_save_one_file(tmp_path, clock, grants
             thread.start()
         for thread in threads:
             thread.join(timeout=30)
+        assert codes == ["transport.unverified"] * 8
         assert len(saves[0] + saves[1]) == 1 and len(_spool_files(tmp_path)) == 1
     second.close()
     first.close()
@@ -307,13 +318,155 @@ def test_ic25_a_repeat_does_not_wait_for_a_busy_store(tmp_path, clock, grants) -
     store = _contended_store(tmp_path, clock)
     service = _service(store, clock, grants)
     _unverified(service, 1)
+    codes: list[str] = []
     with store._lock:
-        repeat = threading.Thread(target=_unverified, args=(service, 1), daemon=True)
+        repeat = threading.Thread(target=_collect_code, args=(service, codes), daemon=True)
         repeat.start()
         repeat.join(timeout=10)
         assert not repeat.is_alive()
+    assert codes == ["transport.unverified"]
     assert store.unverified_refusals().suppressed == 1
     store.close()
+
+
+def test_ic25_closing_a_busy_store_does_not_hold_up_another_store(tmp_path, clock, grants) -> None:
+    """``close`` waits for a running transaction without holding the process-wide gate."""
+    busy, other = open_store(tmp_path, clock=clock), _contended_store(tmp_path, clock)
+    service = _service(other, clock, grants)
+    _unverified(service, 1)
+    codes: list[str] = []
+    with busy._lock:
+        closer = threading.Thread(target=busy.close, daemon=True)
+        closer.start()
+        closer.join(timeout=0.3)
+        assert closer.is_alive()  # it waits for the transaction
+        repeat = threading.Thread(target=_collect_code, args=(service, codes), daemon=True)
+        repeat.start()
+        repeat.join(timeout=10)
+        assert codes == ["transport.unverified"]
+    closer.join(timeout=10)
+    assert not closer.is_alive()
+    other.close()
+
+
+def test_ic25_repeats_are_counted_for_the_record_they_repeat(tmp_path, clock, grants) -> None:
+    """A review in one instance neither leaves nor loses a count in another instance."""
+    first = _contended_store(tmp_path, clock)
+    second = ControllerStore(tmp_path / "state" / "c.db", clock=clock)
+    services = [_service(store, clock, grants) for store in (first, second)]
+    _unverified(services[0], 3)
+    waiting = first.unverified_refusals()
+    assert waiting.suppressed == 2
+    assert second.review_unverified_refusals("operator-1", waiting.event_id)
+    assert first.unverified_refusals() == UnverifiedRefusals(None, None, None, None, None, 0)
+    _unverified(services[1], 1)
+    _unverified(services[0], 1)
+    assert [store.unverified_refusals().suppressed for store in (first, second)] == [1, 0]
+    first.close()
+    second.close()
+
+
+def test_ic25_a_repeat_counts_only_when_the_saved_name_is_durable(
+        tmp_path, clock, grants, monkeypatch) -> None:
+    """After a failed directory flush each repeat flushes again before it counts as recorded."""
+    store = _contended_store(tmp_path, clock)
+    service = _service(store, clock, grants)
+    flush = store_module._fsync_directory
+    failing = True
+
+    def flaky(path: Path) -> None:
+        """Fail for the spool folder while ``failing`` is set."""
+        if failing and path == store._spool:
+            raise OSError("flush failed")
+        flush(path)
+
+    monkeypatch.setattr(store_module, "_fsync_directory", flaky)
+    with _hold_write_lock(tmp_path):
+        for _ in range(2):
+            assert _refused(service, raw(), transport=None).code == "controller.busy"
+            assert len(_spool_files(tmp_path)) == 1
+        failing = False
+        _unverified(service, 1)
+        assert len(_spool_files(tmp_path)) == 1
+    assert store.unverified_refusals().suppressed == 1
+    store.close()
+
+
+def _restore_with_later_record(tmp_path, clock, grants, *, waiting: bool):
+    """Restore a backup from before two reviews beside a spooled record from after them.
+
+    Returns the store, its service, the event id in the backup if ``waiting``, and the later id.
+    """
+    store = _contended_store(tmp_path, clock)
+    service = _service(store, clock, grants)
+    if waiting:
+        _unverified(service, 1)
+    backup = tmp_path / "backup.db"
+    copy = sqlite3.connect(backup)
+    store._db.backup(copy)
+    copy.close()
+    first = None
+    for _ in range(2):
+        _unverified(service, 1)
+        event_id = store.unverified_refusals().event_id
+        first = first or event_id
+        assert store.review_unverified_refusals("operator-1", event_id)
+    with closing(_hold_write_lock(tmp_path)):  # Windows cannot delete a database that is open
+        _unverified(service, 1)
+    (spooled,) = _spool_files(tmp_path)
+    later, content = spooled.stem, spooled.read_bytes()
+    spooled.unlink()
+    store.close()
+    target = tmp_path / "state" / "c.db"
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{target}{suffix}").unlink(missing_ok=True)
+    target.write_bytes(backup.read_bytes())
+    target.chmod(0o600)
+    restored = ControllerStore(target, clock=clock)
+    path = restored._spool / f"{later}.json"
+    path.write_bytes(content)
+    path.chmod(0o600)
+    return restored, _service(restored, clock, grants), first if waiting else None, later
+
+
+def test_ic25_a_recovered_record_waits_for_a_review_after_a_restore(tmp_path, clock, grants) -> None:
+    """The drain shows a record saved after reviews that the restored backup does not hold."""
+    store, service, _, later = _restore_with_later_record(tmp_path, clock, grants, waiting=False)
+    assert store.drain_refusal_spool().remaining == 0
+    waiting = store.unverified_refusals()
+    assert waiting.event_id == later
+    rows = len(store._read_all("audit"))
+    _unverified(service, 2)
+    assert len(store._read_all("audit")) == rows  # still the one allowed record
+    assert store.review_unverified_refusals("operator-1", later)
+    assert store.unverified_refusals().event_id is None
+    _unverified(service, 1)
+    assert store.unverified_refusals().event_id not in (None, later)
+    store.close()
+
+
+@pytest.mark.parametrize("drained", [True, False], ids=["imported", "still-spooled"])
+def test_ic25_a_review_leads_to_the_recovered_record(tmp_path, clock, grants, drained) -> None:
+    """The backup's own waiting record comes first, then the recovered one, wherever it is."""
+    store, _, first, later = _restore_with_later_record(tmp_path, clock, grants, waiting=True)
+    if drained:
+        assert store.drain_refusal_spool().remaining == 0
+    assert store.unverified_refusals().event_id == first
+    assert store.review_unverified_refusals("operator-1", first)
+    assert store.unverified_refusals().event_id == later
+    store.close()
+
+
+def test_ic25_a_spooled_record_is_not_stepped_over(store) -> None:
+    """The counter stops at the first record, also at one that is only in the spool."""
+    ids = [store._shared_event_id(reviews) for reviews in range(6)]
+    with store._tx() as db:
+        db.execute("INSERT INTO audit (event_id, actor, action, outcome, lineage, policy_version,"
+                   " occurred_at) VALUES (?, 'unknown', 'claim', 'refused:transport.unverified',"
+                   " NULL, ?, 0)", (ids[4], POLICY_VERSION))
+    assert store._recorded_review(store._db, 0, set()) == 4
+    assert store._recorded_review(store._db, 0, {f"{ids[2]}.json"}) == 2
+    assert store._recorded_review(store._db, 5, set()) == 5
 
 
 def test_ic25_the_waiting_record_is_never_imported_from_an_unsafe_spool(tmp_path, clock, grants) -> None:

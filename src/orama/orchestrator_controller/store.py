@@ -59,11 +59,12 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 # IC-25: refusal audit records that could not be written under lock contention wait here,
 # one file per record, until a write transaction moves them into ``audit``.
 _SPOOL_SUFFIX = ".refusal-audit-spool"
-_UNVERIFIED_GATE = threading.Lock()  # one per process, held briefly; taken before a store lock
+_UNVERIFIED_GATE = threading.Lock()  # one per process, held briefly; never held with a store lock
 _SPOOL_REJECTED = "rejected"  # subfolder for bad or foreign files; nothing in it is ever deleted
 SPOOL_MAX_ENTRIES = 10_000  # with this many here and in ``rejected`` together, nothing more is spooled
 SPOOL_DRAIN_LIMIT = 32  # most spooled files one write transaction reads
 SPOOL_DRAIN_ROUNDS = 10_000  # default transaction bound of ``drain_refusal_spool``
+REVIEW_LOOKAHEAD = 1_000  # most lost reviews that recovery after a restore can step over
 _SPOOL_EVENT_ID = re.compile(r"event-[0-9a-f]{32}")
 _SPOOL_KEYS = frozenset(
     {"store_id", "event_id", "actor", "action", "outcome", "policy_version", "occurred_at"}
@@ -234,7 +235,7 @@ class ControllerStore:
         prepared = prepare_private_store(path)
         self._spool = prepared.with_name(prepared.name + _SPOOL_SUFFIX)
         self._spool_deferred: dict[str, None] = {}  # unreadable just now; retried, oldest first
-        self._unverified_suppressed = 0
+        self._unverified_suppressed: tuple[str | None, int] = (None, 0)  # event id, repeats
         self._spool_stuck: set[str] = set()  # bad files that could not be moved aside
         self._db = sqlite3.connect(
             str(prepared), isolation_level=None, check_same_thread=False, timeout=float(busy_timeout)
@@ -276,8 +277,9 @@ class ControllerStore:
 
     def close(self) -> None:
         """Close the connections; uncommitted work is rolled back by SQLite."""
-        with _UNVERIFIED_GATE, self._lock:
+        with _UNVERIFIED_GATE:  # released before the wait for a running transaction
             self._reader.close()
+        with self._lock:
             self._db.close()
 
     def pragmas(self) -> tuple[str, int]:
@@ -828,11 +830,16 @@ class ControllerStore:
             event_id = self._waiting_event_id()
             name = f"{event_id}.json"
             if self._unverified_is_recorded(event_id):
-                self._unverified_suppressed += 1
+                self._unverified_suppressed = (event_id, self._repeats(event_id) + 1)
                 return
             self._spool_refusal(event_id, actor=actor, action=action, outcome=outcome)
         with suppress(ClaimRefused), self._tx(name):
             pass  # imports the record now if the lock is free, otherwise a later write does
+
+    def _repeats(self, event_id: str) -> int:
+        """Return the repeats counted for ``event_id``. The caller holds ``_UNVERIFIED_GATE``."""
+        counted_id, count = self._unverified_suppressed
+        return count if counted_id == event_id else 0
 
     def _waiting_event_id(self) -> str:
         """Return the current shared event id. The caller holds ``_UNVERIFIED_GATE``."""
@@ -847,7 +854,9 @@ class ControllerStore:
         The spool is read before ``audit``: an import commits before it deletes the file, so a
         record on its way from one to the other is always seen. Only a valid record in a
         private spool counts; a damaged one is moved to ``rejected``. A file that cannot be
-        read just now refuses ``controller.busy``. The caller holds ``_UNVERIFIED_GATE``.
+        read just now refuses ``controller.busy``. So does a failed directory flush: the save
+        that made the file may have failed there, and a repeat must not count until its name is
+        durable. The caller holds ``_UNVERIFIED_GATE``.
         """
         name = f"{event_id}.json"
         unreadable: OSError | None = None
@@ -855,6 +864,7 @@ class ControllerStore:
             try:
                 validate_private_directory(self._spool)
                 if _read_spooled_refusal(self._spool / name, self._store_id) is not None:
+                    _fsync_directory(self._spool)
                     return True
                 self._set_aside(name)
                 if name in self._spool_stuck:
@@ -880,7 +890,24 @@ class ControllerStore:
 
     def _unverified_event_id(self, db: sqlite3.Connection) -> str:
         """Return the event id that all unverified refusals share until the next review."""
-        return f"event-{sha256_hex(f'unverified:{self._store_id}:{_unverified_reviews(db)}')[:32]}"
+        return self._shared_event_id(_unverified_reviews(db))
+
+    def _shared_event_id(self, reviews: int) -> str:
+        """Return the shared event id for one value of the review counter."""
+        return f"event-{sha256_hex(f'unverified:{self._store_id}:{reviews}')[:32]}"
+
+    def _recorded_review(self, db: sqlite3.Connection, start: int, spooled: set[str]) -> int:
+        """Return the first counter from ``start`` whose shared record exists, else ``start``.
+
+        Only a restored backup has records ahead of its counter: ones saved after reviews that
+        the backup does not hold. ``spooled`` are the spool's file names, so that a record not
+        yet imported is not stepped over.
+        """
+        for reviews in range(start, start + REVIEW_LOOKAHEAD + 1):
+            event_id = self._shared_event_id(reviews)
+            if f"{event_id}.json" in spooled or _is_audited(db, event_id):
+                return reviews
+        return start
 
     def unverified_refusals(self) -> UnverifiedRefusals:
         """Return the record waiting for a review, if any, and how many repeats were not written.
@@ -889,7 +916,8 @@ class ControllerStore:
         one that is still in the spool is imported first, or ``controller.busy`` is refused.
         """
         with _UNVERIFIED_GATE:
-            event_id, count = self._waiting_event_id(), self._unverified_suppressed
+            event_id = self._waiting_event_id()
+            count = self._repeats(event_id)
             row = self._audited_unverified(event_id)
             pending = row is None and self._unverified_is_recorded(event_id)
         if pending:
@@ -908,25 +936,23 @@ class ControllerStore:
 
         Returns ``False``, recording no review, unless ``event_id`` is the shared record that is
         in ``audit`` now, so an operator approves exactly what ``unverified_refusals`` showed.
-        The review is itself audited.
+        The review is itself audited. After a restore, a recovered later record waits next.
         """
         reviewer = validate_opaque_id(reviewer_id, "reviewer")
         with _UNVERIFIED_GATE:
             if event_id != self._waiting_event_id() or self._audited_unverified(event_id) is None:
                 return False
+        spooled: set[str] = set()
+        with suppress(OSError):  # a spool that cannot be listed does not stop a review
+            spooled.update(_list_names(self._spool, _is_spool_record))
         with self._tx() as db:
             if self._unverified_event_id(db) != event_id:
                 return False  # another process reviewed it since the check above
-            db.execute(
-                "INSERT INTO controller_meta (key, value) VALUES ('unverified_reviews', ?)"
-                " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                (str(_unverified_reviews(db) + 1),),
-            )
+            _set_unverified_reviews(
+                db, self._recorded_review(db, _unverified_reviews(db) + 1, spooled))
             self._record(db, self._now(db), actor=reviewer, action="review",
                          outcome="reviewed:unverified-refusals", lineage=None,
                          policy_version=POLICY_VERSION, event=None)
-        with _UNVERIFIED_GATE:
-            self._unverified_suppressed = 0
         return True
 
     # --- IC-25 refusal audit spool ---------------------------------------------------------
@@ -1077,7 +1103,8 @@ class ControllerStore:
         ones this instance had skipped. Stops after ``max_rounds`` transactions at the
         latest. A spool that cannot be listed raises ``OSError``, and a spool or ``rejected``
         folder that is not private raises ``PermissionError``, rather than returning a report.
-        A held write lock raises ``controller.busy``.
+        A held write lock raises ``controller.busy``. After a restore, a recovered shared record
+        of the unverified callers becomes the one that waits for a review.
         """
         if isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or max_rounds < 1:
             raise ValueError("max_rounds must be a positive integer")
@@ -1098,12 +1125,23 @@ class ControllerStore:
                 untried = set(after) - set(self._spool_deferred) - self._spool_stuck
             if len(after) >= len(before) and not untried:
                 break
+        self._recover_review_counter(set(_list_names(self._spool, _is_spool_record)))
         return SpoolReport(
             remaining=len(_list_names(self._spool, _is_spool_record)),
             rejected=len(_list_names(self._spool / _SPOOL_REJECTED, lambda name: True)),
             other=len(_list_names(
                 self._spool, lambda name: name != _SPOOL_REJECTED and not _is_spool_record(name))),
         )
+
+    def _recover_review_counter(self, spooled: set[str]) -> None:
+        """Move the review counter to the first shared record that a restored backup lacked."""
+        with self._lock:
+            reviews = _unverified_reviews(self._db)
+            if self._recorded_review(self._db, reviews, spooled) == reviews:
+                return
+        with self._tx() as db:
+            _set_unverified_reviews(
+                db, self._recorded_review(db, _unverified_reviews(db), spooled))
 
 
 def _ensure_private_directory(path: Path) -> None:
@@ -1118,9 +1156,18 @@ def _is_audited(db: sqlite3.Connection, event_id: str) -> bool:
 
 
 def _unverified_reviews(db: sqlite3.Connection) -> int:
-    """Return how often an operator has reviewed the unverified refusals."""
+    """Return the review counter: one step per review, more when a restore is recovered."""
     row = db.execute("SELECT value FROM controller_meta WHERE key = 'unverified_reviews'").fetchone()
     return 0 if row is None else int(row[0])
+
+
+def _set_unverified_reviews(db: sqlite3.Connection, reviews: int) -> None:
+    """Store the review counter inside the caller's transaction."""
+    db.execute(
+        "INSERT INTO controller_meta (key, value) VALUES ('unverified_reviews', ?)"
+        " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        (str(reviews),),
+    )
 
 
 def _is_action(value: object) -> bool:
