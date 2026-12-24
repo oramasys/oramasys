@@ -22,8 +22,12 @@ The authorized attempts reuse the test suite's synthetic inert fixtures (fake is
 signatures, a fixed historical send clock). Each send owns its attempt-store file, so
 attempt-store contention between senders is NOT modelled; the shared resources measured are
 the revocation cache, its lock and refresh. Senders are threads in one process. Results are
-observations of the filesystem the temporary directory lives on, never a deployment
+observations of the filesystem the work directory lives on, never a deployment
 qualification, an SLO or approval.
+
+Pass ``--work-dir`` for any run meant as evidence. Without it the databases go to Python's
+temporary directory, which can silently differ between runs. The receipt records the
+directory used and whether it was requested.
 """
 from __future__ import annotations
 
@@ -31,7 +35,9 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import platform
+import secrets
 import sqlite3
 import statistics
 import sys
@@ -263,13 +269,13 @@ def fd_preflight(senders: int, sends: int) -> dict[str, Any]:
 
 def measure(
     *, events: int, senders: int, sends: int, send_interval: float, refresh_interval: float,
-    refresher: str, retries: int, sample_path: Path | None = None,
+    refresher: str, retries: int, work_dir: Path, sample_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Run one workload cell and return its observations."""
+    """Run one workload cell with its databases under ``work_dir`` and return its observations."""
     runtime = require_c6_runtime()
     descriptors = fd_preflight(senders, sends)
     public = crypto_sign_seed_keypair(SEED)[0]
-    with tempfile.TemporaryDirectory(prefix="orama-revocation-availability-") as directory:
+    with tempfile.TemporaryDirectory(prefix="orama-revocation-availability-", dir=work_dir) as directory:
         root = Path(directory)
         feed = Feed(root, events)
         adapter_store = SqliteAttemptStore(root / "adapter-attempts.db")
@@ -436,6 +442,19 @@ def invocation_record(orig_argv: list[str] | None = None) -> dict[str, Any]:
             "argv_digest_format": "sha256(canonical-json(orig_argv)) v1"}
 
 
+def usable_work_dir(requested: Path | None) -> Path:
+    """Return the real directory for the databases, or raise ``OSError``; never fall back.
+
+    One probe directory shows that it accepts writes. ``tempfile`` alone does not: on
+    Windows it retries thousands of times in an unwritable directory first.
+    """
+    directory = (requested if requested is not None else Path(tempfile.gettempdir())).resolve(strict=True)
+    probe = directory / f"orama-work-dir-check-{secrets.token_hex(8)}"
+    os.mkdir(probe, 0o700)
+    os.rmdir(probe)
+    return directory
+
+
 def main() -> None:
     """Print machine-readable observations for every requested workload cell."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -450,7 +469,9 @@ def main() -> None:
                         help="seconds each sender pauses between sends")
     parser.add_argument("--retries", type=int, default=2)
     parser.add_argument("--label", default="unlabelled filesystem",
-                        help="where the temporary directory lives, recorded verbatim")
+                        help="where the work directory lives, recorded verbatim")
+    parser.add_argument("--work-dir", type=Path,
+                        help="existing directory for the databases, absolute; refused if it is not writable")
     parser.add_argument("--samples-jsonl", type=Path, help="exclusive-create per-send evidence for one cell")
     args = parser.parse_args()
     if (any(not 0 <= value <= 4096 for value in args.events)
@@ -464,14 +485,20 @@ def main() -> None:
         parser.error("--samples-jsonl requires exactly one workload cell")
     if args.samples_jsonl and args.samples_jsonl.exists():
         parser.error("sample evidence already exists; choose a unique filename")
+    if args.work_dir is not None and not args.work_dir.is_absolute():
+        parser.error("--work-dir must be an absolute path")
+    try:
+        work_dir = usable_work_dir(args.work_dir)
+    except OSError as error:
+        parser.error(f"--work-dir cannot hold the databases: {error}")
     require_c6_runtime()
     print(json.dumps({
         "label": args.label, "python": platform.python_version(), "platform": platform.system(),
-        "tempdir": "system temporary directory",
+        "work_dir": {"requested": args.work_dir is not None, "path": str(work_dir)},
         "invocation": invocation_record(),
         "results": [measure(events=events, senders=senders, sends=args.sends,
                             send_interval=args.send_interval, refresh_interval=interval, refresher=refresher,
-                            retries=args.retries, sample_path=args.samples_jsonl)
+                            retries=args.retries, work_dir=work_dir, sample_path=args.samples_jsonl)
                     for events in args.events for senders in args.senders
                     for interval in args.refresh_interval for refresher in args.refresher],
     }, indent=2))

@@ -66,7 +66,7 @@ def test_fd_preflight_refuses_before_store_setup(benchmark: ModuleType, monkeypa
     monkeypatch.setattr(benchmark, "Feed", unexpected)
     with pytest.raises(RuntimeError, match=r"required.*available"):
         benchmark.measure(events=256, senders=8, sends=300, send_interval=0,
-                          refresh_interval=15, refresher="separate", retries=0)
+                          refresh_interval=15, refresher="separate", retries=0, work_dir=Path("unused"))
 
 
 @pytest.mark.parametrize("limit", [100000, -1])
@@ -106,7 +106,7 @@ def test_runtime_refusal_precedes_database_setup(
     monkeypatch.setattr(benchmark, "Feed", unexpected)
     with pytest.raises(RuntimeError, match="SQLite runtime refused"):
         benchmark.measure(events=0, senders=1, sends=1, send_interval=0,
-                          refresh_interval=0, refresher="separate", retries=0)
+                          refresh_interval=0, refresher="separate", retries=0, work_dir=Path("unused"))
 
 
 def test_zero_error_confidence_bound(benchmark: ModuleType) -> None:
@@ -140,7 +140,8 @@ def test_every_send_is_recorded_without_overwriting_evidence(benchmark: ModuleTy
 
     path = tmp_path / "samples.jsonl"
     result = benchmark.measure(events=1, senders=1, sends=2, send_interval=0,
-                               refresh_interval=0, refresher="separate", retries=2, sample_path=path)
+                               refresh_interval=0, refresher="separate", retries=2,
+                               work_dir=tmp_path, sample_path=path)
     samples = [json.loads(line) for line in path.read_text().splitlines()]
     assert len(samples) == result["scheduled_sends"] == result["sends"] == 2
     assert {(sample["sender"], sample["sequence"]) for sample in samples} == {(0, 0), (0, 1)}
@@ -165,7 +166,7 @@ def test_terminal_failures_stay_in_measured_population(
 
     monkeypatch.setattr(benchmark.SealedInertDriver, "send", refuse)
     result = benchmark.measure(events=0, senders=1, sends=2, send_interval=0,
-                               refresh_interval=0, refresher="separate", retries=2)
+                               refresh_interval=0, refresher="separate", retries=2, work_dir=tmp_path)
     assert len(calls) == 2
     assert result["final_error_count"] == 2
     assert result["first_try_unavailable_count"] == 0
@@ -221,3 +222,110 @@ def test_receipt_carries_invocation_without_changing_results(
     assert receipt["invocation"]["orig_argv"] == launched
     assert receipt["results"] == [{"stub": True}] * len(receipt["results"])
     assert len(receipt["invocation"]["argv_sha256"]) == 64
+
+
+def _run_main(
+    benchmark: ModuleType, monkeypatch: pytest.MonkeyPatch, *extra: str
+) -> list[dict[str, object]]:
+    """Run main() for one stubbed cell and return the arguments each cell received."""
+    cells: list[dict[str, object]] = []
+    argv = ["bench.py", "--senders", "1", "--sends", "1", *extra]
+    monkeypatch.setattr(benchmark.sys, "argv", argv)
+    monkeypatch.setattr(benchmark, "measure", lambda **kwargs: cells.append(kwargs) or {"stub": True})
+    benchmark.main()
+    return cells
+
+
+def test_databases_are_created_in_the_named_work_dir(
+    tmp_path: Path, benchmark: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """measure() puts its stores under work_dir, whatever Python's default is."""
+    work, other, seen = tmp_path / "work", tmp_path / "other", []
+    work.mkdir()
+    other.mkdir()
+    monkeypatch.setattr(benchmark.tempfile, "tempdir", str(other))
+
+    def feed(root: Path, events: int) -> None:
+        """Record where the first database would go, then stop the cell."""
+        seen.append(root)
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(benchmark, "Feed", feed)
+    with pytest.raises(RuntimeError, match="stop here"):
+        benchmark.measure(events=0, senders=1, sends=1, send_interval=0, refresh_interval=0,
+                          refresher="same", retries=0, work_dir=work)
+    assert [root.parent for root in seen] == [work]
+    assert list(other.iterdir()) == [] and list(work.iterdir()) == []
+
+
+@pytest.mark.parametrize("value", ["", "."])
+def test_work_dir_must_be_absolute(
+    benchmark: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    """An unset shell variable must not silently mean the current directory."""
+    monkeypatch.setattr(benchmark, "measure", lambda **kwargs: pytest.fail("a cell ran"))
+    monkeypatch.setattr(benchmark.sys, "argv", ["bench.py", "--work-dir", value])
+    with pytest.raises(SystemExit) as stopped:
+        benchmark.main()
+    assert stopped.value.code == 2
+    assert "--work-dir must be an absolute path" in capsys.readouterr().err
+
+
+def test_receipt_records_the_named_work_dir(
+    tmp_path: Path, benchmark: ModuleType, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The receipt names the same directory every cell was given."""
+    import json
+
+    work = tmp_path / "work"
+    work.mkdir()
+    cells = _run_main(benchmark, monkeypatch, "--work-dir", str(work))
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["work_dir"] == {"requested": True, "path": str(work.resolve())}
+    assert cells and all(cell["work_dir"] == work.resolve() for cell in cells)
+    assert "tempdir" not in receipt
+    assert list(work.iterdir()) == [], "the write check must clean up"
+
+
+def test_receipt_shows_when_no_work_dir_was_requested(
+    tmp_path: Path, benchmark: ModuleType, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Without the option Python's default is used, recorded and marked as not requested."""
+    import json
+
+    monkeypatch.setattr(benchmark.tempfile, "tempdir", str(tmp_path))
+    cells = _run_main(benchmark, monkeypatch)
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["work_dir"] == {"requested": False, "path": str(tmp_path.resolve())}
+    assert cells and all(cell["work_dir"] == tmp_path.resolve() for cell in cells)
+
+
+@pytest.mark.parametrize("case", ["missing", "file", "unwritable"])
+def test_unusable_work_dir_stops_before_any_cell(
+    tmp_path: Path, benchmark: ModuleType, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], case: str,
+) -> None:
+    """A work directory that cannot be used is refused; nothing falls back or runs."""
+    work = tmp_path / "work"
+    if case == "file":
+        work.touch()
+    elif case == "unwritable":
+        work.mkdir()
+        real_mkdir = benchmark.os.mkdir
+
+        def mkdir(path: object, *args: object, **kwargs: object) -> None:
+            """Refuse only new directories inside the work directory."""
+            if Path(str(path)).parent == work.resolve():
+                raise PermissionError(13, "denied")
+            real_mkdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(benchmark.os, "mkdir", mkdir)
+    monkeypatch.setattr(benchmark, "measure", lambda **kwargs: pytest.fail("a cell ran"))
+    monkeypatch.setattr(benchmark.sys, "argv", ["bench.py", "--work-dir", str(work)])
+    with pytest.raises(SystemExit) as stopped:
+        benchmark.main()
+    assert stopped.value.code == 2
+    captured = capsys.readouterr()
+    assert "--work-dir" in captured.err.splitlines()[-1] and captured.out == ""
