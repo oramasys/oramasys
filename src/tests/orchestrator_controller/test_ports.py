@@ -7,7 +7,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -1299,6 +1299,26 @@ def test_ic25_unsafe_rejected_folder_is_not_used(tmp_path, clock) -> None:
         assert bad.exists() and list(folder.iterdir()) == []
         with pytest.raises(PermissionError):
             store.drain_refusal_spool()
+    store.close()
+
+
+@pytest.mark.parametrize("fault", ["linked", "widened"])
+def test_ic25_unsafe_rejected_folder_is_not_counted(tmp_path, clock, monkeypatch, fault: str) -> None:
+    """IC-25: the room check refuses an unsafe ``rejected`` folder without listing it."""
+    store = _contended_store(tmp_path, clock)
+    (record,) = _spool_many(store, tmp_path, 1)
+    folder, target = record.parent / "rejected", tmp_path / "state" / "elsewhere"
+    prepare_private_directory(target if fault == "linked" else folder)
+    if fault == "linked":
+        _link_folder(folder, target)
+    listed: list[Path] = []
+    real = store_module._list_names
+    monkeypatch.setattr(store_module, "_list_names",
+                        lambda path, wanted: (listed.append(path), real(path, wanted))[1])
+    with _widened(folder) if fault == "widened" else nullcontext():
+        with pytest.raises(ClaimRefused, match="controller.busy"):
+            _refuse_under_contention(tmp_path, store, "claim")
+    assert folder not in listed and _spool_files(tmp_path) == [record]
     store.close()
 
 

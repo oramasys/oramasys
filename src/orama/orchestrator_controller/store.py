@@ -818,11 +818,15 @@ class ControllerStore:
     def _spool_is_full(self) -> bool:
         """Return whether the spool and ``rejected`` together hold ``SPOOL_MAX_ENTRIES`` entries.
 
-        Every entry counts, except the ``rejected`` folder itself.
-        Processes that check at the same moment can each still add one record.
+        Every entry counts, except the ``rejected`` folder itself. The limit is approximate:
+        writers that check at the same moment can each still add one record. A ``rejected``
+        folder that is linked or not private raises ``OSError`` and is not listed.
         """
+        folder = self._spool / _SPOOL_REJECTED
+        if os.path.lexists(folder):
+            validate_private_directory(folder)
         held = _list_names(self._spool, lambda name: name != _SPOOL_REJECTED)
-        rejected = _list_names(self._spool / _SPOOL_REJECTED, lambda name: True)
+        rejected = _list_names(folder, lambda name: True)
         return len(held) + len(rejected) >= SPOOL_MAX_ENTRIES
 
     def _drain_refusal_spool(self, db: sqlite3.Connection, names: list[str]) -> list[Path]:
