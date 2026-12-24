@@ -271,14 +271,22 @@ fixed until the next review. It is always saved to the spool first (below) and
 then imported, so the limit holds across processes, restarts and the spool, and
 repeats write nothing and wait for no writer. Processes that start at the same
 moment can each save the file once, but the event id is unique in `audit`, so one
-row remains. If the record cannot be saved (a full or unsafe spool), the caller
-gets `controller.busy`.
+row remains. If a new record cannot be saved (a full or unsafe spool), the
+caller gets `controller.busy`. A repeat whose record is already in `audit` saves
+nothing and gets its normal refusal, also with a full or unsafe spool.
 
 `ControllerStore.unverified_refusals` returns the waiting record, always from
 `audit`, where it can no longer change, and how many repeats this store instance left out; that count is in memory only.
 `ControllerStore.review_unverified_refusals` takes the event id the operator
 looked at, records the review as its own audit row and allows one new record. It
 does nothing for any other event id.
+
+The fixed event id comes from a review counter in the store. A restored backup can
+have an older counter than a record that is imported from a newer spool. The drain
+(`drain_refusal_spool`) and each review therefore move the counter to the first
+shared record at or after it, in `audit` or in the spool, up to 1000 steps ahead. The
+recovered record then waits for a review like any other. In normal use no such
+record exists and the counter moves by one per review.
 
 The one record names the first refusal only, and its principal is a claim nobody
 verified. A malformed body can use the allowance before a `transport.unverified`

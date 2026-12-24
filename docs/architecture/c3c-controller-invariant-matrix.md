@@ -246,10 +246,15 @@ These limit the IC-25 guarantee. They do not change its status or the counts.
 - **Unverified callers get one record.** Operator decision 2026-12-24: refusals before the transport is verified, malformed
   bodies included, share one audit record per store until an operator reviews it. The repeats are only counted, in memory
   and per store instance, so the count is lost on restart. Refusals after the transport check are still audited one by
-  one and have no rate limit. The one record always goes through the spool, so with a full or unsafe spool these callers get
-  `controller.busy` and no record. Processes that start at the same moment can each save the file once; the event id is
-  unique, so `audit` gets one row, and the operator is only ever shown that row. Tests: `test_ports.py::test_ic25_unverified_callers_get_one_audit_record_until_it_is_reviewed`,
+  one and have no rate limit. A new shared record always goes through the spool, so if it cannot be saved there (a full or
+  unsafe spool) the caller gets `controller.busy` and no record is kept. A repeat whose record is already in `audit` writes
+  nothing and gets its normal refusal, also with a full or unsafe spool. While the record is still only in the spool, a repeat
+  gets its normal refusal if the spool is full, and `controller.busy` if the spool is unsafe or its folder cannot be flushed. Processes that start at the same
+  moment can each save the file once; the event id is unique, so `audit` gets one row, and the operator is only ever shown that row. Tests: `test_ports.py::test_ic25_unverified_callers_get_one_audit_record_until_it_is_reviewed`,
   `::test_ic25_malformed_and_unverified_requests_share_the_one_record`,
+  `::test_ic25_repeats_are_counted_for_the_record_they_repeat`,
+  `::test_ic25_a_repeat_counts_only_when_the_saved_name_is_durable`,
+  `::test_ic25_a_recovered_record_waits_for_a_review_after_a_restore`,
   `::test_ic25_a_used_allowance_never_hides_a_verified_callers_refusal`,
   `::test_ic25_concurrent_unverified_callers_save_one_file_under_write_contention`,
   `::test_ic25_a_record_on_its_way_from_the_spool_to_audit_is_still_seen`,

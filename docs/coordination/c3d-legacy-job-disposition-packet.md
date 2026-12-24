@@ -374,6 +374,12 @@ store, move it up into the spool under its `event-*.json` name and run the
 command again; if it is set aside again, keep it as evidence only. A spool
 moved aside with a damaged or replaced store may also hold refusals made after
 the backup; they can be added from a copy the same way. Record that choice.
+Import before starting any writer, then run the review command above until it
+shows no waiting record. The shared record of unverified callers can come from a
+time after reviews that the backup does not hold; the drain makes it the waiting
+one, so here a new record straight after a review does not mean that the source is
+still active. If a writer ran first, its own record may already use the same event
+id; the copied one is then dropped and remains only in `spool-copy`.
 Never place a spool beside a store its records do not name.
 
 **Reconciling a temporary file** (**OPERATOR-RUN**). A crash just before the
@@ -392,9 +398,17 @@ file. This applies before a backup and to a spool put back after a restore:
 
 3. If it prints an event id, rename the file in the live spool to
    `<event-id>.json`, without overwriting, and run the drain command again. The
-   record is imported once; one that `audit` already holds is dropped.
-4. If it fails, the file is incomplete and cannot be imported. Archive it and
-   then remove it, as for `rejected` files under "Restoring room in a full spool".
+   record is imported once; one that `audit` already holds is dropped. If the
+   drain moves it to `rejected`, it was not imported; keep it as evidence.
+4. If it raises `json.decoder.JSONDecodeError`, `UnicodeDecodeError`,
+   `KeyError`, `TypeError` or `AttributeError`, the file was read but has no
+   usable event id. It is incomplete or foreign and cannot be imported. Archive
+   it and then remove it, as for `rejected` files under "Restoring room in a full
+   spool".
+5. Any other failure says nothing about the file. Touch no file: fix the cause
+   and run step 2 again. Examples are `python` not found, a `SyntaxError` or
+   `NameError` (the shell changed the command; the quoting above is for a POSIX
+   shell), `FileNotFoundError` (wrong path) and `PermissionError` (no access).
 
 For a backup restore, verify that the sealed backup is standalone (no WAL
 or SHM) and matches its recorded SHA-256. Quiesce all processes, preserve
