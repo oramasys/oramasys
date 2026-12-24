@@ -40,6 +40,31 @@ def test_native_windows_refuses_everyone_acl(tmp_path: Path, target: str) -> Non
         prepare_private_store(store)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="requires actual Win32 lookups of a deleted file")
+@pytest.mark.parametrize("suffix", ["-wal", "-shm"])
+@pytest.mark.parametrize("check", ["_check_windows_ownership", "_check_windows_acl"])
+def test_native_windows_sidecar_deleted_during_validation_is_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, check: str, suffix: str
+) -> None:
+    """The real lookups fail for a file a closing SQLite peer has just deleted."""
+    import orama.graph.private_store as module
+
+    store = prepare_private_store(tmp_path / "private" / "ledger.sqlite3")
+    sidecar = Path(f"{store}{suffix}")
+    WindowsSecurity().create_file(sidecar)
+    native = getattr(module, check)
+
+    def delete_then_look_up(path: Path) -> bool:
+        """Delete the sidecar at the worst moment, then run the real lookup."""
+        if Path(path) == sidecar:
+            sidecar.unlink()
+        return native(path)
+
+    monkeypatch.setattr(module, check, delete_then_look_up)
+    assert prepare_private_store(store) == store
+    assert not sidecar.exists()
+
+
 @pytest.mark.skipif(os.name != "nt", reason="requires native token default-owner semantics")
 def test_native_windows_refuses_different_default_owner(tmp_path: Path) -> None:
     """Existing default-Administrators-owned sidecars are not silently repaired."""
