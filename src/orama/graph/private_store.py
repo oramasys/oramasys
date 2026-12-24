@@ -345,51 +345,70 @@ def _prepare_private_store_posix(store: Path) -> Path:
     return store
 
 
+def _same_file(first: os.stat_result, second: os.stat_result) -> bool:
+    """True only if both have an identity, and it is the same one."""
+    return first.st_ino != 0 and os.path.samestat(first, second)
+
+
+def _sidecar_refusal(sidecar: Path, status: os.stat_result) -> PermissionError | None:
+    """Return the refusal ``status`` earns, so it cannot be mistaken for a failed ``lstat``."""
+    try:
+        _validate_file(sidecar, status)
+    except PermissionError as error:
+        return error
+    if status.st_nlink > 1:
+        return _permission_error(sidecar, "must not have more than one hard link")
+    return None
+
+
 def _validate_windows_sidecar(sidecar: Path) -> None:
     """Validate a SQLite sidecar that a closing peer may delete or replace meanwhile.
 
     Windows security lookups go by path, so a sidecar deleted after ``lstat`` looks
     unowned. An absent sidecar is fine and a different file gets its own verdict. One
-    whose deletion is pending denies lookups and has no identity (inode 0) for a few
-    milliseconds, so wait for it. A refusal stands if the same file is still there,
-    or once the tries run out.
+    whose deletion is pending denies lookups, and ``lstat`` may deny access or give no
+    identity (inode 0), so wait for it. A refusal stands if the same file is still
+    there, or once the tries run out. A denial that lasts is raised, never read as
+    absence.
 
     A pass counts only if the same regular, singly linked file is at the path
     afterwards, since each lookup may have described a different one. A swap after
     that, or away and back between lookups, stays undetected: the trusted-directory
     precondition of ``_prepare_private_store_windows`` still applies.
     """
+    refusal: PermissionError | None = None  # outlives a try only if not yet confirmed
     for remaining in reversed(range(_SIDECAR_TRIES)):
         try:
             status = os.lstat(sidecar)
+            if refusal is None or not _same_file(refused, status):
+                refused, refusal = status, _sidecar_refusal(sidecar, status)
+            current = os.lstat(sidecar)
         except FileNotFoundError:
             return
-        try:
-            _validate_file(sidecar, status)
-            if status.st_nlink > 1:
-                raise _permission_error(sidecar, "must not have more than one hard link")
-        except PermissionError:
-            try:
-                current = os.lstat(sidecar)
-            except FileNotFoundError:
-                return
-            same_file = current.st_ino != 0 and os.path.samestat(status, current)
-            if remaining == 0 or same_file:
+        except PermissionError as error:
+            # Access denied or sharing violation: what a file being deleted can report.
+            if getattr(error, "winerror", None) not in (5, 32):
+                raise
+            if remaining == 0:
+                if refusal:
+                    raise refusal from error
                 raise
         else:
-            try:
-                current = os.lstat(sidecar)
-            except FileNotFoundError:
-                return
-            if (
-                current.st_ino != 0
-                and os.path.samestat(status, current)
+            unchanged = _same_file(status, current)
+            if refusal:
+                if remaining == 0 or unchanged:
+                    raise refusal
+                refusal = None
+            elif (
+                unchanged
                 and stat.S_ISREG(current.st_mode)
                 and not _is_link_or_reparse_point(sidecar, current)
                 and current.st_nlink <= 1
             ):
                 return
-            if remaining == 0:
+            elif remaining == 0:
+                if current.st_ino == 0:
+                    raise _permission_error(sidecar, "has no file identity to confirm")
                 raise _permission_error(sidecar, "changed during validation")
         time.sleep(_SIDECAR_WAIT_SECONDS)
 
