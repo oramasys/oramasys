@@ -205,10 +205,13 @@ _PATH_LIKE_BACKSLASH = re.compile(
 )
 # A home-relative path is topology even when it is not at the start of the line.
 _HOME_PATH = re.compile(r"(?<![\w.-])~/[^\s]*")
-# Any other absolute system path is local, wherever it appears on the line.
+# Any other absolute system path is local, wherever it appears on the line: a known root,
+# any root with two or more segments, or a drive letter with either slash.
 _ABSOLUTE_PATH = re.compile(
     r"(?<![\w.-])/(?:home|Users|root|tmp|var|private|etc|opt|srv|mnt|media|usr)"
     r"(?:/|[\s'\"\`),;])"
+    r"|(?<![\w./-])/[\w.-]+/[\w.-]+"
+    r"|(?<![A-Za-z0-9])[A-Za-z]:[\\/](?!/)"
 )
 
 
@@ -272,6 +275,8 @@ def test_ic22_published_controller_docs_are_clean() -> None:
         "~/secret",
         "/opt/agent/secret",
         "C:\\agents\\secret",
+        "/run/orama/controller.db",
+        "C:/agents/secret",
         "10.0.0.7",
         "fe80::1",
         "build-host:8080",
@@ -303,7 +308,10 @@ def test_ic22_document_scan_clean_control(tmp_path: Path) -> None:
         "skip = test_migrations.py:42\n"
         "symbol = `migrations.py::apply_migrations`\n"
         "init = `store.py::ControllerStore.__init__` calls it\n"
-        "move = `[System.IO.File]::Move(source, destination)` without overwrite\n",
+        "move = `[System.IO.File]::Move(source, destination)` without overwrite\n"
+        "review = https://github.com/org/repo/pull/1\n"
+        "design = docs/architecture/overview.md and ../shared/notes.md\n"
+        "prose = claim and/or renew, read / write\n",
         encoding="utf-8",
     )
     assert _scan_document(doc) == []
