@@ -30,6 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - id: freeze
         name: Select evidence, rehearsal or skip
@@ -42,7 +43,27 @@ jobs:
         run: |
           set -eu
           mode=skip
-          if [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$REHEARSAL" = true ]; then
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # Rehearse only while the frozen consumer still covers this harness. Exit 1 alone
+            # is not a refusal (an uncaught exception also exits 1), so the verdict must agree.
+            drift_status=0
+            verdict="$(python scripts/check_harness_consumer_drift.py 02e4f6d7b0b24a50fa3f50f11977cbccf2915bcb "$GITHUB_SHA")" || drift_status=$?
+            printf '%s\n' "$verdict"
+            permitted="$(printf '%s' "$verdict" | python -c 'import json, sys; value = json.load(sys.stdin)["permitted"]; sys.stdout.write({True: "true", False: "false"}[value] if type(value) is bool else "unreadable")')" || permitted=unreadable
+            case "$drift_status:$permitted" in
+              0:true)
+                mode=rehearsal
+                echo '::warning::Rehearsal run: artifacts are not qualification evidence.'
+                ;;
+              1:false)
+                echo '::warning::Rehearsal skipped: the harness has drifted from the frozen consumer. This is not a rehearsal pass and not qualification evidence; a new frozen consumer and approval are needed.'
+                ;;
+              *)
+                echo "::error::Harness drift check gave no consistent verdict (exit $drift_status); neither rehearsing nor skipping."
+                exit 1
+                ;;
+            esac
+          elif [ "$REHEARSAL" = true ]; then
             mode=rehearsal
             echo '::warning::Rehearsal run: artifacts are not qualification evidence.'
           else
