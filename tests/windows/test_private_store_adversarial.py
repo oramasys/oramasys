@@ -101,13 +101,34 @@ def test_null_dacl_is_refused(tmp_path: Path) -> None:
         prepare_private_store(store)
 
 
+def _set_owner(path: Path, sid: str) -> int:
+    """Set the owner through Win32 and return its error code, which no locale changes."""
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    convert = advapi.ConvertStringSidToSidW
+    convert.restype = wintypes.BOOL
+    convert.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+    function = advapi.SetNamedSecurityInfoW
+    function.restype = wintypes.DWORD
+    function.argtypes = [wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD, ctypes.c_void_p,
+                         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    free = ctypes.WinDLL("kernel32").LocalFree
+    free.restype, free.argtypes = ctypes.c_void_p, [ctypes.c_void_p]
+    owner = ctypes.c_void_p()
+    if not convert(sid, ctypes.byref(owner)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return function(str(path), 1, 0x00000001, owner, None, None, None)  # OWNER_SECURITY_INFORMATION
+    finally:
+        free(owner)
+
+
 def test_owner_not_current_user_is_refused_when_supported(tmp_path: Path) -> None:
-    """Hand the store to another owner when the token may; otherwise skip."""
+    """Hand the store to another owner; skip only if this token may not assign that owner."""
     store = _new_store(tmp_path)
-    done = subprocess.run(["icacls", str(store), "/setowner", "*S-1-5-32-544"],
-                          capture_output=True, text=True)
-    if done.returncode != 0 or "Successfully processed 1 files" not in done.stdout:
+    error = _set_owner(store, "S-1-5-32-544")
+    if error in (1307, 1314):  # ERROR_INVALID_OWNER, ERROR_PRIVILEGE_NOT_HELD
         pytest.skip("token cannot assign another owner (needs SeRestorePrivilege)")
+    assert error == 0, f"setting the owner failed with Win32 error {error}"
     assert not _check_windows_ownership(store)
     with pytest.raises(PermissionError, match="owned by the current user"):
         prepare_private_store(store)
