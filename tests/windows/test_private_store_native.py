@@ -102,6 +102,59 @@ def test_native_windows_unsafe_sidecar_that_comes_back_is_refused(
     assert replaced
 
 
+@pytest.mark.skipif(os.name != "nt", reason="requires real NTFS hard links")
+@pytest.mark.parametrize("suffix", ["-wal", "-shm"])
+def test_native_windows_hard_linked_sidecar_is_refused(tmp_path: Path, suffix: str) -> None:
+    """A private, caller-owned sidecar with a second name is still refused."""
+    store = prepare_private_store(tmp_path / "private" / "ledger.sqlite3")
+    sidecar = Path(f"{store}{suffix}")
+    WindowsSecurity().create_file(sidecar)
+    assert prepare_private_store(store) == store
+    os.link(sidecar, tmp_path / "other-name")
+    with pytest.raises(PermissionError, match="hard link"):
+        prepare_private_store(store)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires real NTFS junctions and access rules")
+@pytest.mark.parametrize("fault,message", [("everyone", "DACL"), ("junction", "symlink")])
+def test_native_windows_sidecar_swapped_after_passing_checks_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str, message: str
+) -> None:
+    """Real checks pass the old file; an unsafe one that has taken its path is still refused."""
+    import orama.graph.private_store as module
+
+    store = prepare_private_store(tmp_path / "private" / "ledger.sqlite3")
+    sidecar = Path(f"{store}-wal")
+    WindowsSecurity().create_file(sidecar)
+    native = module._check_windows_acl
+    swapped: list[bool] = []
+
+    def look_up_then_swap(path: Path) -> bool:
+        """Run the real last lookup, then swap in the unsafe object before it returns."""
+        passed = native(path)
+        if Path(path) != sidecar or swapped:
+            return passed
+        assert passed
+        # Keep the old file under another name so the new one cannot reuse its identity.
+        sidecar.rename(tmp_path / "old-sidecar")
+        if fault == "junction":
+            target = tmp_path / "target"
+            target.mkdir()
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(sidecar), str(target)],
+                           check=True, capture_output=True)
+        else:
+            WindowsSecurity().create_file(sidecar)
+            subprocess.run(["icacls", str(sidecar), "/grant", "*S-1-1-0:(R)"],
+                           check=True, capture_output=True)
+        swapped.append(True)
+        return passed
+
+    monkeypatch.setattr(module, "_check_windows_acl", look_up_then_swap)
+    with pytest.raises(PermissionError, match=message):
+        prepare_private_store(store)
+    assert swapped
+
+
 @pytest.mark.skipif(os.name != "nt", reason="requires native token default-owner semantics")
 def test_native_windows_refuses_different_default_owner(tmp_path: Path) -> None:
     """Existing default-Administrators-owned sidecars are not silently repaired."""

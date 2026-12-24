@@ -353,6 +353,11 @@ def _validate_windows_sidecar(sidecar: Path) -> None:
     whose deletion is pending denies lookups and has no identity (inode 0) for a few
     milliseconds, so wait for it. A refusal stands if the same file is still there,
     or once the tries run out.
+
+    A pass counts only if the same regular, singly linked file is at the path
+    afterwards, since each lookup may have described a different one. A swap after
+    that, or away and back between lookups, stays undetected: the trusted-directory
+    precondition of ``_prepare_private_store_windows`` still applies.
     """
     for remaining in reversed(range(_SIDECAR_TRIES)):
         try:
@@ -361,7 +366,8 @@ def _validate_windows_sidecar(sidecar: Path) -> None:
             return
         try:
             _validate_file(sidecar, status)
-            return
+            if status.st_nlink > 1:
+                raise _permission_error(sidecar, "must not have more than one hard link")
         except PermissionError:
             try:
                 current = os.lstat(sidecar)
@@ -370,6 +376,21 @@ def _validate_windows_sidecar(sidecar: Path) -> None:
             same_file = current.st_ino != 0 and os.path.samestat(status, current)
             if remaining == 0 or same_file:
                 raise
+        else:
+            try:
+                current = os.lstat(sidecar)
+            except FileNotFoundError:
+                return
+            if (
+                current.st_ino != 0
+                and os.path.samestat(status, current)
+                and stat.S_ISREG(current.st_mode)
+                and not _is_link_or_reparse_point(sidecar, current)
+                and current.st_nlink <= 1
+            ):
+                return
+            if remaining == 0:
+                raise _permission_error(sidecar, "changed during validation")
         time.sleep(_SIDECAR_WAIT_SECONDS)
 
 
