@@ -889,19 +889,20 @@ class ControllerStore:
         It is a shared record in ``audit`` that has no review row, or else the next unused id.
         Only a store restored from a backup can hold several without a review; the newest
         comes first. This follows from ``audit`` alone, so the order of imports cannot hide a
-        record or undo a review. While a record waits, this is one or two index lookups.
+        record or undo a review. Both answers come from one statement, so from one state of the
+        database: a record that another process imports in between cannot be stepped over.
         """
         prefix = _shared_prefix(self._store_id)
-        numbered = (prefix + "0" * 16, prefix + "f" * 16)
-        row = db.execute(
-            "SELECT event_id FROM audit AS record WHERE event_id BETWEEN ? AND ? AND NOT EXISTS"
-            " (SELECT 1 FROM audit WHERE event_id = ? || substr(record.event_id, -16))"
-            " ORDER BY event_id DESC LIMIT 1",
-            (*numbered, _shared_prefix(self._store_id, "reviewed"))).fetchone()
-        if row is not None:
-            return str(row[0])
-        (last,) = db.execute(
-            "SELECT MAX(event_id) FROM audit WHERE event_id BETWEEN ? AND ?", numbered).fetchone()
+        waiting, last = db.execute(
+            "SELECT (SELECT event_id FROM audit AS record"
+            " WHERE event_id BETWEEN :first AND :final AND NOT EXISTS"
+            " (SELECT 1 FROM audit WHERE event_id = :reviewed || substr(record.event_id, -16))"
+            " ORDER BY event_id DESC LIMIT 1),"
+            " (SELECT MAX(event_id) FROM audit WHERE event_id BETWEEN :first AND :final)",
+            {"first": prefix + "0" * 16, "final": prefix + "f" * 16,
+             "reviewed": _shared_prefix(self._store_id, "reviewed")}).fetchone()
+        if waiting is not None:
+            return str(waiting)
         return f"{prefix}{0 if last is None else int(last[-16:], 16) + 1:016x}"
 
     def unverified_refusals(self) -> UnverifiedRefusals:

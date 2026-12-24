@@ -614,16 +614,49 @@ def test_ic25_a_late_copy_of_a_reviewed_record_does_not_reopen_it(tmp_path, cloc
 
 
 def test_ic25_the_waiting_record_is_found_with_an_index(store) -> None:
-    """The lookups on the request path never read the whole audit table."""
+    """The lookup on the request path is one statement and never reads the whole audit table."""
     statements: list[str] = []
     store._db.set_trace_callback(statements.append)
     store._unverified_event_id(store._db)
     store._db.set_trace_callback(None)
-    assert len(statements) == 2
-    for lookup in statements:
-        plan = " ".join(str(row[3]) for row in store._db.execute(f"EXPLAIN QUERY PLAN {lookup}"))
-        assert "USING COVERING INDEX" in plan
-        assert "SCAN" not in plan and "TEMP B-TREE" not in plan
+    (lookup,) = statements
+    plan = [str(row[3]) for row in store._db.execute(f"EXPLAIN QUERY PLAN {lookup}")]
+    assert sum("USING COVERING INDEX" in step for step in plan) == 3
+    assert not [step for step in plan if "TEMP B-TREE" in step
+                or step.startswith("SCAN") and step != "SCAN CONSTANT ROW"]
+
+
+@pytest.mark.parametrize("reviewed", [0, 1])
+def test_ic25_a_record_imported_during_the_lookup_is_not_stepped_over(
+        tmp_path, clock, grants, reviewed) -> None:
+    """Another process commits the shared record between two reads: still one record waits."""
+    store = _contended_store(tmp_path, clock)
+    for _ in range(reviewed):
+        _unverified(_service(store, clock, grants), 1)
+        assert store.review_unverified_refusals("operator-1", store.unverified_refusals().event_id)
+    shared = store._unverified_event_id(store._db)
+    other = sqlite3.connect(tmp_path / "state" / "c.db", isolation_level=None)
+    seen: list[str] = []
+
+    def commit_before_the_second_read(statement: str) -> None:
+        """Import the record as another process would, just before the second statement."""
+        seen.append(statement)
+        if len(seen) == 2:
+            other.execute(
+                "INSERT INTO audit (event_id, actor, action, outcome, policy_version, occurred_at)"
+                " VALUES (?, 'agent-9', 'claim', 'refused:transport.unverified', ?, 1)",
+                (shared, store_module.POLICY_VERSION))
+
+    store._reader.set_trace_callback(commit_before_the_second_read)
+    _unverified(_service(store, clock, grants), 1)
+    store._reader.set_trace_callback(None)
+    other.close()
+    prefix = store_module._shared_prefix(store.store_id)
+    rows = [row[0] for row in store._db.execute("SELECT event_id FROM audit ORDER BY event_id")]
+    assert [row for row in rows if row.startswith(prefix)][reviewed:] == [shared]
+    waiting = store.unverified_refusals()
+    assert (waiting.event_id, waiting.actor, waiting.suppressed) == (shared, "agent-9", 1)
+    store.close()
 
 
 def test_ic25_the_waiting_record_is_never_imported_from_an_unsafe_spool(tmp_path, clock, grants) -> None:
