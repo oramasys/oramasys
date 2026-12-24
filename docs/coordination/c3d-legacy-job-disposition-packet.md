@@ -266,19 +266,23 @@ import sys
 from datetime import UTC, datetime
 from orama.graph.private_store import validate_private_directory
 from orama.orchestrator_controller.store import ControllerStore
+if not os.path.isfile(sys.argv[1]):
+    sys.exit("no store at this path; nothing was opened or created")
 spool = sys.argv[1] + ".refusal-audit-spool"
 for folder in (spool, os.path.join(spool, "rejected")):
     if os.path.lexists(folder):
         validate_private_directory(folder)  # before opening, which already imports
 store = ControllerStore(sys.argv[1], clock=lambda: datetime.now(UTC))
 try:
+    print("store_id=" + store.store_id)
     print(store.drain_refusal_spool())
 finally:
     store.close()
 PY
 ```
 
-The spool is empty only when this prints `remaining=0`, `rejected=0` and
+It first prints the store id, a random name that is not secret. The spool is
+empty only when it then prints `remaining=0`, `rejected=0` and
 `other=0`. `other` counts every entry that is neither an event record nor the
 `rejected` folder, such as a temporary file left by a crash. Then run the
 section 4 report again (the drain adds audit rows), use that as the pre-change
@@ -291,8 +295,8 @@ importing good records, but it never empties `rejected`. If files accumulate
 there, only archiving or removing them restores room:
 
 1. Stop writers, run the command above and note `rejected` and `other`.
-2. Review the files in `rejected`. Move one that names another store back to
-   that store. One that names this store can be tried again, as described under
+2. Review the files in `rejected`. Compare the `store_id` in each with the id that
+   the command printed. Move one that names another store back to that store. One that names this store can be tried again, as described under
    "Reconciling those records after a restore".
 3. Copy the rest to a new private `<evidence-dir>/<run-id>/rejected-archive`,
    outside the spool, and compare per-file SHA-256. Do not archive inside the
@@ -313,7 +317,9 @@ until an operator reviews it, so a waiting record is a signal to look, not a cou
    event id, principal, operation, refusal and time. The principal is unproven.
    All `None` means that no record is waiting. The record is read from `audit`,
    where it cannot change. If the script raises `controller.busy`, a writer holds
-   the lock or the spool is unsafe; resolve that first.
+   the lock, the disk is full or the record cannot be read just now. If it raises
+   `PermissionError`, the spool or its `rejected` folder is not private or has
+   another owner. Resolve that first.
 2. Check the transport's own logs for who connected, how often and since when.
    Block or fix the source first.
 3. Then run it again with that exact event id and your own opaque operator id. It
@@ -331,6 +337,8 @@ import sys
 from datetime import UTC, datetime
 from orama.graph.private_store import validate_private_directory
 from orama.orchestrator_controller.store import ControllerStore
+if not os.path.isfile(sys.argv[1]):
+    sys.exit("no store at this path; nothing was opened or created")
 spool = sys.argv[1] + ".refusal-audit-spool"
 for folder in (spool, os.path.join(spool, "rejected")):
     if os.path.lexists(folder):
@@ -369,17 +377,21 @@ that runs the controller), verify the hashes and run the command above. It
 checks the folder and its `rejected` subfolder before it opens the store. If
 either is not private or has another owner, it raises `PermissionError` and
 imports nothing; correct the folder and run it again. After a successful run,
-audit rows exceed the pre-change report by the number imported. Files under `rejected` are not read. To retry one that names this
+audit rows must exceed the pre-change report by the number of copied `event-*.json`
+files that are not now in `rejected` and whose event id the backup did not hold. Files under `rejected` are not read. To retry one that names this
 store, move it up into the spool under its `event-*.json` name and run the
 command again; if it is set aside again, keep it as evidence only. A spool
 moved aside with a damaged or replaced store may also hold refusals made after
 the backup; they can be added from a copy the same way. Record that choice.
-Import before starting any writer, then run the review command above until it
+Import before starting any writer (one that runs during the import can add a
+second waiting record), then run the review command above until it
 shows no waiting record. The shared record of unverified callers can come from a
-time after reviews that the backup does not hold; the drain makes it the waiting
-one, so here a new record straight after a review does not mean that the source is
-still active. If a writer ran first, its own record may already use the same event
-id; the copied one is then dropped and remains only in `spool-copy`.
+time after reviews that the backup does not hold. It waits for a review as soon as
+it is imported, however many reviews are missing, and one that was already reviewed
+can be shown again. So here a new record straight after a review does not mean that
+the source is still active. If a writer ran first, its own record may already use the same event
+id. The copied one then differs from the audited one and moves to `rejected`; keep
+it as evidence.
 Never place a spool beside a store its records do not name.
 
 **Reconciling a temporary file** (**OPERATOR-RUN**). A crash just before the
@@ -390,10 +402,20 @@ file. This applies before a backup and to a spool put back after a restore:
 1. Stop writers, make a hash-verified `spool-copy` of the file (never rename
    inside `spool-copy`) and run the drain command above, so that no saved record
    already uses the name.
-2. Print the event id saved in the file:
+2. Save these lines as `eventid.py` outside the repository and the store folder:
+
+   ```python
+   import json
+   import re
+   import sys
+   with open(sys.argv[1], "rb") as file:
+       print(re.fullmatch("event-[0-9a-f]{32}", json.load(file)["event_id"]).group())
+   ```
+
+   Then print the event id saved in the file, in any shell:
 
    ```sh
-   python -I -c 'import json, re, sys; print(re.fullmatch("event-[0-9a-f]{32}", json.load(open(sys.argv[1], "rb"))["event_id"]).group())' "<temporary-file>"
+   python -I eventid.py "<temporary-file>"
    ```
 
 3. If it prints an event id, rename the file in the live spool to
@@ -401,18 +423,19 @@ file. This applies before a backup and to a spool put back after a restore:
    record is imported once; one that `audit` already holds is dropped. If the
    drain moves it to `rejected`, it was not imported; keep it as evidence.
 4. If it raises `json.decoder.JSONDecodeError`, `UnicodeDecodeError`,
-   `KeyError`, `TypeError` or `AttributeError`, the file was read but has no
+   `KeyError`, `TypeError`, `AttributeError` or `RecursionError`, the file was read but has no
    usable event id. It is incomplete or foreign and cannot be imported. Archive
    it and then remove it, as for `rejected` files under "Restoring room in a full
    spool".
 5. Any other failure says nothing about the file. Touch no file: fix the cause
-   and run step 2 again. Examples are `python` not found, a `SyntaxError` or
-   `NameError` (the shell changed the command; the quoting above is for a POSIX
-   shell), `FileNotFoundError` (wrong path) and `PermissionError` (no access).
+   and run step 2 again. Examples are `python` not found, a `SyntaxError`
+   (`eventid.py` was not saved as shown), `FileNotFoundError` (wrong path) and
+   `PermissionError` (no access).
 
 For a backup restore, verify that the sealed backup is standalone (no WAL
 or SHM) and matches its recorded SHA-256. Quiesce all processes, preserve
-the current files as above and confirm all three live names are absent.
+the current files as above and confirm that all three live names and the live spool
+name are absent.
 Use an exclusive byte copy in the private store directory, with the backup
 and destination as arguments to this Python script:
 
@@ -539,14 +562,14 @@ partial copy using fresh no-clobber names before retrying.
      Apply section 5.0, then move the original aside **with its sidecar files**
      on the same filesystem:
      use `<store-dir>/quarantine-<run-id>.db` and corresponding names for
-     any WAL and SHM files. Keep owner-only
+     any WAL and SHM files, and for the spool folder. Keep owner-only
      permissions (directory 0700, file 0600 on POSIX).
   5. Start the composition named in the preconditions against `<store-db>`
      (now absent). The store creates itself empty at version 2. If no
      composition can run now, do not go on to step 6; use Rollback below. With
      no new store there is nothing to move to `rejected-*` (if a failed start
-     left any file at the three `<store-db>` names, move it there as Rollback
-     says), but the check that all three names are absent and the hash
+     left anything at the live names, the spool included, move it there as Rollback
+     says), but the check that all live names are absent and the hash
      comparison still apply.
   6. Verify read-only: section 4 script on the new file shows versions 1 and 2
      with matching pins and zero rows in the six legacy tables.
@@ -564,16 +587,19 @@ partial copy using fresh no-clobber names before retrying.
   process/handle tooling. Apply section 5.0, then move the new store's main file **and** any
   `<store-db>-wal` and `<store-db>-shm` sidecars together to matching
   `<store-dir>/rejected-<run-id>.db`, `rejected-<run-id>.db-wal` and
-  `rejected-<run-id>.db-shm` names (do not delete them). Remember that the
+  `rejected-<run-id>.db-shm` names (do not delete them). Move the new store's
+  `<store-db>.refusal-audit-spool`, if present, to
+  `rejected-<run-id>.db.refusal-audit-spool` as section 5.0 says. Remember that the
   step 6 check may have left sidecars on the new store even after a clean
   shutdown (section 4). List `<store-dir>` (`ls -la "<store-dir>"` on POSIX,
   `Get-ChildItem -Force` on Windows) and confirm that no `<store-db>`,
-  `<store-db>-wal` or `<store-db>-shm` exists. Do not go on until the listing
+  `<store-db>-wal`, `<store-db>-shm` or live spool folder exists. Do not go on until the listing
   shows none: a stray new-store WAL left beside the restored original is
   replayed into it on the first open, gives a mix of new-store and legacy
   pages that `PRAGMA integrity_check` still reports as ok, and is written into
   the main file permanently (rehearsed, section 5.5). Then move
-  `quarantine-<run-id>.db` and its sidecars back to the `<store-db>` names.
+  `quarantine-<run-id>.db`, its sidecars and its spool folder back to the
+  `<store-db>` names.
   **Before opening the restored store with anything**, compare `sha256sum`
   of each restored file with the step 4 rollback reference hash for that file
   (never with the backup hash). Only then run the section 4 script and
@@ -587,8 +613,9 @@ partial copy using fresh no-clobber names before retrying.
   is still stopped). Apply section 5.0. First move the damaged `<store-db>` **and** any
   `<store-db>-wal` and `<store-db>-shm` together, on the same filesystem, to
   matching `<store-dir>/damaged-<run-id>.db`, `damaged-<run-id>.db-wal` and
-  `damaged-<run-id>.db-shm` names (keep them, do not delete them). Then list
-  `<store-dir>` as above and confirm that none of the three `<store-db>` names
+  `damaged-<run-id>.db-shm` names (keep them, do not delete them), and the spool
+  folder to `damaged-<run-id>.db.refusal-audit-spool`. Then list
+  `<store-dir>` as above and confirm that none of the four live names
   exists; do not restore while any is left, because a stray sidecar is
   replayed into the restored file on the first open (rehearsed, section 5.5).
   Complete the exclusive restore under section 5.0 and compare the section 4
@@ -644,8 +671,9 @@ partial copy using fresh no-clobber names before retrying.
   `<store-db>` open). Apply section 5.0. First move the changed `<store-db>` **and** any
   `<store-db>-wal` and `<store-db>-shm` together to matching
   `<store-dir>/damaged-<run-id>.db`, `damaged-<run-id>.db-wal` and
-  `damaged-<run-id>.db-shm` names (keep them, do not delete them), then list
-  `<store-dir>` and confirm that none of the three `<store-db>` names exists
+  `damaged-<run-id>.db-shm` names (keep them, do not delete them), and the spool
+  folder to `damaged-<run-id>.db.refusal-audit-spool`. Then list
+  `<store-dir>` and confirm that none of the four live names exists
   (as in section 5.2). Restore under section 5.0 using the sealed pre-DRAIN
   backup and compare with the pre-DRAIN report. Before choosing the next
   disposition or resuming a writer, reconcile the effects of reconciliation

@@ -249,7 +249,7 @@ The monotonic stamp is in-process admission data, not a persisted or cross-proce
 | `lease.fenced` | 409 | lease fence differs from current task version |
 | `lease.expired` | 409 | controller clock passed the lease expiry |
 | `idempotency.key_reused` | 409 | same claim-scope key, different request digest |
-| `controller.busy` | 503 | write lock not obtained; no state changed |
+| `controller.busy` | 503 | write lock not obtained, disk full, or a refusal record could not be saved; no claim state changed |
 | `task.declaration_conflict` | 409 | `declare_task` content differs for an existing id |
 | `worker.owner_conflict` | 409 | another live expiry-worker owner |
 | `worker.fenced` | 409 | expiry worker's owner epoch is superseded |
@@ -258,7 +258,7 @@ IC-24 names 400/401/403/409. `404 task.unknown` and `503 controller.busy` are
 additions recorded here: both are determinate refusals that change no state.
 No path returns a generic success for an indeterminate outcome.
 
-Refusals at stages 2–5 are audited with the opaque principal (or `unknown`), the
+Refusals after a transport is verified are audited one by one with the opaque principal (or `unknown`), the
 operation and the code; proof material and lease tokens never enter the audit
 row (IC-25).
 
@@ -281,12 +281,13 @@ nothing and gets its normal refusal, also with a full or unsafe spool.
 looked at, records the review as its own audit row and allows one new record. It
 does nothing for any other event id.
 
-The fixed event id comes from a review counter in the store. A restored backup can
-have an older counter than a record that is imported from a newer spool. The drain
-(`drain_refusal_spool`) and each review therefore move the counter to the first
-shared record at or after it, in `audit` or in the spool, up to 1000 steps ahead. The
-recovered record then waits for a review like any other. In normal use no such
-record exists and the counter moves by one per review.
+The fixed event id has two halves: one names the store, the other is a number that
+goes up by one per record. A review has its own audit row, with the same number and the
+reviewed event id in its outcome (`reviewed:<event-id>`). A record waits until that
+review row exists, and a new refusal gets the next number only when no record waits.
+There is no separate counter that a restored backup could turn back, so records from a
+newer spool wait as soon as any write imports them, in any order. If several wait, the
+newest is shown first. A record is shown again only when the backup lacks its review.
 
 The one record names the first refusal only, and its principal is a claim nobody
 verified. A malformed body can use the allowance before a `transport.unverified`
