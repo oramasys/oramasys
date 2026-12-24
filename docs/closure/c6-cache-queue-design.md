@@ -87,8 +87,30 @@ Times are scheduled latency in milliseconds. The base is `main` at `302ccd8`.
 
 ### This version
 
-**The tables in this section were measured before the `COMMIT` change (shared
-wait with `BEGIN`, no page cache spill) and do not measure it.**
+Measured with the `COMMIT` change (shared wait with `BEGIN`, no page cache spill),
+one run at a time.
+
+| Events | Pair | `main` p95 / p99 | This PR p95 / p99 | Refused first, `main` / PR | Failed, `main` / PR | Refreshes ok (failed), `main` / PR |
+| --- | --- | --- | --- | --- | --- | --- |
+| 256 | 1 | 139.8 / 167.0 | 37.0 / 47.3 | 0 / 0 of 480 | 0 / 0 | 5 (0) / 5 (0) |
+| 256 | 2 | 143.3 / 174.5 | 37.6 / 46.9 | 0 / 0 of 480 | 0 / 0 | 5 (0) / 5 (0) |
+| 256 | 3 | 143.1 / 174.1 | 37.5 / 47.8 | 0 / 0 of 480 | 0 / 0 | 5 (0) / 5 (0) |
+| 4,096 | 1 | 1010.3 / 1348.3 | 376.9 / 409.4 | 14 / 0 of 240 | 0 / 0 | 3 (0) / 2 (0) |
+| 4,096 | 2 | 513.4 / 608.1 | 370.7 / 393.5 | 8 / 0 of 240 | 0 / 0 | 1 (1) / 2 (0) |
+| 4,096 | 3 | 977.3 / 1287.2 | 373.9 / 396.4 | 17 / 0 of 240 | 0 / 0 | 3 (0) / 2 (0) |
+| 256, one sender, no refresh | 1 | 7.5 / 7.8 | 10.0 / 10.3 | 0 / 0 of 40 | 0 / 0 | none |
+| 256, one sender, no refresh | 2 | 10.0 / 10.3 | 9.9 / 10.3 | 0 / 0 of 40 | 0 / 0 | none |
+| 256, one sender, no refresh | 3 | 9.9 / 10.2 | 10.1 / 11.6 | 0 / 0 of 40 | 0 / 0 | none |
+
+At 4,096 events the send p95 was 634.5, 188.8, 624.9 on `main` and 375.6, 355.5, 372.7 on this PR.
+In pair 2 `main` was faster by that measure; one of its two refreshes failed.
+
+Refresh counts differ in every 4,096-event pair, so those rows did not face equal
+refresh exposure. The harness stops refreshing when the senders finish, and the
+faster run finishes sooner. The percentiles in those rows therefore do not isolate
+the effect of the change.
+
+### Before the `COMMIT` change, `163bff7`
 
 | Events | Pair | `main` p95 / p99 | This PR p95 / p99 | Refused first, `main` / PR | Failed, `main` / PR | Refreshes ok (failed), `main` / PR |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -106,10 +128,7 @@ wait with `BEGIN`, no page cache spill) and do not measure it.**
 Pair 1 at 4,096 events overlapped other work on the same machine during its `main`
 run, so pair 4 was added.
 
-Refresh counts differ in some 4,096-event pairs (`main` 3, this PR 2), so those
-rows did not face equal refresh exposure. The harness stops refreshing when the
-senders finish, and the faster run finishes sooner. The percentiles in those rows
-therefore do not isolate the effect of the change.
+Refresh counts also differ in pairs 2 to 4 at 4,096 events.
 
 ### Earlier corrected version, not committed
 
@@ -175,6 +194,7 @@ Short profiling runs used to find causes are not listed.
 
 ## Before it counts
 
-1. A new review of this version, then approval of the design.
+1. Approval of the design. An independent AI review by reading accepted this version
+   with two advisory changes, both made since; it ran no tests or benchmarks.
 2. A new native Windows service-account run on the merged tree.
 3. A Mac run, because the shared adapter changes there too.
