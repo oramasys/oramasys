@@ -95,7 +95,7 @@ def record(db: sqlite3.Connection, issuer_id: str) -> dict[str, Any] | None:
     row = db.execute(
         f"SELECT {_RECORD_COLUMNS} FROM issuer_anchor WHERE issuer_id = ?", (issuer_id,)
     ).fetchone()
-    return None if row is None else dict(zip(_RECORD_COLUMNS.replace(" ", "").split(","), row))
+    return None if row is None else dict(zip(_RECORD_COLUMNS.replace(" ", "").split(","), row, strict=True))
 
 
 def assert_not_quarantined(db: sqlite3.Connection, issuer_id: str) -> None:

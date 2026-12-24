@@ -328,7 +328,7 @@ class AdmissionGraphRunner:
                 raise BaseExceptionGroup(
                     "graph execution and terminal evidence both failed",
                     [error, receipt_error],
-                )
+                ) from receipt_error
             raise
         status = getattr(result, "status", None)
         stop_reason = self.run_control.stop_for(run_id)
@@ -381,7 +381,7 @@ class AdmissionGraphRunner:
             raise BaseExceptionGroup(
                 "graph boundary and terminal evidence both failed",
                 [cause, receipt_error],
-            )
+            ) from receipt_error
 
     def _register_store_and_owner(self, run_id: str, principal_id: str) -> None:
         """Require one SQLite authority and persist ownership before lease use."""

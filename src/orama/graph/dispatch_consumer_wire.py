@@ -13,6 +13,7 @@ import json
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from itertools import pairwise
 from typing import Any, Final, Protocol
 
 SCHEMA_VERSION: Final = 1
@@ -229,7 +230,7 @@ def _validate_event_body(kind: object, body: object) -> None:
             raise WireError("grant_ids must be an array")
         for grant_id in grant_ids:
             _require_identifier("grant_ids element", grant_id)
-        if any(earlier >= later for earlier, later in zip(grant_ids, grant_ids[1:])):
+        if any(earlier >= later for earlier, later in pairwise(grant_ids)):
             raise WireError("grant_ids must be strictly ascending and duplicate-free")
         version = body["issuer_authority_version"]
         if not _is_int(version) or not 1 <= version <= MAX_SAFE_INTEGER:

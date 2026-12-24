@@ -18,7 +18,7 @@ from .binding import (
     consume_bound,
     new_generation,
 )
-from .captures import InstalledCapture, PolicyCapture, capture_installed_fixture, capture_policy_bytes
+from .captures import capture_installed_fixture, capture_policy_bytes
 from .evidence import assemble_restricted, public_packet
 from .identity import LoadedIdentity, load_with_identity
 
