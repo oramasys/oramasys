@@ -5,6 +5,7 @@ import os
 import stat
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 import errno
 
@@ -617,13 +618,13 @@ def test_windows_sidecar_pending_deletion_is_waited_for_then_refused(
     real_lstat = os.lstat
     waits: list[float] = []
 
-    def pending_lstat(path: Any, **kwargs: Any) -> os.stat_result:
+    def pending_lstat(path: Any, **kwargs: Any) -> Any:
         """Report the sidecar the way Windows does while its deletion is pending."""
         status = real_lstat(path, **kwargs)
         if Path(path) != sidecar:
             return status
         fields = {name: getattr(status, name) for name in dir(status) if name.startswith("st_")}
-        return os.stat_result((status.st_mode, 0, *tuple(status)[2:]), fields)
+        return SimpleNamespace(**{**fields, "st_ino": 0})
 
     def wait(seconds: float) -> None:
         """Record the wait and let the deletion finish during the third one."""
