@@ -15,6 +15,8 @@ __all__ = [
 
 _DIRECTORY_MODE = 0o700
 _FILE_MODE = 0o600
+_SIDECAR_TRIES = 10
+_SIDECAR_WAIT_SECONDS = 0.01
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 
@@ -343,6 +345,34 @@ def _prepare_private_store_posix(store: Path) -> Path:
     return store
 
 
+def _validate_windows_sidecar(sidecar: Path) -> None:
+    """Validate a SQLite sidecar that a closing peer may delete or replace meanwhile.
+
+    Windows security lookups go by path, so a sidecar deleted after ``lstat`` looks
+    unowned. An absent sidecar is fine and a different file gets its own verdict. One
+    whose deletion is pending denies lookups and has no identity (inode 0) for a few
+    milliseconds, so wait for it. A refusal stands if the same file is still there,
+    or once the tries run out.
+    """
+    for remaining in reversed(range(_SIDECAR_TRIES)):
+        try:
+            status = os.lstat(sidecar)
+        except FileNotFoundError:
+            return
+        try:
+            _validate_file(sidecar, status)
+            return
+        except PermissionError:
+            try:
+                current = os.lstat(sidecar)
+            except FileNotFoundError:
+                return
+            same_file = current.st_ino != 0 and os.path.samestat(status, current)
+            if remaining == 0 or same_file:
+                raise
+        time.sleep(_SIDECAR_WAIT_SECONDS)
+
+
 def _prepare_private_store_windows(store: Path) -> Path:
     """Create private Windows objects and refuse unsafe existing ACLs.
 
@@ -373,13 +403,7 @@ def _prepare_private_store_windows(store: Path) -> Path:
         _validate_file(store, target_status)
 
     for suffix in ("-wal", "-shm"):
-        sidecar = Path(f"{store}{suffix}")
-        try:
-            sidecar_status = os.lstat(sidecar)
-        except FileNotFoundError:
-            sidecar_status = None
-        if sidecar_status is not None:
-            _validate_file(sidecar, sidecar_status)
+        _validate_windows_sidecar(Path(f"{store}{suffix}"))
 
     if target_status is None:
         try:

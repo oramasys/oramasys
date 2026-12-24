@@ -541,6 +541,155 @@ def test_windows_refuses_unowned_database(
         prepare_private_store(store)
 
 
+def _store_with_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> tuple[Path, Path]:
+    """Return a store and one sidecar on the Windows flow, with every security check passing."""
+    import orama.graph.private_store as ps_mod
+
+    monkeypatch.setattr(ps_mod, "_is_windows", lambda: True)
+    monkeypatch.setattr(ps_mod, "_check_windows_ownership", lambda path: True)
+    monkeypatch.setattr(ps_mod, "_check_windows_acl", lambda path: True)
+    store = tmp_path / "ledger.sqlite3"
+    store.touch()
+    sidecar = Path(f"{store}{suffix}")
+    sidecar.touch()
+    return store, sidecar
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm"])
+@pytest.mark.parametrize("check", ["_check_windows_ownership", "_check_windows_acl"])
+def test_windows_sidecar_deleted_by_a_closing_peer_is_absent_not_unsafe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, check: str, suffix: str
+) -> None:
+    """SQLite deletes both sidecars on last close, possibly between our lstat and a lookup."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, suffix)
+
+    def lookup(path: Path) -> bool:
+        """Fail like the native lookup does when the file has just been deleted."""
+        if Path(path) == sidecar:
+            sidecar.unlink()
+            return False
+        return True
+
+    monkeypatch.setattr(ps_mod, check, lookup)
+    assert prepare_private_store(store) == store
+
+
+@pytest.mark.parametrize("safe", [True, False])
+def test_windows_sidecar_replaced_during_the_check_is_validated_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, safe: bool
+) -> None:
+    """A replacement gets its own verdict: a safe one is accepted, an unsafe one refused."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    replacement = tmp_path / "replacement"
+    replacement.touch()
+
+    def lookup(path: Path) -> bool:
+        """Swap the file during its first lookup, then judge the replacement."""
+        if Path(path) != sidecar:
+            return True
+        if replacement.exists():
+            os.replace(replacement, sidecar)
+            return False
+        return safe
+
+    monkeypatch.setattr(ps_mod, "_check_windows_ownership", lookup)
+    if safe:
+        assert prepare_private_store(store) == store
+    else:
+        with pytest.raises(PermissionError, match="owned by the current user"):
+            prepare_private_store(store)
+
+
+@pytest.mark.parametrize("settles", [True, False])
+def test_windows_sidecar_pending_deletion_is_waited_for_then_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settles: bool
+) -> None:
+    """A delete-pending file denies lookups and has no identity until its last handle closes."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    real_lstat = os.lstat
+    waits: list[float] = []
+
+    def pending_lstat(path: Any, **kwargs: Any) -> os.stat_result:
+        """Report the sidecar the way Windows does while its deletion is pending."""
+        status = real_lstat(path, **kwargs)
+        if Path(path) != sidecar:
+            return status
+        fields = {name: getattr(status, name) for name in dir(status) if name.startswith("st_")}
+        return os.stat_result((status.st_mode, 0, *tuple(status)[2:]), fields)
+
+    def wait(seconds: float) -> None:
+        """Record the wait and let the deletion finish during the third one."""
+        waits.append(seconds)
+        if settles and len(waits) == 3:
+            sidecar.unlink()
+
+    monkeypatch.setattr(ps_mod, "_check_windows_ownership", lambda path: Path(path) != sidecar)
+    monkeypatch.setattr(ps_mod.os, "lstat", pending_lstat)
+    monkeypatch.setattr(ps_mod.time, "sleep", wait)
+    if settles:
+        assert prepare_private_store(store) == store
+        assert len(waits) == 3
+    else:
+        with pytest.raises(PermissionError, match="owned by the current user"):
+            prepare_private_store(store)
+        assert 0 < sum(waits) <= 1
+
+
+def test_windows_unsafe_sidecar_that_stays_is_refused_without_a_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same file is never given a second chance to pass."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    lookups: list[Path] = []
+
+    def lookup(path: Path) -> bool:
+        """Refuse the sidecar once; a second lookup would wrongly pass."""
+        if Path(path) != sidecar:
+            return True
+        lookups.append(path)
+        return len(lookups) > 1
+
+    monkeypatch.setattr(ps_mod, "_check_windows_ownership", lookup)
+    with pytest.raises(PermissionError, match="owned by the current user"):
+        prepare_private_store(store)
+    assert len(lookups) == 1
+
+
+def test_windows_sidecar_that_never_settles_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Endless replacement cannot hang the open or wear the check down: it fails closed."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    lookups: list[Path] = []
+
+    def lookup(path: Path) -> bool:
+        """Replace the sidecar with another unsafe file on every lookup."""
+        if Path(path) != sidecar:
+            return True
+        lookups.append(path)
+        replacement = tmp_path / f"replacement-{len(lookups)}"
+        replacement.touch()
+        os.replace(replacement, sidecar)
+        return False
+
+    monkeypatch.setattr(ps_mod, "_check_windows_ownership", lookup)
+    with pytest.raises(PermissionError, match="owned by the current user"):
+        prepare_private_store(store)
+    assert 1 < len(lookups) < 100
+
+
 def test_windows_ownership_win32_api_mock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
