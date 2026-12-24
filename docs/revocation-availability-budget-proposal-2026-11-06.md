@@ -148,7 +148,12 @@ Windows qualification are still required; this amendment qualifies no run.
 
 **2026-11-16 operator amendment (native Windows, provisional):** The scheduled p95
 budget for native Windows is <=150 ms. Mac and POSIX keep <=60 ms. Successful-call
-send p95 stays <=60 ms and scheduled p99 stays <=250 ms on every platform. Evidence:
+send p95 stays <=60 ms and scheduled p99 stays <=250 ms on every platform.
+**Superseded for native Windows runs:** the 2026-12-15 amendment below and the
+2026-12-16 operator reconfirmation in
+[section 3 of the baseline replay](closure/c6-windows-baseline-replay.md) set a 150 ms
+target / 200 ms inclusive ceiling for both scheduled and successful-send p95;
+Mac/POSIX stays 60 ms. Evidence:
 oramasys PR 100, Windows 11 26200, CPython 3.13.14, SQLite 3.53.1, NTFS, one host;
 scheduled p50 / p95 / p99 ms were 73.8 / 139.2 / 162.8 (control A), 73.9 / 138.4 /
 164.7, 73.6 / 139.1 / 168.5 and 73.2 / 136.3 / 166.7 (candidates 1-3). The worst

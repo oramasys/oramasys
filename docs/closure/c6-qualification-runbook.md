@@ -56,9 +56,11 @@ $PY -I scripts/c6_runtime.py
 ```
 
 Run from the K4 worktree. Operator supplies `PHYLAX_SOURCE`, `EVIDENCE` and
-`TMPDIR`: both directories must be protected and on the approved local APFS
-volume. Capture actual filesystem/volume identity rather than infer it from
-`--label`. Do not place SQLite/WAL files on a network filesystem. Preserve the
+`WORK`: both directories must exist, be protected and be on the approved local
+APFS volume, and `WORK` must be an absolute path. `--work-dir "$WORK"` puts the
+databases there; the harness stops if it cannot write to it and records the
+resolved directory in the receipt. Capture actual filesystem/volume identity
+rather than infer it from `--label`. Do not place SQLite/WAL files on a network filesystem. Preserve the
 current process FD limit; the harness refuses insufficient capacity and does
 not raise it. On Windows missing POSIX resource checks mean not checked, not
 qualified; collect native capacity evidence separately.
@@ -71,8 +73,8 @@ diagnostic as historical evidence, not an apples-to-apples scheduled baseline.
 Then controls:
 
 ```bash
-$PY scripts/benchmark_revocation_availability.py --events 256 --senders 8 --sends 100 --send-interval 0.2 --refresh-interval 0 --refresher separate --retries 2 --samples-jsonl "$EVIDENCE/control-a.jsonl" --label "Mac APFS no refresh"
-$PY scripts/benchmark_revocation_availability.py --events 256 --senders 1 --sends 600 --send-interval 0.2 --refresh-interval 15 --refresher separate --retries 2 --samples-jsonl "$EVIDENCE/control-b.jsonl" --label "Mac APFS one sender"
+$PY scripts/benchmark_revocation_availability.py --events 256 --senders 8 --sends 100 --send-interval 0.2 --refresh-interval 0 --refresher separate --retries 2 --samples-jsonl "$EVIDENCE/control-a.jsonl" --work-dir "$WORK" --label "Mac APFS no refresh"
+$PY scripts/benchmark_revocation_availability.py --events 256 --senders 1 --sends 600 --send-interval 0.2 --refresh-interval 15 --refresher separate --retries 2 --samples-jsonl "$EVIDENCE/control-b.jsonl" --work-dir "$WORK" --label "Mac APFS one sender"
 ```
 
 Freeze the reviewed candidate with an owned-path index and `git write-tree`.
@@ -81,7 +83,7 @@ full test results and crypto timing. Run the following THREE times, with distinc
 run-1/run-2/run-3 JSONL/JSON/stderr files and no intervening candidate changes:
 
 ```bash
-$PY scripts/benchmark_revocation_availability.py --events 256 --senders 8 --sends 300 --send-interval 0.2 --refresh-interval 15 --refresher separate --retries 2 --samples-jsonl "$EVIDENCE/run-1.jsonl" --label "Mac APFS candidate run 1"
+$PY scripts/benchmark_revocation_availability.py --events 256 --senders 8 --sends 300 --send-interval 0.2 --refresh-interval 15 --refresher separate --retries 2 --samples-jsonl "$EVIDENCE/run-1.jsonl" --work-dir "$WORK" --label "Mac APFS candidate run 1"
 ```
 
 Each run must account for all 2400 sends and refresh overlap. The harness uses

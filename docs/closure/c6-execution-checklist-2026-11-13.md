@@ -35,7 +35,7 @@ and merges operator-held.
 | Inert CI-scale availability smoke | CI rehearsal only | **Done (agent)** | 6/6 sent; not target-filesystem qualification |
 | Target-filesystem Mac 3-pass (256×8, p95≤60 ms) | C6 Mac runbook | **Operator-held** | Agent diagnostics ≠ three operator passes |
 | Native Windows Tier 1–3 qualification | C6 Windows handoff | **Operator/Win-held** | Software slices ≠ native qualification |
-| Native Windows scheduled p95 (December 15 operator amendment) | [Same-host replay and final limits](c6-windows-baseline-replay.md) | **Decision closed; host replay pending** | 150 ms target, 200 ms inclusive allowance per cell |
+| Native Windows scheduled p95 (December 15 operator amendment) | [Same-host replay and final limits](c6-windows-baseline-replay.md) | **Decision closed; service-account run recorded 2026-12-24 (section 8), results accepted by the operator within the ceiling** | 150 ms target, 200 ms inclusive allowance per cell |
 | R4–R8 / serving activation | serving-activation-runbook | **Open** | Separate from C6 availability |
 
 ---
@@ -50,12 +50,13 @@ and merges operator-held.
 3. Capture `scripts/c6_runtime.py` receipt with crypto packages present.
 4. Run **inert** availability smoke at CI scale only (16 events / 2 senders / 3
    sends) — label explicitly *not* target-filesystem qualification.
-5. Publish checklist + receipts on GossipBus and LAN peer outbox.
+5. Publish the checklist and the shareable readback (section 3) on GossipBus and
+   LAN peer outbox. Keep the raw receipts private: they contain local paths.
 6. Leave operator three-pass commands ready-to-run; do not invent pass results.
 
 ### Operator-held (cannot finish by agent claim)
 
-1. Protect evidence + TMPDIR on approved local APFS; confirm FD capacity.
+1. Protect evidence + `WORK` on approved local APFS; confirm FD capacity.
 2. Controls A/B then **three consecutive** candidate runs (2400 sends each) under
    the Mac runbook; scheduled + successful-call p95 ≤ 60 ms; zero fail-open
    adversarial suite.
@@ -73,13 +74,40 @@ export PHYLAX_SOURCE=/path/to/phylax   # pin 2c11d15
 export C6_VENV=/private/tmp/c6-venv-20261113
 uv venv --managed-python --python 3.13.15 "$C6_VENV"
 uv pip install --python "$C6_VENV/bin/python" '.[dev]' 'PyNaCl==1.6.2'
-"$C6_VENV/bin/python" -I scripts/c6_runtime.py
+umask 077
+export SMOKE="$(mktemp -d)"            # private: raw receipts stay here
+"$C6_VENV/bin/python" -I scripts/c6_runtime.py > "$SMOKE/runtime.json"
 
 PYTHONPATH="src:$PHYLAX_SOURCE/src" \
 "$C6_VENV/bin/python" scripts/benchmark_revocation_availability.py \
   --events 16 --senders 2 --sends 3 --send-interval 0 \
   --refresh-interval 0 --refresher separate --retries 2 \
-  --label "agent inert smoke; not target-filesystem qualification"
+  --label "agent inert smoke; not target-filesystem qualification" \
+  > "$SMOKE/smoke.json"
+```
+
+Shareable readback. The raw receipts hold the interpreter path, the launch
+command and the database directory, so never publish or attach them. Publish only
+what this prints. It names each field it copies, so a field added to a receipt
+later stays private:
+
+```bash
+"$C6_VENV/bin/python" -I - "$SMOKE/runtime.json" "$SMOKE/smoke.json" <<'PY'
+import hashlib, json, sys
+raw = [open(path, "rb").read() for path in sys.argv[1:]]
+runtime, smoke = map(json.loads, raw)
+[cell] = smoke["results"]
+print(json.dumps({
+    "schema": "c6-smoke-readback-v1",
+    "scope": "agent inert smoke; not target-filesystem qualification",
+    "runtime": {key: runtime[key] for key in ("python", "sqlite_version", "sqlite_source_id", "crypto_packages")},
+    "smoke": {key: cell[key] for key in ("events", "senders", "sends", "outcomes", "final_error_count")},
+    "work_dir_requested": smoke["work_dir"]["requested"],
+    "argv_sha256": smoke["invocation"]["argv_sha256"],
+    "runtime_receipt_sha256": hashlib.sha256(raw[0]).hexdigest(),
+    "smoke_receipt_sha256": hashlib.sha256(raw[1]).hexdigest(),
+}, indent=2))
+PY
 ```
 
 Operator environment, before controls A/B and every candidate run.
@@ -91,6 +119,7 @@ Leave `PY` unchanged for the candidate runs.
 : "${PY:?set PY to the selected interpreter before controls}"
 : "${EVIDENCE:?set EVIDENCE to an existing protected directory}"
 test -d "$EVIDENCE" && test -w "$EVIDENCE"
+: "${WORK:?set WORK to an existing protected directory, absolute path}"
 export PYTHONPATH="src:${PHYLAX_SOURCE}/src"
 ```
 
@@ -102,6 +131,7 @@ set -o noclobber
   --events 256 --senders 8 --sends 300 --send-interval 0.2 \
   --refresh-interval 15 --refresher separate --retries 2 \
   --samples-jsonl "$EVIDENCE/run-N.jsonl" \
+  --work-dir "$WORK" \
   --label "Mac APFS candidate run N" \
   > "$EVIDENCE/run-N.stdout.json" \
   2> "$EVIDENCE/run-N.stderr.txt"

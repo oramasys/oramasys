@@ -175,7 +175,7 @@ def test_receipt_matches_the_structure_the_harness_emits(budget: ModuleType) -> 
         "queue_latency": {"p95_ms": 120.0}, "first_try_unavailable_count": 0,
     }
     receipt = {"label": "pr100-control-a", "python": "3.13.14", "platform": "Windows",
-               "tempdir": "system temporary directory", "results": [cell]}
+               "work_dir": {"requested": False, "path": "synthetic"}, "results": [cell]}
     assert budget.check_receipt(receipt, "windows-native")["within_budget"] is True
     assert budget.check_receipt(receipt, "posix")["violations"] == [
         "cell 0: scheduled_p95_ms 139.2 > 60"]
