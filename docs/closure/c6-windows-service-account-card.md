@@ -29,7 +29,13 @@ the private manifest, never in shared text.
 5. Grant access by account SID, or by `<computer>\<account>`. Windows `icacls`
    rejects the `.\<account>` form ("No mapping between account names and
    security IDs was done") and grants nothing, so check its exit code.
-6. If a scheduled task supplies the session, set the task priority to 4
+6. Give the account a private byte copy of the approved Python environment, not
+   a grant on a developer's one. Package files installed by `uv` can be hard
+   links with protected access lists: a folder grant does not reach them, and
+   changing them affects every project that shares the link. Confirm that the
+   copy has the approved version and launcher hash, and that `nacl.bindings`
+   imports as the account, before the first cell.
+7. If a scheduled task supplies the session, set the task priority to 4
    (normal). The Task Scheduler default of 7 is below normal and would distort
    the latency cells. Record the process priority with the run context.
 
