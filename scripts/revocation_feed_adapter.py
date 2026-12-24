@@ -15,8 +15,8 @@ Freshness and the clock high-water mark are still checked per lookup.
 
 Instances in one process that share a cache file take turns before touching it, because
 SQLite's own lock wait sleeps and polls, which is slow at the default Windows timer
-resolution. The turn is only an optimization: BEGIN IMMEDIATE still serializes processes,
-and the time spent queueing is charged to the same bounded lock wait.
+resolution. The turn is only an optimization: BEGIN IMMEDIATE still serializes processes.
+One lookup has one bounded lock wait, shared by its cache read, its queueing and SQLite.
 """
 from __future__ import annotations
 
@@ -50,8 +50,13 @@ from phylax.revocation_publication import (
 
 _LOG = logging.getLogger(__name__)
 
-# Total wait for one cache transaction or read: queueing here plus SQLite's own lock wait.
+# Lock wait for one whole lookup, or for each separate cache access of a refresh. It covers
+# queueing here plus SQLite's own lock wait, not signature work or a shared snapshot replay.
 CACHE_LOCK_WAIT_SECONDS = 0.1
+
+
+class _SnapshotChanged(RevocationUnavailable):
+    """The cached bytes under the lock are not the ones verified before taking it."""
 
 
 class _CacheGate:
@@ -59,41 +64,34 @@ class _CacheGate:
 
     def __init__(self) -> None:
         """Start free, with no refresh in progress."""
+        self.reset()
+
+    def reset(self) -> None:
+        """Forget every holder and waiter; only valid while no other thread can exist."""
         self._changed = threading.Condition(threading.Lock())
-        self._busy = self._refreshing = False
+        self._holder: object | None = None
+        self._refreshing = False
 
     @contextmanager
-    def turn(self, limit: float) -> Iterator[float]:
-        """Hold the cache's turn; yield what is left of ``limit`` or raise SQLite's busy error."""
-        deadline = time.monotonic() + limit
-        with self._changed:
-            if not self._changed.wait_for(lambda: not self._busy, limit):
-                raise _busy_error()
-            self._busy = True
-        try:
-            yield max(0.0, deadline - time.monotonic())
-        finally:
-            self._release()
+    def turn(self, limit: float, *, read: bool = False) -> Iterator[float]:
+        """Hold the cache's turn; yield what is left of ``limit`` or raise SQLite's busy error.
 
-    @contextmanager
-    def read_turn(self, limit: float) -> Iterator[float]:
-        """Hold a turn for a short read, or pass straight through while a refresh holds one.
-
-        A refresh keeps its transaction open while the attempt store ingests events. SQLite
-        allows reads during that time, so queueing them would only make every lookup wait.
+        A ``read`` passes straight through while a refresh holds the turn. A refresh keeps its
+        transaction open while the attempt store ingests events, and SQLite allows reads
+        during that time, so queueing them would only make every lookup wait.
         """
         deadline = time.monotonic() + limit
-        with self._changed:
-            if not self._changed.wait_for(lambda: self._refreshing or not self._busy, limit):
-                raise _busy_error()
-            passing = self._busy
-            if not passing:
-                self._busy = True
+        mine = object()
         try:
+            with self._changed:
+                if not self._changed.wait_for(
+                        lambda: self._holder is None or (read and self._refreshing), limit):
+                    raise _busy_error()
+                if self._holder is None:
+                    self._holder = mine
             yield max(0.0, deadline - time.monotonic())
         finally:
-            if not passing:
-                self._release()
+            self._release(mine)
 
     @contextmanager
     def refreshing(self) -> Iterator[None]:
@@ -107,11 +105,13 @@ class _CacheGate:
             with self._changed:
                 self._refreshing = False
 
-    def _release(self) -> None:
-        """Free the turn and wake one waiter."""
+    def _release(self, mine: object) -> None:
+        """Free the turn only if ``mine`` holds it; wake a waiter whenever it is free."""
         with self._changed:
-            self._busy = False
-            self._changed.notify()
+            if self._holder is mine:
+                self._holder = None
+            if self._holder is None:
+                self._changed.notify()
 
 
 def _busy_error() -> sqlite3.OperationalError:
@@ -121,13 +121,38 @@ def _busy_error() -> sqlite3.OperationalError:
     return error
 
 
-_GATES: weakref.WeakValueDictionary[str, _CacheGate] = weakref.WeakValueDictionary()
+_GATES: weakref.WeakValueDictionary[tuple[int, int] | str, _CacheGate] = weakref.WeakValueDictionary()
 _GATES_LOCK = threading.Lock()
 
 
+def _reset_gates_in_child() -> None:
+    """Free every queue after a fork: the threads that held them do not exist in the child.
+
+    Gates are reset in place because live adapters keep a reference to theirs.
+    """
+    global _GATES_LOCK
+    _GATES_LOCK = threading.Lock()
+    for gate in list(_GATES.values()):
+        gate.reset()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_gates_in_child)
+
+
 def _gate_for(cache_path: Path) -> _CacheGate:
-    """Return this process's one gate for a cache file, whatever spelling names it."""
-    key = os.path.normcase(os.path.realpath(cache_path))
+    """Return this process's one gate for an existing cache file, whatever name opened it.
+
+    The file's own identity covers hard links and Windows extended-length paths. Without
+    one, the resolved path is used; two gates for one file only cost speed, never safety.
+    """
+    key: tuple[int, int] | str = os.path.normcase(os.path.realpath(cache_path))
+    try:
+        info = os.stat(cache_path)
+        if info.st_ino:
+            key = (info.st_dev, info.st_ino)
+    except OSError:
+        pass
     with _GATES_LOCK:
         gate = _GATES.get(key)
         if gate is None:
@@ -231,7 +256,7 @@ class RevocationFeedAdapter:
         if str(cache_path) == ":memory:" or "mode=memory" in str(cache_path):
             raise ValueError("cache requires a durable dedicated file")
         self.cache_path = Path(cache_path)
-        self._gate = _gate_for(self.cache_path)
+        self._lookup_wait = threading.local()
         self._store, self._issuer, self._clock = store, issuer_id, clock
         self._keys = _IssuerKeys(issuer_id, public_key_for)
         self._approval = approval_ref_for
@@ -247,6 +272,8 @@ class RevocationFeedAdapter:
                        "issuer_id TEXT PRIMARY KEY, raw_state BLOB NOT NULL, feed BLOB NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS observed_clock ("
                        "singleton INTEGER PRIMARY KEY CHECK(singleton=1), at TEXT NOT NULL)")
+        # Only now is the file sure to exist, so its identity can name the queue.
+        self._gate = _gate_for(self.cache_path)
 
     def _connect(self, timeout: float | None = None) -> sqlite3.Connection:
         """Open a fully synchronous connection with a bounded lock wait."""
@@ -257,11 +284,25 @@ class RevocationFeedAdapter:
         db.execute("PRAGMA synchronous=FULL")
         return db
 
+    def _wait_left(self) -> float:
+        """Return the lock wait this thread may still use: its lookup's rest, or a full one."""
+        left = getattr(self._lookup_wait, "left", None)
+        return CACHE_LOCK_WAIT_SECONDS if left is None else left
+
+    def _charge_wait(self, limit: float, started: float) -> None:
+        """Take the time since ``started`` off this thread's lookup, if it is in one."""
+        if getattr(self._lookup_wait, "left", None) is not None:
+            self._lookup_wait.left = max(0.0, limit - (time.monotonic() - started))
+
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
         """Serialize cache writers and always roll back interrupted work."""
-        with self._gate.turn(CACHE_LOCK_WAIT_SECONDS) as left, closing(self._connect(left)) as db:
-            db.execute("BEGIN IMMEDIATE")
+        limit, started = self._wait_left(), time.monotonic()
+        with self._gate.turn(limit) as left, closing(self._connect(left)) as db:
+            try:
+                db.execute("BEGIN IMMEDIATE")
+            finally:
+                self._charge_wait(limit, started)
             try:
                 yield db
                 db.execute("COMMIT")
@@ -271,11 +312,17 @@ class RevocationFeedAdapter:
                 raise
 
     def _read_snapshot(self) -> tuple[Any, Any] | None:
-        """Read the raw cached snapshot row without verifying it or taking the write lock."""
-        with (self._gate.read_turn(CACHE_LOCK_WAIT_SECONDS) as left,
-              closing(self._connect(left)) as db):
-            return db.execute("SELECT raw_state, feed FROM verified_snapshot WHERE issuer_id=?",
-                              (self._issuer,)).fetchone()
+        """Read the raw cached snapshot row without verifying it or taking the write lock.
+
+        Inside a lookup, the time this takes is charged to that lookup's one lock wait.
+        """
+        limit, started = self._wait_left(), time.monotonic()
+        try:
+            with self._gate.turn(limit, read=True) as left, closing(self._connect(left)) as db:
+                return db.execute("SELECT raw_state, feed FROM verified_snapshot WHERE issuer_id=?",
+                                  (self._issuer,)).fetchone()
+        finally:
+            self._charge_wait(limit, started)
 
     def _observe_time(self) -> datetime:
         """Durably observe time even when subsequent verification refuses stale input."""
@@ -405,10 +452,11 @@ class RevocationFeedAdapter:
         CombinedRevocationLookup(state, clock=lambda: at, max_age_seconds=self._max_age).reason("", None)
 
     def _cached(
-        self, db: sqlite3.Connection, *, now: datetime | None = None, allow_replay: bool = True,
+        self, db: sqlite3.Connection, *, now: datetime | None = None,
     ) -> VerifiedState | None:
-        """Return the cached snapshot, reverifying unless exact bytes and trust are unchanged.
+        """Return the cached snapshot if its exact bytes and trust were verified before locking.
 
+        It never replays a snapshot itself, because its caller holds the cache write lock.
         Historical signature verification (``now`` None) is ONLY for antirollback comparison.
         Every allow lookup and new refresh separately verifies freshness with current time.
         """
@@ -429,52 +477,45 @@ class RevocationFeedAdapter:
             if now is not None:
                 self._require_fresh(memo.state, now)
             return memo.state
-        self._snapshot_memo = None
-        if not allow_replay:
-            raise RevocationUnavailable("cached snapshot changed after preparation")
-        events, canonical = self._copy_feed(json.loads(feed))
-        if canonical != feed:
-            raise ValueError("noncanonical cached feed")
-        at = now if now is not None else wire.parse_timestamp(json.loads(raw)["body"]["generated_at"])
-        state, memo = self._verify_and_remember(raw, feed, events, at)
-        self._snapshot_memo = memo
-        return state
+        if self._snapshot_memo is memo:
+            self._snapshot_memo = None
+        raise _SnapshotChanged("cached snapshot changed after preparation")
 
     def _prewarm(self, now: datetime) -> None:
         """Fully verify a changed cached snapshot before taking the cache write lock.
 
-        Only an optimization: it installs a reuse record bound to the exact bytes and trust it
-        verified, and the locked lookup still rechecks bytes, trust, clock and freshness. Any
-        failures other than detected unstable or unavailable trust are left to the locked path.
+        It installs a reuse record bound to the exact bytes and trust it verified; the locked
+        lookup still rechecks bytes, trust, clock and freshness. A snapshot that does not
+        verify raises. A failed read does not, because the locked path reads again.
         Concurrent lookups of one instance share a single replay (single flight): the others
-        wait for it and then find a matching record.
+        wait for it and then find its record. The read happens before joining that line, so
+        callers wait for a busy cache together and never one after another.
         """
-        with self._prewarm_lock:
-            self._prewarm_locked(now)
-
-    def _prewarm_locked(self, now: datetime) -> None:
-        """Run one prewarm while holding the per-instance single-flight lock."""
+        seen = self._snapshot_memo
         try:
             row = self._read_snapshot()
-            if row is None or not isinstance(row[0], bytes) or not isinstance(row[1], bytes):
-                return
-            raw, feed = row
+        except sqlite3.Error:
+            return
+        if row is None or not isinstance(row[0], bytes) or not isinstance(row[1], bytes):
+            return
+        raw, feed = row
+        if seen is not None and seen.matches(raw, feed):
+            return
+        with self._prewarm_lock:
             memo = self._snapshot_memo
-            if memo is not None and memo.matches(raw, feed):
+            if memo is not None and (memo is not seen or memo.matches(raw, feed)):
+                # Someone verified a snapshot since this read; the locked path checks its bytes.
                 return
             if len(raw) > MAX_STATE_BYTES or len(feed) > self._max_bytes:
-                return
+                raise ValueError("cache exceeds bounds")
             events, canonical = self._copy_feed(json.loads(feed))
             if canonical != feed:
-                return
-            _, memo = self._verify_and_remember(raw, feed, events, now)
-            if memo is not None:
-                self._snapshot_memo = memo
-        except RevocationUnavailable:
-            self._snapshot_memo = None
-            raise
-        except Exception:  # noqa: BLE001 - the locked path decides and fails closed
-            return
+                raise ValueError("noncanonical cached feed")
+            try:
+                _, self._snapshot_memo = self._verify_and_remember(raw, feed, events, now)
+            except RevocationUnavailable:
+                self._snapshot_memo = None
+                raise
 
     def _final_time(
         self, db: sqlite3.Connection, started: datetime, state: VerifiedState,
@@ -534,7 +575,7 @@ class RevocationFeedAdapter:
             if self._trust([key_id for key_id, _ in memo.trust]) != memo.trust:
                 raise RevocationUnavailable("issuer key trust changed")
             self._require_fresh(state, now)
-            old = self._cached(db, allow_replay=False)
+            old = self._cached(db)
             if old:
                 if state.head_version < old.head_version or state.generated_at < old.generated_at:
                     raise ValueError("state rollback")
@@ -566,6 +607,19 @@ class RevocationFeedAdapter:
 
     def revoked(self, grant_id: str, issuer_id: str) -> bool:
         """Return a confirmed decision or raise ``RevocationUnavailable`` for an unsafe read."""
+        outer = getattr(self._lookup_wait, "left", None)
+        self._lookup_wait.left = CACHE_LOCK_WAIT_SECONDS
+        try:
+            try:
+                return self._revoked(grant_id, issuer_id)
+            except _SnapshotChanged:
+                # A refresh landed after the prewarm. Replay its snapshot unlocked, once.
+                return self._revoked(grant_id, issuer_id)
+        finally:
+            self._lookup_wait.left = outer
+
+    def _revoked(self, grant_id: str, issuer_id: str) -> bool:
+        """Decide one lookup within the lock wait its caller opened."""
         try:
             if issuer_id != self._issuer:
                 return True
@@ -619,6 +673,9 @@ class RevocationFeedAdapter:
             if decision is None:
                 raise RevocationUnavailable("revocation feed returned no decision")
             return decision
+        except _SnapshotChanged:
+            # Newer bytes are not a trust failure, so keep the verified event signatures.
+            raise
         except RevocationUnavailable:
             with self._crypto_lock:
                 self._event_crypto.clear()
