@@ -13,7 +13,6 @@ import pytest
 
 from orama.graph.private_store import (
     prepare_private_store,
-    replace_file,
     safe_replace,
 )
 
