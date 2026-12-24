@@ -1331,6 +1331,32 @@ def test_ic25_linked_spool_folder_is_never_used(tmp_path, clock) -> None:
     store.close()
 
 
+@pytest.mark.parametrize("held", ["record", "temporary", "rejected"])
+def test_ic25_full_spool_is_a_determinate_busy_until_it_is_drained(
+    tmp_path, clock, monkeypatch, held: str,
+) -> None:
+    """IC-25: at the entry limit nothing is added or lost; with room again, spooling resumes."""
+    monkeypatch.setattr(store_module, "SPOOL_MAX_ENTRIES", 3)
+    store = _contended_store(tmp_path, clock)
+    records = _spool_many(store, tmp_path, 2)
+    spool = records[0].parent
+    extra = {"record": spool / f"event-{'e' * 32}.json", "temporary": spool / ".event-x.tmp",
+             "rejected": spool / "rejected" / "event-x.json.0"}[held]
+    if held == "rejected":
+        prepare_private_directory(extra.parent)
+    extra.write_text("held", encoding="utf-8")
+    before = sorted(path.relative_to(spool) for path in spool.rglob("*"))
+    with pytest.raises(ClaimRefused) as caught:
+        _refuse_under_contention(tmp_path, store, "claim")
+    assert (caught.value.code, caught.value.status) == ("controller.busy", 503)
+    assert sorted(path.relative_to(spool) for path in spool.rglob("*")) == before
+    store.drain_refusal_spool()  # two records leave; the third entry stays or is set aside
+    assert len(store._read_all("audit")) == 2
+    _refuse_under_contention(tmp_path, store, "claim")
+    assert len(_spool_files(tmp_path)) == 1
+    store.close()
+
+
 def test_ic25_spooled_record_gets_its_name_durably(tmp_path, clock, monkeypatch) -> None:
     """IC-25: the final rename of a spooled record asks for power-loss durability."""
     real, durable = store_module.safe_replace, []

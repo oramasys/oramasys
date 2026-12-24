@@ -60,6 +60,7 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 # one file per record, until a write transaction moves them into ``audit``.
 _SPOOL_SUFFIX = ".refusal-audit-spool"
 _SPOOL_REJECTED = "rejected"  # subfolder for bad or foreign files; nothing in it is ever deleted
+SPOOL_MAX_ENTRIES = 10_000  # at this many entries, ``rejected`` included, nothing more is spooled
 SPOOL_DRAIN_LIMIT = 32  # most spooled files one write transaction reads
 SPOOL_DRAIN_ROUNDS = 10_000  # default transaction bound of ``drain_refusal_spool``
 _SPOOL_EVENT_ID = re.compile(r"event-[0-9a-f]{32}")
@@ -758,7 +759,8 @@ class ControllerStore:
         (each takes at most ``SPOOL_DRAIN_LIMIT`` files), so the refusal keeps its own code and
         its audit row is never dropped. If the record can be neither written nor spooled, the
         caller gets ``controller.busy`` instead of an unaudited refusal. That includes a record
-        the drain would not accept, such as one stamped by an unusable clock.
+        the drain would not accept, such as one stamped by an unusable clock, and any record
+        while the spool is full.
         """
         try:
             actor = validate_opaque_id(principal_hint, "principal")
@@ -791,6 +793,8 @@ class ControllerStore:
             raise ClaimRefused("controller.busy")  # never park a record that cannot be imported
         try:
             self._ensure_spool_directory()
+            if self._spool_is_full():
+                raise ClaimRefused("controller.busy")  # an audit record is never dropped for room
             temporary = self._spool / f".{event_id}.tmp"
             flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
                      | getattr(os, "O_BINARY", 0))
@@ -810,6 +814,15 @@ class ControllerStore:
     def _ensure_spool_directory(self) -> None:
         """Create the private spool directory once; refuse one that is not private."""
         _ensure_private_directory(self._spool)
+
+    def _spool_is_full(self) -> bool:
+        """Return whether the spool holds ``SPOOL_MAX_ENTRIES`` entries, whatever they are.
+
+        Processes that check at the same moment can each still add one record.
+        """
+        held = _list_names(self._spool, lambda name: name != _SPOOL_REJECTED)
+        rejected = _list_names(self._spool / _SPOOL_REJECTED, lambda name: True)
+        return len(held) + len(rejected) >= SPOOL_MAX_ENTRIES
 
     def _drain_refusal_spool(self, db: sqlite3.Connection, names: list[str]) -> list[Path]:
         """Insert the records of the chosen spool files ``names`` into ``audit``.
