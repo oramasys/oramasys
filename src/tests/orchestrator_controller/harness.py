@@ -154,9 +154,12 @@ def worker_env() -> dict[str, str]:
 
     Default mode: only the repository ``src`` on ``PYTHONPATH``. Header mode: also the mode
     flag and the Core source path; an unresolvable Core source is a failure, not a downgrade.
+    Windows also needs ``SYSTEMROOT``: without it Winsock cannot load and importing Core fails.
     """
     paths = [str(REPO_ROOT / "src")]
     env = {HARNESS_ENV: str(Path(__file__).resolve())}
+    if "SYSTEMROOT" in os.environ:
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
     if header_mode():
         core = core_source()
         if core is None:
