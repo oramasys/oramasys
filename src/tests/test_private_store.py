@@ -953,6 +953,15 @@ def _denial(winerror: int | None, kind: type[OSError] = PermissionError) -> OSEr
     return error
 
 
+def _stub_link_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stop the link probes from reading ``lstat``, which would disturb a test's count.
+
+    ``islink`` reads it on POSIX, and ``isjunction`` does on Windows with Python 3.12.
+    """
+    monkeypatch.setattr(os.path, "islink", lambda path: False)
+    monkeypatch.setattr(os.path, "isjunction", lambda path: False, raising=False)
+
+
 def _script_sidecar_lstat(
     monkeypatch: pytest.MonkeyPatch, sidecar: Path, on_call: Any
 ) -> tuple[list[int], list[float]]:
@@ -971,8 +980,7 @@ def _script_sidecar_lstat(
         on_call(calls[-1])
         return real_lstat(path, **kwargs)
 
-    # islink() reads lstat itself on some hosts, which would disturb the numbering.
-    monkeypatch.setattr(os.path, "islink", lambda path: False)
+    _stub_link_probes(monkeypatch)
     monkeypatch.setattr(ps_mod.os, "lstat", lstat)
     monkeypatch.setattr(ps_mod.time, "sleep", waits.append)
     return calls, waits
@@ -1017,7 +1025,7 @@ def test_windows_sidecar_without_any_identity_is_refused_as_unconfirmable(
         fields = {name: getattr(status, name) for name in dir(status) if name.startswith("st_")}
         return SimpleNamespace(**{**fields, "st_ino": 0})
 
-    monkeypatch.setattr(os.path, "islink", lambda path: False)
+    _stub_link_probes(monkeypatch)
     monkeypatch.setattr(ps_mod.os, "lstat", lstat)
     monkeypatch.setattr(ps_mod.time, "sleep", waits.append)
     with pytest.raises(PermissionError, match="has no file identity to confirm"):
