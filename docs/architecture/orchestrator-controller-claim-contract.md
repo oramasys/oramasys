@@ -284,6 +284,11 @@ and the files in `rejected`. At that limit a refusal that needs the spool return
 `controller.busy`; no audit record is deleted to make room. **Operator decision
 2026-12-24:** both the limit and this answer are confirmed.
 
+Draining never empties `rejected`. If bad files accumulate there, room returns only
+when the operator has reviewed them and moved them to an archive outside the spool,
+or removed them. The disposition packet gives the steps ("Restoring room in a full
+spool").
+
 Known limits: files that cannot be imported (unreadable, unmovable, temporary or
 unrelated) count towards the limit and lengthen the listing made before the write
 lock. It delays the calls of that store instance, not writers in other

@@ -284,6 +284,23 @@ The spool is empty only when this prints `remaining=0`, `rejected=0` and
 section 4 report again (the drain adds audit rows), use that as the pre-change
 report, and take the backup.
 
+**Restoring room in a full spool** (**OPERATOR-RUN**). The spool holds at most
+10,000 entries, and files in `rejected` count. At the limit every refusal that
+needs the spool returns `controller.busy`. The command above makes room by
+importing good records, but it never empties `rejected`. If files accumulate
+there, only archiving or removing them restores room:
+
+1. Stop writers, run the command above and note `rejected` and `other`.
+2. Review the files in `rejected`. Move one that names another store back to
+   that store. One that names this store can be tried again, as described under
+   "Reconciling those records after a restore".
+3. Copy the rest to a new private `<evidence-dir>/<run-id>/rejected-archive`,
+   outside the spool, and compare per-file SHA-256. Do not archive inside the
+   spool: files left there still count.
+4. Only then remove the files you archived from `rejected`. Keep the folder.
+5. Run the command again and confirm that `rejected` has dropped. Find out why
+   the files were bad before restarting writers.
+
 **When the spool cannot be emptied** (this code refuses to open the store,
 records are unreadable or rejected, or other entries remain), the sealed backup is **not complete
 evidence on its own**. Before sealing, copy the whole spool directory to a new
