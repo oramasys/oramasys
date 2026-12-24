@@ -82,20 +82,22 @@ cell, out_dir, *argv = sys.argv[1:]          # argv = full child command
 at = 1                                       # the launched script: first argument after these flags
 while argv[at:] and argv[at] in ("-I", "-B", "-u"):
     at += 1
-if not argv[at:] or (argv[at] not in ("-c", "-m") and not os.path.isfile(argv[at])):
-    sys.exit("launch_cell: no script file, -c or -m after the interpreter flags")
+if not argv[at:] or (argv[at] != "-c" and not os.path.isfile(argv[at])):
+    sys.exit("launch_cell: no script file or -c after the interpreter flags")
+UNSET, SET = ["ORAMA_GRANT_SERVING", "TMPDIR"], ["PYTHONPATH", "TEMP", "TMP"]
+env = {k: v for k, v in os.environ.items() if k not in UNSET}
+if not all(env.get(k) for k in SET):
+    sys.exit("launch_cell: set " + ", ".join(SET) + " first")
 scripts = [i for i, a in enumerate(argv) if i and os.path.isfile(a) and (i == at or a.lower().endswith(".py"))]
 canon = json.dumps(argv, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 record = {"schema": "c6-argv-v1", "cell_id": cell, "orig_argv": argv,
           "argv_sha256": hashlib.sha256(canon).hexdigest(),
           "script_sha256": {str(i): hashlib.sha256(open(argv[i], "rb").read()).hexdigest() for i in scripts},
-          "env_delta": {"unset": ["ORAMA_GRANT_SERVING", "TMPDIR"],
-                        "set": ["PYTHONPATH", "TEMP", "TMP"]},
+          "env_delta": {"unset": UNSET, "set": SET},
           "cwd_class": "oramasys-clone",
           "launched_utc": datetime.datetime.now(datetime.timezone.utc).isoformat()}
 with open(os.path.join(out_dir, cell + ".argv.json"), "x", encoding="utf-8") as f:
     json.dump(record, f, indent=2)
-env = {k: v for k, v in os.environ.items() if k != "ORAMA_GRANT_SERVING"}
 with open(os.path.join(out_dir, cell + ".json"), "x", encoding="utf-8") as so, \
      open(os.path.join(out_dir, cell + ".err.txt"), "x", encoding="utf-8") as se:
     rc = subprocess.run(argv, stdout=so, stderr=se, env=env).returncode
@@ -111,7 +113,9 @@ harness refuses a samples file that already exists. Never overwrite, move or
 delete the files of a failed attempt.
 
 The launcher hashes the launched script whatever its suffix, and any other
-`.py` file named in the command. It stops before the cell if there is no script.
+`.py` file named in the command. It stops before the cell if there is no script,
+if the command uses `-m`, whose code it could not hash, or if `PYTHONPATH`, `TEMP`
+or `TMP` is missing. It removes `ORAMA_GRANT_SERVING` and `TMPDIR` itself.
 
 ## 3. Cells, serially, one at a time
 
