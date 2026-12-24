@@ -158,7 +158,7 @@ class SealedInertDriver:
             absent = object()
             if getattr_static(self._approvals, "prepare_recheck", absent) is absent:
                 return authority_check
-            prepare = getattr(self._approvals, "prepare_recheck")
+            prepare = self._approvals.prepare_recheck
             recheck = prepare(binding)
             if not callable(recheck) or authority_check is None:
                 raise ValueError("transactional approval and grant checks are both required")

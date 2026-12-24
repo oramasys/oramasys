@@ -540,7 +540,9 @@ class BoundedObserver(DeliveryHealth):
             finally:
                 if thread_call is not None and not thread_call.done():
                     # The thread is still running: it owns the event until it returns.
-                    thread_call.add_done_callback(lambda call: (_retrieve(call), release()))
+                    thread_call.add_done_callback(
+                        lambda call, release=release: (_retrieve(call), release())
+                    )
                 else:
                     release()
             if cancelled:
