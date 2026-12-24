@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from tests.bash_support import launchable, needs_bash
+
 ROOT = Path(__file__).resolve().parents[2]
 REPORT_PR = ROOT / "scripts" / "reporting" / "report_pr.py"
 
@@ -19,6 +21,7 @@ def _run(cmd: list[str], env: dict[str, str] | None = None):
     )
 
 
+@needs_bash
 def test_report_pr_posts_comment_via_fake_gh(tmp_path: Path):
     comments = tmp_path / "comments.txt"
     comments.write_text("", encoding="utf-8")
@@ -44,12 +47,14 @@ echo "unexpected: $@" >&2
 exit 1
 """,
         encoding="utf-8",
+        newline="\n",
     )
     gh.chmod(0o755)
+    gh = launchable(gh)
 
     note = tmp_path / "note.md"
     note.write_text("status: migration checkpoint", encoding="utf-8")
-    env = {"GH_BIN": str(gh), "HOME": str(tmp_path)}
+    env = {"GH_BIN": str(gh), "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
     proc = _run(
         [
             sys.executable,

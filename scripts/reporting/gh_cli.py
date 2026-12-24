@@ -40,6 +40,7 @@ def run_gh(
         return subprocess.run(
             args,
             text=True,
+            encoding="utf-8",  # gh writes UTF-8; the Windows locale code page is not
             capture_output=True,
             check=False,
             timeout=limit,
