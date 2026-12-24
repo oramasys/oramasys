@@ -1371,3 +1371,25 @@ def test_ic25_spooled_record_gets_its_name_durably(tmp_path, clock, monkeypatch)
     _refuse_under_contention(tmp_path, store, "claim")
     assert durable == [True] and len(_spool_files(tmp_path)) == 1
     store.close()
+
+
+def test_ic25_archiving_rejected_files_restores_room_in_a_full_spool(
+    tmp_path, clock, monkeypatch,
+) -> None:
+    """IC-25: a drain cannot free room taken by ``rejected``; moving its files out does."""
+    monkeypatch.setattr(store_module, "SPOOL_MAX_ENTRIES", 2)
+    store = _contended_store(tmp_path, clock)
+    for path in _spool_many(store, tmp_path, 2):
+        path.write_text("malformed", encoding="utf-8")
+    assert store.drain_refusal_spool().rejected == 2
+    with pytest.raises(ClaimRefused) as caught:
+        _refuse_under_contention(tmp_path, store, "claim")
+    assert caught.value.code == "controller.busy"
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    rejected = tmp_path / "state" / "c.db.refusal-audit-spool" / "rejected"
+    for path in sorted(rejected.iterdir()):
+        path.rename(archive / path.name)
+    _refuse_under_contention(tmp_path, store, "claim")
+    assert len(_spool_files(tmp_path)) == 1 and len(list(archive.iterdir())) == 2
+    store.close()
