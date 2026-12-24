@@ -6,11 +6,14 @@ import os
 import shutil
 import sqlite3
 import stat
+import subprocess
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from orama.graph.private_store import prepare_private_directory, validate_private_directory
 from orama.orchestrator_controller import store as store_module
 from orama.orchestrator_controller.ports import (
     CapabilityDecision,
@@ -648,7 +651,7 @@ def test_ic25_malformed_spool_record_is_kept_and_does_not_block_writes(tmp_path,
     """IC-25: an unreadable spool record stays for review and never blocks a transaction."""
     store = _contended_store(tmp_path, clock)
     spool = tmp_path / "state" / "c.db.refusal-audit-spool"
-    spool.mkdir(mode=0o700)
+    prepare_private_directory(spool)
     bad = spool / f"event-{'0' * 32}.json"
     bad.write_text('{"event_id": "event-zz"}', encoding="utf-8")
     saved = bad.read_bytes()
@@ -667,7 +670,7 @@ def _spool_record(store: ControllerStore, tmp_path, suffix: str, **override: obj
               "occurred_at": 1}
     record.update(override)
     spool = tmp_path / "state" / "c.db.refusal-audit-spool"
-    spool.mkdir(mode=0o700, exist_ok=True)
+    prepare_private_directory(spool)  # an elevated runner's plain mkdir is not owned by the user
     path = spool / f"{event_id}.json"
     path.write_text(json.dumps(record), encoding="utf-8")
     return path
@@ -964,7 +967,8 @@ def test_ic25_records_outside_a_backup_are_imported_once_after_restore(tmp_path,
             live.rename(state / f"damaged-{name}")
     shutil.copyfile(tmp_path / "backup.db", state / "c.db")
     (state / "c.db").chmod(0o600)  # the restore procedure requires a private file
-    shutil.copytree(evidence, spool)
+    prepare_private_directory(spool)  # the restore procedure requires a private folder too
+    shutil.copytree(evidence, spool, dirs_exist_ok=True)
     restored = ControllerStore(state / "c.db", clock=clock, busy_timeout=0.05)
     report = restored.drain_refusal_spool()
     assert (report.remaining, report.rejected) == (0, 0)
@@ -1203,3 +1207,108 @@ def test_ic25_two_drainers_that_chose_the_same_file_audit_it_once(tmp_path, cloc
     assert len(first._read_all("audit")) == 1
     second.close()
     first.close()
+
+
+@contextmanager
+def _widened(folder: Path):
+    """Let other users read ``folder`` for a while, using real permissions."""
+    if os.name == "nt":
+        everyone = "*S-1-1-0"
+        subprocess.run(["icacls", str(folder), "/grant", f"{everyone}:(OI)(CI)R"],
+                       check=True, capture_output=True)
+    else:
+        folder.chmod(0o755)
+    try:
+        yield
+    finally:
+        if os.name == "nt":
+            subprocess.run(["icacls", str(folder), "/remove", everyone], check=True, capture_output=True)
+        else:
+            folder.chmod(0o700)
+
+
+def _link_folder(link: Path, target: Path) -> None:
+    """Point ``link`` at ``target``: a junction on Windows, which needs no privilege."""
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_ic25_unsafe_spool_is_refused_for_a_write(tmp_path, clock) -> None:
+    """IC-25: nothing is spooled into a folder others can read; the caller gets 503."""
+    store = _contended_store(tmp_path, clock)
+    spool = tmp_path / "state" / "c.db.refusal-audit-spool"
+    prepare_private_directory(spool)
+    with _widened(spool):
+        with pytest.raises(ClaimRefused) as caught:
+            _refuse_under_contention(tmp_path, store, "claim")
+        assert (caught.value.code, caught.value.status) == ("controller.busy", 503)
+        assert list(spool.iterdir()) == []
+        with pytest.raises(PermissionError):
+            store.drain_refusal_spool()
+    store.close()
+
+
+def test_ic25_records_in_an_unsafe_spool_wait_until_it_is_private(tmp_path, clock) -> None:
+    """IC-25: an unsafe spool is neither drained nor changed, and fails no transaction."""
+    store = _contended_store(tmp_path, clock)
+    (record,) = _spool_many(store, tmp_path, 1)
+    saved = record.read_bytes()
+    with _widened(record.parent):
+        declare(store)
+        store.close()
+        store = ControllerStore(tmp_path / "state" / "c.db", clock=clock, busy_timeout=0.05)
+        declare(store)
+        with pytest.raises(PermissionError):
+            store.drain_refusal_spool()
+        assert store._read_all("audit") == []
+        assert record.read_bytes() == saved
+        assert not (record.parent / "rejected").exists()
+    declare(store)
+    declare(store)
+    assert not record.exists() and len(store._read_all("audit")) == 1
+    store.close()
+
+
+def test_ic25_unsafe_rejected_folder_is_not_used(tmp_path, clock) -> None:
+    """IC-25: a bad file is not moved into a ``rejected`` folder others can read."""
+    store = _contended_store(tmp_path, clock)
+    (bad,) = _spool_many(store, tmp_path, 1, outcome="not-a-refusal")
+    folder = bad.parent / "rejected"
+    prepare_private_directory(folder)
+    with _widened(folder):
+        declare(store)
+        assert bad.exists() and list(folder.iterdir()) == []
+    store.close()
+
+
+def test_ic25_spool_folders_are_created_private(tmp_path, clock) -> None:
+    """IC-25: the spool and ``rejected`` folders the store creates pass the private check."""
+    store = _contended_store(tmp_path, clock)
+    _refuse_under_contention(tmp_path, store, "claim")
+    (record,) = _spool_files(tmp_path)
+    validate_private_directory(record.parent)
+    record.write_text("bad", encoding="utf-8")
+    declare(store)
+    validate_private_directory(record.parent / "rejected")
+    store.close()
+
+
+def test_ic25_linked_spool_folder_is_never_used(tmp_path, clock) -> None:
+    """IC-25: a junction or symlink at the spool path is refused, even to a private folder."""
+    store = _contended_store(tmp_path, clock)
+    (record,) = _spool_many(store, tmp_path, 1)
+    spool, target = record.parent, record.parent.with_name("elsewhere")
+    spool.rename(target)
+    _link_folder(spool, target)
+    declare(store)
+    with pytest.raises(PermissionError):
+        store.drain_refusal_spool()
+    with pytest.raises(ClaimRefused, match="controller.busy"):
+        _refuse_under_contention(tmp_path, store, "claim")
+    assert store._read_all("audit") == []
+    assert [path.name for path in target.iterdir()] == [record.name]
+    store.close()

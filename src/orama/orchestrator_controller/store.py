@@ -24,13 +24,18 @@ import stat
 import time
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from orama.graph.private_store import prepare_private_store, safe_replace
+from orama.graph.private_store import (
+    prepare_private_directory,
+    prepare_private_store,
+    safe_replace,
+    validate_private_directory,
+)
 from orama.orchestrator_controller.envelope import (
     ClaimRequest,
     canonical_json,
@@ -803,7 +808,7 @@ class ControllerStore:
             raise ClaimRefused("controller.busy") from error
 
     def _ensure_spool_directory(self) -> None:
-        """Create the private spool directory once; refuse links and widened permissions."""
+        """Create the private spool directory once; refuse one that is not private."""
         _ensure_private_directory(self._spool)
 
     def _drain_refusal_spool(self, db: sqlite3.Connection, names: list[str]) -> list[Path]:
@@ -842,8 +847,8 @@ class ControllerStore:
         """Choose at most ``SPOOL_DRAIN_LIMIT`` files without sorting or reading the backlog.
 
         Runs before ``BEGIN``. Files not yet tried come first; spare room retries the oldest
-        unreadable ones, so those can never keep later records out. An absent or unlistable
-        spool yields nothing and never fails the caller.
+        unreadable ones, so those can never keep later records out. An absent, unlistable or
+        non-private spool yields nothing and never fails the caller.
         """
         names: list[str] = []
         try:
@@ -860,6 +865,11 @@ class ControllerStore:
         except OSError:
             return []
         names.extend(itertools.islice(self._spool_deferred, SPOOL_DRAIN_LIMIT - len(names)))
+        if names:
+            try:
+                validate_private_directory(self._spool)
+            except OSError:
+                return []  # nothing in an unsafe spool is read, moved or deleted
         return names
 
     def _set_aside(self, name: str) -> None:
@@ -882,8 +892,9 @@ class ControllerStore:
 
         For the operator, with other writers stopped. Every file is tried again, including
         ones this instance had skipped. Stops after ``max_rounds`` transactions at the
-        latest. A spool that cannot be listed raises ``OSError`` rather than reporting
-        nothing left, and a held write lock raises ``controller.busy``.
+        latest. A spool that cannot be listed or is not private raises ``OSError``
+        (``PermissionError`` if not private) rather than returning a report, and a held write
+        lock raises ``controller.busy``.
         """
         if isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or max_rounds < 1:
             raise ValueError("max_rounds must be a positive integer")
@@ -891,6 +902,8 @@ class ControllerStore:
             self._spool_deferred.clear()
             self._spool_stuck.clear()
         for _ in range(max_rounds):
+            with suppress(FileNotFoundError):  # an absent spool is simply empty
+                validate_private_directory(self._spool)
             before = _list_names(self._spool, _is_spool_record)
             if not before:
                 break
@@ -910,17 +923,9 @@ class ControllerStore:
 
 
 def _ensure_private_directory(path: Path) -> None:
-    """Create a private directory once; refuse links and widened permissions."""
-    try:
-        os.mkdir(path, 0o700)
+    """Create a private directory once; refuse links, other owners and widened access."""
+    if prepare_private_directory(path):
         _fsync_directory(path.parent)
-    except FileExistsError:
-        pass
-    status = os.lstat(path)
-    if not stat.S_ISDIR(status.st_mode):
-        raise NotADirectoryError(f"{path.name} is not a directory")
-    if os.name == "posix" and (stat.S_IMODE(status.st_mode) & 0o077 or status.st_uid != os.geteuid()):
-        raise PermissionError(f"{path.name} is not private to the controller")
 
 
 def _is_action(value: object) -> bool:
