@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -187,11 +188,10 @@ def test_a_gitlink_change_is_not_hidden_by_a_user_diff_configuration(tmp_path: P
     assert not guard.permitted(guard.classify(paths))
 
 
-def test_unusual_allowed_filenames_are_read_canonically(tmp_path: Path) -> None:
-    """Quotes, spaces and non-ASCII names under allowed prefixes are allowed, never misparsed."""
+def _assert_allowed_names_are_read_canonically(tmp_path: Path, names: list[str]) -> None:
+    """Commit ``names`` and require each to be reported verbatim and allowed."""
     repo, consumer, _harness = _repo_with(tmp_path, "scripts/tool.py")
     consumer = _git(repo, "rev-parse", "HEAD")
-    names = ['scripts/with space.py', 'scripts/quote"d.py', "scripts/caf\u00e9.py", "src/tests/tab\tname.py"]
     for name in names:
         target = repo / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -203,6 +203,20 @@ def test_unusual_allowed_filenames_are_read_canonically(tmp_path: Path) -> None:
     assert guard.permitted(result) and sorted(result["allowed"]) == sorted(names)
 
 
+def test_unusual_allowed_filenames_are_read_canonically(tmp_path: Path) -> None:
+    """Spaces and non-ASCII names under allowed prefixes are allowed, never misparsed."""
+    _assert_allowed_names_are_read_canonically(
+        tmp_path, ["scripts/with space.py", "scripts/caf\u00e9.py"])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows file names cannot contain a double quote or tab")
+def test_quoted_and_tabbed_allowed_filenames_are_read_canonically(tmp_path: Path) -> None:
+    """Names git would quote by default are still reported verbatim."""
+    _assert_allowed_names_are_read_canonically(
+        tmp_path, ['scripts/quote"d.py', "src/tests/tab\tname.py"])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows file names cannot contain a newline")
 def test_a_newline_in_a_runtime_filename_is_still_refused(tmp_path: Path) -> None:
     """A path crafted to split across lines cannot launder a forbidden change."""
     repo, consumer, _harness = _repo_with(tmp_path, "scripts/tool.py")

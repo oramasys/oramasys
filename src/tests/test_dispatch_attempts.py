@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 from copy import deepcopy
@@ -863,11 +864,17 @@ def test_create_attempt_is_idempotent_but_refuses_a_different_binding(tmp_path: 
 
 
 def test_store_directory_and_file_are_private(tmp_path: Path) -> None:
-    """The private-store conventions apply: directory 0700 and file 0600."""
+    """The private-store conventions apply: directory 0700 and file 0600 (a private ACL on Windows)."""
     path = db_path(tmp_path)
     SqliteAttemptStore(path)
 
-    assert (path.parent.stat().st_mode & 0o777, path.stat().st_mode & 0o777) == (0o700, 0o600)
+    if os.name == "nt":  # mode bits are not access control there; inspect the real ACLs
+        from orama.graph.windows_private import WindowsSecurity
+
+        security = WindowsSecurity()
+        assert security.private_acl(path.parent) and security.private_acl(path)
+    else:
+        assert (path.parent.stat().st_mode & 0o777, path.stat().st_mode & 0o777) == (0o700, 0o600)
 
 
 def test_mark_transmitted_is_durable(tmp_path: Path) -> None:

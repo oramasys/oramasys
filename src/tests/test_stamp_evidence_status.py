@@ -10,6 +10,7 @@ from types import ModuleType
 
 import pytest
 
+from tests.symlink_support import symlink_or_skip
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -31,10 +32,10 @@ HEAD = "a" * 40
 def _populate(directory: Path) -> None:
     """Write one non-empty record for every required file and directory."""
     for name in seal.REQUIRED_FILES:
-        (directory / name).write_text(f"record {name}\n", encoding="utf-8")
+        (directory / name).write_text(f"record {name}\n", encoding="utf-8", newline="\n")
     for name in seal.REQUIRED_DIRECTORIES:
         (directory / name).mkdir()
-        (directory / name / "one.json").write_text(f"{name} one\n", encoding="utf-8")
+        (directory / name / "one.json").write_text(f"{name} one\n", encoding="utf-8", newline="\n")
 
 
 def _approval_binding(directory: Path) -> None:
@@ -173,8 +174,8 @@ def test_symlinked_records_are_never_followed(tmp_path: Path) -> None:
     outside = tmp_path.parent / f"{tmp_path.name}-outside.txt"
     outside.write_text("secret\n")
     (tmp_path / "identity.json").unlink()
-    (tmp_path / "identity.json").symlink_to(outside)
-    (tmp_path / "scenario-traces" / "link.json").symlink_to(outside)
+    symlink_or_skip(tmp_path / "identity.json", outside)
+    symlink_or_skip(tmp_path / "scenario-traces" / "link.json", outside)
     status = _status(tmp_path)
 
     assert "identity.json: is a symlink" in status["problems"]
