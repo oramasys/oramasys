@@ -36,15 +36,29 @@ Adapter instances in one process that open the same cache file share one queue.
 - No lookup verifies a snapshot while holding the write lock. If the snapshot
   changed after preparation, the lookup prepares once more, unlocked. If it
   changes again, the lookup is refused as unavailable and can be retried.
+- `COMMIT` waits for readers only as long as `BEGIN` left of the same limit, and
+  its own duration, including the disk write, is charged to the lookup. With
+  nothing left it tries once. On failure the transaction rolls back and the turn
+  is released. On `main`, `COMMIT` has a wait of its own.
+- A write transaction keeps its changes in memory until `COMMIT` (page cache
+  spill is off). Otherwise a large refresh could wait for readers in the middle
+  of its writes, outside the limit. The feed size bound limits the memory.
 
 ## The 100 ms limit
 
-- One lookup has one 100 ms limit for waiting on locks: its snapshot read, its
-  queue time, SQLite's lock wait and, if needed, its second attempt.
+- One lookup has one 100 ms allowance for waiting on locks: its snapshot read,
+  its queue time, SQLite's waits at `BEGIN` and `COMMIT` and, if needed, its
+  second attempt. A refusal at `COMMIT` can happen where `main` would have
+  waited longer and succeeded.
+- It is not a hard ceiling. SQLite's busy handler sleeps in steps, and at the
+  default Windows timer resolution each step can last longer than requested, so
+  the wait that uses up the allowance can run well past it. Later steps of that
+  lookup then try once without waiting.
 - The limit does not cover signature checks, or waiting for another thread of the
   same instance to finish verifying the same snapshot. A lookup can take longer
   than 100 ms.
-- A refresh has a separate limit for each of its cache accesses, as before.
+- A refresh has a separate limit for each of its cache accesses, as before;
+  `BEGIN` and `COMMIT` of one transaction now share it.
 - A timeout raises the same busy error as before, so a lookup still fails closed.
 
 ## Unchanged
@@ -52,7 +66,7 @@ Adapter instances in one process that open the same cache file share one queue.
 - `BEGIN IMMEDIATE`, `synchronous=FULL`, the rollback journal and one durable
   clock transaction per attempt. A lookup that prepares twice records the time twice.
 - The cache-then-store order in a refresh. A lookup holding the store lock can
-  wait for the queue, but only up to its limit, as it did for SQLite's lock.
+  wait for the queue, but only within its limit, as it did for SQLite's lock.
 - Separate processes. They are serialized by SQLite alone and still poll.
 
 ## Measurements
@@ -69,6 +83,9 @@ Times are scheduled latency in milliseconds. The base is `main` at `302ccd8`.
 
 ### This version
 
+**The tables in this section were measured before the `COMMIT` change (shared
+wait with `BEGIN`, no page cache spill) and do not measure it.**
+
 | Events | Pair | `main` p95 / p99 | This PR p95 / p99 | Refused first, `main` / PR | Failed, `main` / PR | Refreshes ok (failed), `main` / PR |
 | --- | --- | --- | --- | --- | --- | --- |
 | 256 | 1 | 142.5 / 183.6 | 38.9 / 47.4 | 0 / 0 of 480 | 0 / 0 | 5 (0) / 5 (0) |
@@ -84,6 +101,11 @@ Times are scheduled latency in milliseconds. The base is `main` at `302ccd8`.
 
 Pair 1 at 4,096 events overlapped other work on the same machine during its `main`
 run, so pair 4 was added.
+
+Refresh counts differ in some 4,096-event pairs (`main` 3, this PR 2), so those
+rows did not face equal refresh exposure. The harness stops refreshing when the
+senders finish, and the faster run finishes sooner. The percentiles in those rows
+therefore do not isolate the effect of the change.
 
 ### Earlier corrected version, not committed
 
@@ -135,10 +157,16 @@ Short profiling runs used to find causes are not listed.
 
 ## Limits of this evidence
 
-- 4,096 events is a stress shape. It still exceeds the C6 limits, because senders wait
-  for the new snapshot to be verified after each refresh.
-- The queue adds a little work for a single sender. The runs are too small to
-  measure that cost, and read-heavy use was not measured.
+- 4,096 events is a stress shape. It still exceeds the C6 limits. The likely
+  explanation is that senders wait for the new snapshot to be verified after each
+  refresh, but these tables do not measure that wait, so it is not established.
+- Some workloads could be slower than on `main`; none of these was measured:
+  - many simultaneous snapshot reads, which the queue runs one at a time although
+    SQLite could serve them together;
+  - one uncontended sender, which pays for the queue without gaining from it (the
+    runs are too small to measure that cost);
+  - repeated snapshot changes, where a lookup prepares again and is refused after
+    a second change, while `main` verifies under the write lock and answers.
 - No Mac run, and no Windows service-account run, covers this code.
 
 ## Before it counts
