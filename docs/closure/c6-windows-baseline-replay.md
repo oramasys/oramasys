@@ -420,8 +420,8 @@ source folder. The version, SQLite and launcher hash match the approved input.
 The benchmark creates its databases in the account's default temporary directory.
 This run neither pinned nor recorded that directory, so its evidence does not show
 that the Tier 3 databases were on the approved volume. Tier 1 used an explicit
-directory inside the run root. The command card now pins and checks the temporary
-directory before any cell, and the next run must do so.
+directory inside the run root. The command card now names the directory for every
+Tier 3 cell with `--work-dir`, and the next run must do so.
 
 ### Operator disposition, 2026-12-24
 
@@ -432,10 +432,9 @@ The operator accepted the 152-161 ms p95 results of this run as within the
 ### What remains open
 
 - Real-host qualification, independent review, promotion and serving authorization.
-- The benchmark does not record where it created its databases. The preflight
-  check runs once, so a later cell could still fall back to another directory
-  if the pinned one stopped accepting writes. A small follow-up should make the
-  harness use the pinned directory or fail, and record that in the receipt.
+- Where this run's databases were stored stays unknown. The benchmark now takes
+  `--work-dir`, stops if it cannot write there, and records the directory in the
+  receipt. That applies to later runs only.
 
 ## 9. 2026-12-24 cause of the Windows latency (diagnostic, not evidence for a budget)
 

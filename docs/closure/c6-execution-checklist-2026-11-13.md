@@ -55,7 +55,7 @@ and merges operator-held.
 
 ### Operator-held (cannot finish by agent claim)
 
-1. Protect evidence + TMPDIR on approved local APFS; confirm FD capacity.
+1. Protect evidence + `WORK` on approved local APFS; confirm FD capacity.
 2. Controls A/B then **three consecutive** candidate runs (2400 sends each) under
    the Mac runbook; scheduled + successful-call p95 ≤ 60 ms; zero fail-open
    adversarial suite.
@@ -91,6 +91,7 @@ Leave `PY` unchanged for the candidate runs.
 : "${PY:?set PY to the selected interpreter before controls}"
 : "${EVIDENCE:?set EVIDENCE to an existing protected directory}"
 test -d "$EVIDENCE" && test -w "$EVIDENCE"
+: "${WORK:?set WORK to an existing protected directory, absolute path}"
 export PYTHONPATH="src:${PHYLAX_SOURCE}/src"
 ```
 
@@ -102,6 +103,7 @@ set -o noclobber
   --events 256 --senders 8 --sends 300 --send-interval 0.2 \
   --refresh-interval 15 --refresher separate --retries 2 \
   --samples-jsonl "$EVIDENCE/run-N.jsonl" \
+  --work-dir "$WORK" \
   --label "Mac APFS candidate run N" \
   > "$EVIDENCE/run-N.stdout.json" \
   2> "$EVIDENCE/run-N.stderr.txt"

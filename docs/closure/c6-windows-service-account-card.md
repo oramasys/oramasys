@@ -41,9 +41,11 @@ the private manifest, never in shared text.
 
 ## 1. Pin temporary storage, then record the execution context
 
-The benchmark creates its SQLite databases in Python's temporary directory, not
-beside `--samples-jsonl`. Pin that directory to `<run-root>` first, or the cells
-can measure another volume. In the same session that launches the cells:
+The benchmark creates its SQLite databases in the directory named by `--work-dir`,
+not beside `--samples-jsonl`. Every Tier 3 command below names `<run-root>\tmp`.
+The benchmark stops if it cannot write there and records the directory in its
+receipt. Pin Python's temporary directory to the same place, so that nothing else
+uses another volume. In the same session that launches the cells:
 
 ```powershell
 $RunTmp = "<run-root>\tmp"
@@ -138,8 +140,8 @@ manifest (`--senders 8 --sends 300 --send-interval 0.2 --retries 2
 --refresher separate --events 256`):
 
 ```powershell
-& "<python>" "<run-root>\launch_cell.py" controlA "<evidence-out>" "<python>" scripts/benchmark_revocation_availability.py --events 256 --retries 2 --refresher separate --senders 8 --sends 300 --send-interval 0.2 --refresh-interval 0 --label "control A service-account" --samples-jsonl "<evidence-out>\controlA.samples.jsonl"
-& "<python>" "<run-root>\launch_cell.py" candidate1 "<evidence-out>" "<python>" scripts/benchmark_revocation_availability.py --events 256 --retries 2 --refresher separate --senders 8 --sends 300 --send-interval 0.2 --refresh-interval 15 --label "candidate 1 service-account" --samples-jsonl "<evidence-out>\candidate1.samples.jsonl"
+& "<python>" "<run-root>\launch_cell.py" controlA "<evidence-out>" "<python>" scripts/benchmark_revocation_availability.py --events 256 --retries 2 --refresher separate --senders 8 --sends 300 --send-interval 0.2 --refresh-interval 0 --work-dir "<run-root>\tmp" --label "control A service-account" --samples-jsonl "<evidence-out>\controlA.samples.jsonl"
+& "<python>" "<run-root>\launch_cell.py" candidate1 "<evidence-out>" "<python>" scripts/benchmark_revocation_availability.py --events 256 --retries 2 --refresher separate --senders 8 --sends 300 --send-interval 0.2 --refresh-interval 15 --work-dir "<run-root>\tmp" --label "candidate 1 service-account" --samples-jsonl "<evidence-out>\candidate1.samples.jsonl"
 ```
 
 Repeat the second form for `candidate2` and `candidate3`. Each run, and each
@@ -150,7 +152,7 @@ lists it. The operator added it to the 2026-12-24 manifest. It uses one sender
 with refresh, so its receipt holds 300 sends, not 2,400:
 
 ```powershell
-& "<python>" "<run-root>\launch_cell.py" controlB "<evidence-out>" "<python>" scripts/benchmark_revocation_availability.py --events 256 --retries 2 --refresher separate --senders 1 --sends 300 --send-interval 0.2 --refresh-interval 15 --label "control B service-account" --samples-jsonl "<evidence-out>\controlB.samples.jsonl"
+& "<python>" "<run-root>\launch_cell.py" controlB "<evidence-out>" "<python>" scripts/benchmark_revocation_availability.py --events 256 --retries 2 --refresher separate --senders 1 --sends 300 --send-interval 0.2 --refresh-interval 15 --work-dir "<run-root>\tmp" --label "control B service-account" --samples-jsonl "<evidence-out>\controlB.samples.jsonl"
 ```
 
 ## 4. Check and compare
@@ -161,7 +163,9 @@ with refresh, so its receipt holds 300 sends, not 2,400:
 
 Run the checker on a copy of each result, not on the original. For each Tier 3
 cell, confirm the receipt's `invocation.argv_sha256` equals the launcher's
-`argv_sha256`; a mismatch is `differs`. Recompute the sample count and the p95
+`argv_sha256`; a mismatch is `differs`. Confirm that `work_dir.requested` is true
+and `work_dir.path` is the resolved `<run-root>\tmp`; otherwise the cell is `unknown`, because
+it may have measured another volume. Recompute the sample count and the p95
 and p99 values from the raw samples. Report scheduled and successful-send p95
 separately, with outcomes, refresh results and final-error counts.
 
