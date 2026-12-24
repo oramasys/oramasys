@@ -279,8 +279,8 @@ importable record is left and reports how many remain, how many are in
 `rejected` and how many other entries (such as temporary files) the spool holds;
 opening the store alone does not empty a large spool.
 
-The spool holds at most 10,000 entries, including `rejected` and temporary files
-left by a crash. At that limit a refusal that needs the spool returns
+The spool holds at most 10,000 entries, including temporary files left by a crash
+and the files in `rejected`. At that limit a refusal that needs the spool returns
 `controller.busy`; no audit record is deleted to make room.
 
 Known limits: files that cannot be imported (unreadable, unmovable, temporary or

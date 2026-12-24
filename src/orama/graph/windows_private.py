@@ -14,7 +14,11 @@ from typing import Any, Iterator
 
 
 def replace_write_through(src: Path, dst: Path) -> None:
-    """Rename like ``os.replace``, but return only once Windows reports the move is on disk."""
+    """Rename like ``os.replace``, with the write-through flag.
+
+    Microsoft documents that the call then returns only after the file is moved on the disk,
+    but promises a flush only for moves made by copying. Treat it as best effort.
+    """
     move = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
     move.restype, move.argtypes = wintypes.BOOL, [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
     if not move(str(src), str(dst), 0x1 | 0x8):  # REPLACE_EXISTING | WRITE_THROUGH

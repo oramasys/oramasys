@@ -60,7 +60,7 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 # one file per record, until a write transaction moves them into ``audit``.
 _SPOOL_SUFFIX = ".refusal-audit-spool"
 _SPOOL_REJECTED = "rejected"  # subfolder for bad or foreign files; nothing in it is ever deleted
-SPOOL_MAX_ENTRIES = 10_000  # at this many entries, ``rejected`` included, nothing more is spooled
+SPOOL_MAX_ENTRIES = 10_000  # with this many here and in ``rejected`` together, nothing more is spooled
 SPOOL_DRAIN_LIMIT = 32  # most spooled files one write transaction reads
 SPOOL_DRAIN_ROUNDS = 10_000  # default transaction bound of ``drain_refusal_spool``
 _SPOOL_EVENT_ID = re.compile(r"event-[0-9a-f]{32}")
@@ -816,8 +816,9 @@ class ControllerStore:
         _ensure_private_directory(self._spool)
 
     def _spool_is_full(self) -> bool:
-        """Return whether the spool holds ``SPOOL_MAX_ENTRIES`` entries, whatever they are.
+        """Return whether the spool and ``rejected`` together hold ``SPOOL_MAX_ENTRIES`` entries.
 
+        Every entry counts, except the ``rejected`` folder itself.
         Processes that check at the same moment can each still add one record.
         """
         held = _list_names(self._spool, lambda name: name != _SPOOL_REJECTED)

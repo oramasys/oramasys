@@ -205,7 +205,7 @@ def _lstat_at(parent_fd: int, name: str) -> os.stat_result | None:
 
 
 def _replace_write_through(src: Path, dst: Path) -> None:
-    """Rename on Windows and wait until the new name is on disk."""
+    """Rename on Windows with the write-through flag."""
     from .windows_private import replace_write_through
 
     replace_write_through(src, dst)
@@ -230,8 +230,9 @@ def safe_replace(
     deterministic delays total 62 ms; no jitter is applied. WinError 5 can also
     be a permanent ACL denial, so it is retried only within this bounded budget.
 
-    ``durable`` asks Windows to finish the rename on disk before returning. On POSIX it
-    changes nothing: the caller flushes the directory there.
+    ``durable`` asks Windows to finish the rename on disk before returning (best effort,
+    see ``replace_write_through``). On POSIX it changes nothing: the caller flushes the
+    directory there.
     """
     replace = _replace_write_through if durable and _is_windows() else os.replace
     src_path = Path(src)

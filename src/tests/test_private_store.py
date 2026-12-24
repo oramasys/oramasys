@@ -1506,3 +1506,26 @@ def test_durable_safe_replace_on_windows(tmp_path: Path, monkeypatch: pytest.Mon
     with pytest.raises(FileNotFoundError):
         safe_replace(src, dst, durable=True, _sleep=slept.append)
     assert len(slept) == 1 and dst.read_text(encoding="utf-8") == "new"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs the native Windows rename")
+def test_durable_safe_replace_passes_the_write_through_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The native call gets exactly REPLACE_EXISTING and WRITE_THROUGH."""
+    from orama.graph import windows_private
+
+    flags: list[int] = []
+
+    class Kernel:
+        """Record the flags in place of kernel32."""
+
+        @staticmethod
+        def MoveFileExW(src: str, dst: str, flag: int) -> int:
+            """Report success without moving anything."""
+            flags.append(flag)
+            return 1
+
+    monkeypatch.setattr(windows_private.ctypes, "WinDLL", lambda *args, **options: Kernel)
+    safe_replace(tmp_path / "src", tmp_path / "dst", durable=True)
+    assert flags == [0x1 | 0x8]
