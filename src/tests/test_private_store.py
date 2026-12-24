@@ -5,6 +5,7 @@ import os
 import stat
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 import errno
 
@@ -12,7 +13,6 @@ import pytest
 
 from orama.graph.private_store import (
     prepare_private_store,
-    replace_file,
     safe_replace,
 )
 
@@ -539,6 +539,602 @@ def test_windows_refuses_unowned_database(
 
     with pytest.raises(PermissionError, match="owned by the current user"):
         prepare_private_store(store)
+
+
+def _store_with_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> tuple[Path, Path]:
+    """Return a store and one sidecar on the Windows flow, with every security check passing."""
+    import orama.graph.private_store as ps_mod
+
+    monkeypatch.setattr(ps_mod, "_is_windows", lambda: True)
+    monkeypatch.setattr(ps_mod, "_check_windows_ownership", lambda path: True)
+    monkeypatch.setattr(ps_mod, "_check_windows_acl", lambda path: True)
+    store = tmp_path / "ledger.sqlite3"
+    store.touch()
+    sidecar = Path(f"{store}{suffix}")
+    sidecar.touch()
+    return store, sidecar
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm"])
+@pytest.mark.parametrize("check", ["_check_windows_ownership", "_check_windows_acl"])
+def test_windows_sidecar_deleted_by_a_closing_peer_is_absent_not_unsafe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, check: str, suffix: str
+) -> None:
+    """SQLite deletes both sidecars on last close, possibly between our lstat and a lookup."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, suffix)
+
+    def lookup(path: Path) -> bool:
+        """Fail like the native lookup does when the file has just been deleted."""
+        if Path(path) == sidecar:
+            sidecar.unlink()
+            return False
+        return True
+
+    monkeypatch.setattr(ps_mod, check, lookup)
+    assert prepare_private_store(store) == store
+
+
+@pytest.mark.parametrize("safe", [True, False])
+def test_windows_sidecar_replaced_during_the_check_is_validated_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, safe: bool
+) -> None:
+    """A replacement gets its own verdict: a safe one is accepted, an unsafe one refused."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    replacement = tmp_path / "replacement"
+    replacement.touch()
+
+    def lookup(path: Path) -> bool:
+        """Swap the file during its first lookup, then judge the replacement."""
+        if Path(path) != sidecar:
+            return True
+        if replacement.exists():
+            os.replace(replacement, sidecar)
+            return False
+        return safe
+
+    monkeypatch.setattr(ps_mod, "_check_windows_ownership", lookup)
+    if safe:
+        assert prepare_private_store(store) == store
+    else:
+        with pytest.raises(PermissionError, match="owned by the current user"):
+            prepare_private_store(store)
+
+
+@pytest.mark.parametrize("settles", [True, False])
+def test_windows_sidecar_pending_deletion_is_waited_for_then_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settles: bool
+) -> None:
+    """A delete-pending file denies lookups and has no identity until its last handle closes."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    real_lstat = os.lstat
+    waits: list[float] = []
+    lookups: list[Path] = []
+
+    def pending_lstat(path: Any, **kwargs: Any) -> Any:
+        """Report the sidecar the way Windows does while its deletion is pending."""
+        status = real_lstat(path, **kwargs)
+        if Path(path) != sidecar:
+            return status
+        fields = {name: getattr(status, name) for name in dir(status) if name.startswith("st_")}
+        return SimpleNamespace(**{**fields, "st_ino": 0, "st_nlink": 0})
+
+    def wait(seconds: float) -> None:
+        """Record the wait and let the deletion finish during the third one."""
+        waits.append(seconds)
+        if settles and len(waits) == 3:
+            sidecar.unlink()
+
+    def ownership(path: Path) -> bool:
+        """Deny, and count, every lookup of the delete-pending sidecar."""
+        if Path(path) != sidecar:
+            return True
+        lookups.append(path)
+        return False
+
+    monkeypatch.setattr(ps_mod, "_check_windows_ownership", ownership)
+    monkeypatch.setattr(ps_mod.os, "lstat", pending_lstat)
+    monkeypatch.setattr(ps_mod.time, "sleep", wait)
+    if settles:
+        assert prepare_private_store(store) == store
+        assert len(lookups) == len(waits) == 3
+    else:
+        with pytest.raises(PermissionError, match="owned by the current user"):
+            prepare_private_store(store)
+        assert len(lookups) == ps_mod._SIDECAR_TRIES
+        assert waits == [ps_mod._SIDECAR_WAIT_SECONDS] * (ps_mod._SIDECAR_TRIES - 1)
+
+
+@pytest.mark.parametrize(
+    "fault,message",
+    [
+        ("owner", "owned by the current user"),
+        ("acl", "private Windows DACL"),
+        ("directory", "regular file"),
+        ("junction", "symlink"),
+    ],
+)
+def test_windows_unsafe_sidecar_that_comes_back_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str, message: str
+) -> None:
+    """A file that replaces a deleted sidecar gets every check, with the usual refusal."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    replacement = tmp_path / "replacement"
+    replacement.mkdir() if fault in ("directory", "junction") else replacement.touch()
+    came_back: list[bool] = []
+
+    def ownership(path: Path) -> bool:
+        """Swap the sidecar during the first lookup; judge the replacement afterwards."""
+        if Path(path) != sidecar:
+            return True
+        if not came_back:
+            sidecar.rename(tmp_path / "old-sidecar")
+            replacement.rename(sidecar)
+            came_back.append(True)
+            return False
+        return fault != "owner"
+
+    monkeypatch.setattr(ps_mod, "_check_windows_ownership", ownership)
+    monkeypatch.setattr(
+        ps_mod, "_check_windows_acl", lambda path: Path(path) != sidecar or fault != "acl"
+    )
+    monkeypatch.setattr(
+        os.path, "isjunction",
+        lambda path: fault == "junction" and bool(came_back) and Path(path) == sidecar,
+        raising=False,
+    )
+    with pytest.raises(PermissionError, match=message):
+        prepare_private_store(store)
+    assert came_back
+
+
+@pytest.mark.parametrize("error", [PermissionError, OSError])
+def test_windows_sidecar_unreadable_status_is_never_taken_as_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[OSError]
+) -> None:
+    """Only a proven absence counts: access denied and unknown errors still refuse the open."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    real_lstat = os.lstat
+    looked_up: list[Path] = []
+
+    def ownership(path: Path) -> bool:
+        """Fail the sidecar lookup, after which its status becomes unreadable."""
+        if Path(path) != sidecar:
+            return True
+        looked_up.append(path)
+        return False
+
+    def lstat(path: Any, **kwargs: Any) -> os.stat_result:
+        """Refuse to describe the sidecar once its lookup has failed."""
+        if looked_up and Path(path) == sidecar:
+            raise error("status unavailable")
+        return real_lstat(path, **kwargs)
+
+    monkeypatch.setattr(ps_mod, "_check_windows_ownership", ownership)
+    monkeypatch.setattr(ps_mod.os, "lstat", lstat)
+    with pytest.raises(error, match="status unavailable"):
+        prepare_private_store(store)
+    assert looked_up
+
+
+def test_windows_unsafe_sidecar_that_stays_is_refused_without_a_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same file is never given a second chance to pass."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    lookups: list[Path] = []
+
+    def lookup(path: Path) -> bool:
+        """Refuse the sidecar once; a second lookup would wrongly pass."""
+        if Path(path) != sidecar:
+            return True
+        lookups.append(path)
+        return len(lookups) > 1
+
+    monkeypatch.setattr(ps_mod, "_check_windows_ownership", lookup)
+    with pytest.raises(PermissionError, match="owned by the current user"):
+        prepare_private_store(store)
+    assert len(lookups) == 1
+
+
+def test_windows_sidecar_that_never_settles_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Endless replacement cannot hang the open or wear the check down: it fails closed."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    lookups: list[Path] = []
+
+    def lookup(path: Path) -> bool:
+        """Replace the sidecar with another unsafe file on every lookup."""
+        if Path(path) != sidecar:
+            return True
+        lookups.append(path)
+        replacement = tmp_path / f"replacement-{len(lookups)}"
+        replacement.touch()
+        os.replace(replacement, sidecar)
+        return False
+
+    waits: list[float] = []
+    monkeypatch.setattr(ps_mod, "_check_windows_ownership", lookup)
+    monkeypatch.setattr(ps_mod.time, "sleep", waits.append)
+    with pytest.raises(PermissionError, match="owned by the current user"):
+        prepare_private_store(store)
+    assert len(lookups) == ps_mod._SIDECAR_TRIES
+    assert waits == [ps_mod._SIDECAR_WAIT_SECONDS] * (ps_mod._SIDECAR_TRIES - 1)
+
+
+def test_windows_sidecar_retry_limit_is_ten() -> None:
+    """Raising the bound is a deliberate change, not a side effect."""
+    import orama.graph.private_store as ps_mod
+
+    assert ps_mod._SIDECAR_TRIES == 10
+
+
+@pytest.mark.parametrize("check", ["_check_windows_ownership", "_check_windows_acl"])
+@pytest.mark.parametrize(
+    "fault,message",
+    [
+        ("none", None),
+        ("owner", "owned by the current user"),
+        ("acl", "private Windows DACL"),
+        ("directory", "regular file"),
+        ("junction", "symlink"),
+    ],
+)
+def test_windows_sidecar_swapped_during_a_passing_check_is_checked_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, check: str, fault: str, message: str | None
+) -> None:
+    """Passing answers about a path do not vouch for the file that has since taken it."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    replacement = tmp_path / "replacement"
+    replacement.mkdir() if fault in ("directory", "junction") else replacement.touch()
+    swapped: list[bool] = []
+    lookups: list[Path] = []
+
+    def passing_lookup(name: str, path: Path) -> bool:
+        """Pass the original and swap it away; judge the replacement by its fault."""
+        if Path(path) != sidecar:
+            return True
+        if name == "_check_windows_ownership":
+            lookups.append(path)
+        if swapped:
+            return not (
+                (fault == "owner" and name == "_check_windows_ownership")
+                or (fault == "acl" and name == "_check_windows_acl")
+            )
+        if name == check:
+            sidecar.rename(tmp_path / "old-sidecar")
+            replacement.rename(sidecar)
+            swapped.append(True)
+        return True
+
+    for name in ("_check_windows_ownership", "_check_windows_acl"):
+        monkeypatch.setattr(ps_mod, name, lambda path, name=name: passing_lookup(name, path))
+    monkeypatch.setattr(
+        os.path, "isjunction",
+        lambda path: fault == "junction" and bool(swapped) and Path(path) == sidecar,
+        raising=False,
+    )
+    if message is None:
+        assert prepare_private_store(store) == store
+        assert len(lookups) == 2
+    else:
+        with pytest.raises(PermissionError, match=message):
+            prepare_private_store(store)
+    assert swapped
+
+
+def test_windows_sidecar_deleted_after_a_passing_check_is_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sidecar that is gone at confirmation needs no verdict and no wait."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-shm")
+    waits: list[float] = []
+
+    def acl(path: Path) -> bool:
+        """Pass the sidecar, then delete it as a closing peer would."""
+        if Path(path) == sidecar:
+            sidecar.unlink()
+        return True
+
+    monkeypatch.setattr(ps_mod, "_check_windows_acl", acl)
+    monkeypatch.setattr(ps_mod.time, "sleep", waits.append)
+    assert prepare_private_store(store) == store
+    assert not waits
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"st_ino": 0},
+        {"st_file_attributes": 0x400},
+        {"st_mode": stat.S_IFDIR},
+        {"st_nlink": 2},
+    ],
+    ids=["no-identity", "reparse-point", "not-regular", "second-link"],
+)
+def test_windows_sidecar_that_cannot_be_confirmed_is_refused_after_the_tries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: dict[str, int]
+) -> None:
+    """Passing checks count only if the same plain file is still there afterwards."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    real_lstat = os.lstat
+    passed: list[Path] = []
+    confirmed: list[Path] = []
+    waits: list[float] = []
+
+    def acl(path: Path) -> bool:
+        """Pass every check, noting that the sidecar's last lookup has been made."""
+        if Path(path) == sidecar:
+            passed.append(path)
+        return True
+
+    def lstat(path: Any, **kwargs: Any) -> Any:
+        """Alter the first description of the sidecar after each pass: the confirming one."""
+        status = real_lstat(path, **kwargs)
+        if Path(path) != sidecar or len(confirmed) == len(passed):
+            return status
+        confirmed.append(path)
+        fields = {name: getattr(status, name) for name in dir(status) if name.startswith("st_")}
+        return SimpleNamespace(**{**fields, **changed})
+
+    monkeypatch.setattr(ps_mod, "_check_windows_acl", acl)
+    monkeypatch.setattr(ps_mod.os, "lstat", lstat)
+    monkeypatch.setattr(ps_mod.time, "sleep", waits.append)
+    message = "no file identity" if changed.get("st_ino") == 0 else "changed during validation"
+    with pytest.raises(PermissionError, match=message):
+        prepare_private_store(store)
+    assert len(passed) == len(confirmed) == ps_mod._SIDECAR_TRIES
+    assert waits == [ps_mod._SIDECAR_WAIT_SECONDS] * (ps_mod._SIDECAR_TRIES - 1)
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm"])
+def test_windows_unsafe_sidecar_with_a_second_hard_link_is_refused_without_a_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    """Another name for the same file lets it be changed from outside the store."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, suffix)
+    os.link(sidecar, tmp_path / "other-name")
+    waits: list[float] = []
+    monkeypatch.setattr(ps_mod.time, "sleep", waits.append)
+    with pytest.raises(PermissionError, match="hard link"):
+        prepare_private_store(store)
+    assert not waits
+
+
+def test_windows_unsafe_sidecar_linked_during_a_passing_check_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second name added after the first lstat is caught by the confirmation."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+
+    def acl(path: Path) -> bool:
+        """Pass the sidecar, adding a second name to it the first time."""
+        if Path(path) == sidecar and not (tmp_path / "other-name").exists():
+            os.link(sidecar, tmp_path / "other-name")
+        return True
+
+    monkeypatch.setattr(ps_mod, "_check_windows_acl", acl)
+    with pytest.raises(PermissionError, match="hard link"):
+        prepare_private_store(store)
+
+
+def _denial(winerror: int | None, kind: type[OSError] = PermissionError) -> OSError:
+    """Build an ``lstat`` failure carrying a Win32 code, also on hosts that have none."""
+    error = kind(errno.EACCES if kind is PermissionError else errno.EIO, "status denied")
+    if winerror is not None:
+        error.winerror = winerror
+    return error
+
+
+def _stub_link_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stop the link probes from reading ``lstat``, which would disturb a test's count.
+
+    ``islink`` reads it on POSIX, and ``isjunction`` does on Windows with Python 3.12.
+    """
+    monkeypatch.setattr(os.path, "islink", lambda path: False)
+    monkeypatch.setattr(os.path, "isjunction", lambda path: False, raising=False)
+
+
+def _script_sidecar_lstat(
+    monkeypatch: pytest.MonkeyPatch, sidecar: Path, on_call: Any
+) -> tuple[list[int], list[float]]:
+    """Number each ``lstat`` of the sidecar by the validator, and record its waits."""
+    import orama.graph.private_store as ps_mod
+
+    real_lstat = os.lstat
+    calls: list[int] = []
+    waits: list[float] = []
+
+    def lstat(path: Any, **kwargs: Any) -> Any:
+        """Let ``on_call`` raise, alter or pass through one description of the sidecar."""
+        if Path(path) != sidecar:
+            return real_lstat(path, **kwargs)
+        calls.append(len(calls) + 1)
+        on_call(calls[-1])
+        return real_lstat(path, **kwargs)
+
+    _stub_link_probes(monkeypatch)
+    monkeypatch.setattr(ps_mod.os, "lstat", lstat)
+    monkeypatch.setattr(ps_mod.time, "sleep", waits.append)
+    return calls, waits
+
+
+def _refuse_sidecar_owner(
+    monkeypatch: pytest.MonkeyPatch, sidecar: Path, refusals: int
+) -> list[Path]:
+    """Fail the sidecar's owner lookup ``refusals`` times, then pass it."""
+    import orama.graph.private_store as ps_mod
+
+    lookups: list[Path] = []
+
+    def lookup(path: Path) -> bool:
+        """Count the sidecar's lookups and refuse the first ``refusals`` of them."""
+        if Path(path) != sidecar:
+            return True
+        lookups.append(path)
+        return len(lookups) > refusals
+
+    monkeypatch.setattr(ps_mod, "_check_windows_ownership", lookup)
+    return lookups
+
+
+def test_windows_sidecar_without_any_identity_is_refused_as_unconfirmable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A filesystem that reports no identity is refused, without claiming a change."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    real_lstat = os.lstat
+    calls: list[Path] = []
+    waits: list[float] = []
+
+    def lstat(path: Any, **kwargs: Any) -> Any:
+        """Describe the sidecar with inode 0 every time."""
+        status = real_lstat(path, **kwargs)
+        if Path(path) != sidecar:
+            return status
+        calls.append(path)
+        fields = {name: getattr(status, name) for name in dir(status) if name.startswith("st_")}
+        return SimpleNamespace(**{**fields, "st_ino": 0})
+
+    _stub_link_probes(monkeypatch)
+    monkeypatch.setattr(ps_mod.os, "lstat", lstat)
+    monkeypatch.setattr(ps_mod.time, "sleep", waits.append)
+    with pytest.raises(PermissionError, match="has no file identity to confirm"):
+        prepare_private_store(store)
+    assert len(calls) == 2 * ps_mod._SIDECAR_TRIES
+    assert waits == [ps_mod._SIDECAR_WAIT_SECONDS] * (ps_mod._SIDECAR_TRIES - 1)
+
+
+@pytest.mark.parametrize("winerror", [5, 32])
+@pytest.mark.parametrize("then", ["absent", "healthy"])
+@pytest.mark.parametrize("position", ["first", "after-pass", "after-refusal"])
+def test_windows_sidecar_status_briefly_denied_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, position: str, then: str, winerror: int
+) -> None:
+    """A peer's deletion can deny ``lstat`` itself for a moment, at any of the three reads."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    replacement = tmp_path / "replacement"
+    replacement.touch(mode=0o600)
+    denied_call = 1 if position == "first" else 2
+
+    def on_call(number: int) -> None:
+        """Deny one read, leaving the path either empty or holding another safe file."""
+        if number != denied_call:
+            return
+        if then == "absent":
+            sidecar.unlink()
+        elif position == "after-refusal":
+            os.replace(replacement, sidecar)
+        raise _denial(winerror)
+
+    _refuse_sidecar_owner(monkeypatch, sidecar, 1 if position == "after-refusal" else 0)
+    calls, waits = _script_sidecar_lstat(monkeypatch, sidecar, on_call)
+    assert prepare_private_store(store) == store
+    assert waits == [ps_mod._SIDECAR_WAIT_SECONDS]
+    assert len(calls) == denied_call + (1 if then == "absent" else 2)
+
+
+@pytest.mark.parametrize("position", ["first", "after-pass"])
+def test_windows_sidecar_status_denied_on_every_try_is_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, position: str
+) -> None:
+    """A denial that never lifts is never read as absence."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    error = _denial(5)
+
+    def on_call(number: int) -> None:
+        """Deny every first read, or every confirming one."""
+        if position == "first" or number % 2 == 0:
+            raise error
+
+    calls, waits = _script_sidecar_lstat(monkeypatch, sidecar, on_call)
+    with pytest.raises(PermissionError) as raised:
+        prepare_private_store(store)
+    assert raised.value is error
+    reads_per_try = 1 if position == "first" else 2
+    assert len(calls) == reads_per_try * ps_mod._SIDECAR_TRIES
+    assert waits == [ps_mod._SIDECAR_WAIT_SECONDS] * (ps_mod._SIDECAR_TRIES - 1)
+
+
+@pytest.mark.parametrize("denied", ["once", "every-confirmation", "ever-after"])
+def test_windows_unsafe_sidecar_stays_refused_when_confirmation_is_denied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, denied: str
+) -> None:
+    """A denied confirmation neither gives the same file a second verdict nor loses the first."""
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+
+    def on_call(number: int) -> None:
+        """Deny the first confirmation, every confirmation, or every read from then on."""
+        if (
+            (denied == "once" and number == 2)
+            or (denied == "every-confirmation" and number % 2 == 0)
+            or (denied == "ever-after" and number >= 2)
+        ):
+            raise _denial(5)
+
+    lookups = _refuse_sidecar_owner(monkeypatch, sidecar, 1)
+    _script_sidecar_lstat(monkeypatch, sidecar, on_call)
+    with pytest.raises(PermissionError, match="owned by the current user"):
+        prepare_private_store(store)
+    assert len(lookups) == 1
+
+
+@pytest.mark.parametrize(
+    "winerror,kind",
+    [(None, PermissionError), (1314, PermissionError), (32, OSError), (303, OSError)],
+)
+@pytest.mark.parametrize("position", ["first", "after-pass", "after-refusal"])
+def test_windows_sidecar_other_status_errors_propagate_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    position: str, winerror: int | None, kind: type[OSError],
+) -> None:
+    """Only the two transient Win32 denials are worth a retry."""
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    error = _denial(winerror, kind)
+
+    def on_call(number: int) -> None:
+        """Fail the chosen read."""
+        if number == (1 if position == "first" else 2):
+            raise error
+
+    _refuse_sidecar_owner(monkeypatch, sidecar, 1 if position == "after-refusal" else 0)
+    _, waits = _script_sidecar_lstat(monkeypatch, sidecar, on_call)
+    with pytest.raises(kind) as raised:
+        prepare_private_store(store)
+    assert raised.value is error
+    assert not waits
 
 
 def test_windows_ownership_win32_api_mock(

@@ -92,7 +92,8 @@ but not by a dedicated test. Behaviour for a populated store with no
 Use a read-only SQLite handle. Do not open the store with the controller code
 and do not run any migration. If the controller process may be running, stop at
 the operator's discretion first, or run the same script against an online
-backup copy (see option 2 step 2). A WAL-mode database opened `mode=ro` may
+backup copy (see option 2 step 2; under REFUSE use section 5.1 (b), which
+does not write to the original). A WAL-mode database opened `mode=ro` may
 still need its `-wal`/`-shm` files to be readable; if the open fails, use the
 backup copy rather than loosening the mode.
 
@@ -141,6 +142,18 @@ if "maintenance_owner" in tables:
 db.execute("COMMIT")
 PY
 ```
+
+**Windows (PowerShell)** rejects the `<<'PY'` heredoc. For this and every
+`python -I - ... <<'PY'` block in this packet: save the lines between the
+`<<'PY'` line and the closing `PY`, unchanged, as a `.py` file in the private
+evidence directory, then run it from PowerShell with the arguments that
+followed the `-`. For the script above:
+
+```powershell
+python -I "<file>.py" "<store-db>"
+```
+
+The same script works for every disposition.
 
 The script runs every query inside one `BEGIN` read transaction. In WAL mode
 that gives a single consistent snapshot, so the counts, states and lease
@@ -235,15 +248,52 @@ partial copy using fresh no-clobber names before retrying.
 
 - Meaning: leave the populated store exactly as it is and keep running the
   refusal. The controller composed against it cannot open it.
-- Preconditions: none beyond section 4 classification.
-- Steps: record the section 4 output and the code revision in `<evidence-dir>`.
-  Take no action on the store.
+- Preconditions: section 4 classification; for evidence form (b) below, a
+  private destination (section 5.0).
+- Steps: record the section 4 output, the code revision and the content hashes
+  below in `<evidence-dir>`. Do not write to the store.
 - Evidence to keep: section 4 output with UTC time, code SHA
-  (`git rev-parse HEAD` of the deployed `oramasys` revision), SHA-256 of
-  `<store-db>` (`sha256sum <store-db>`, read-only).
+  (`git rev-parse HEAD` of the deployed `oramasys` revision), and SHA-256
+  values (`sha256sum`, or `Get-FileHash -Algorithm SHA256` on Windows) taken
+  one of two ways. A hash of `<store-db>` alone is not enough: committed rows
+  can be only in its WAL.
+  - (a) Writers stopped. With every writer stopped, run section 4, then hash
+    each of `<store-db>`, `<store-db>-wal` and `<store-db>-shm` that is
+    present and record any absent one as `absent`. Hash after the report,
+    because the `mode=ro` open can create sidecars (section 4). Main plus WAL
+    identify the content; `-shm` is an index that any open can change.
+  - (b) A writer cannot be stopped. Take one online backup through a
+    read-only source. Do not use the section 5.2 step 2 `sqlite3 ".backup"`
+    here: it opens the original read-write and can fold its WAL into the main
+    file (section 5.5). The backup holds receipt bodies and lease tokens, so
+    first prepare and verify a private destination as in section 5.0 and
+    section 5.2 step 2. Save this as a `.py` file there and run it as
+    `python -I "<file>.py" "<store-db>" "<evidence-dir>/<run-id>/controller-refuse.db"`:
+
+    ```python
+    import pathlib, sqlite3, sys
+
+    uri = pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
+    source = sqlite3.connect(uri, uri=True)
+    open(sys.argv[2], "xb").close()  # fails rather than overwrite
+    target = sqlite3.connect(sys.argv[2])
+    source.backup(target)
+    target.close()
+    source.close()
+    ```
+
+    If it fails, do not use any file it left; choose a new name. If the
+    read-only open itself fails, as it can when the sidecars are not readable,
+    this backup cannot work either: stop, record the error and escalate. Do not
+    loosen the mode or the permissions. After a successful run, confirm the
+    backup has no WAL or SHM and hash it before anything opens it, then run
+    section 4 on a disposable private copy (as in section 5.2 step 3). That
+    hash and report are the evidence. They describe the store as of the
+    backup, not after later writes.
 - Risks: the controller cannot serve claims on this store. Legacy rows stay
   unresolved. No risk of data loss.
-- Rollback: none needed. Nothing changed.
+- Rollback: none needed. No schema or row content is changed, though the
+  files can change (sidecars, or a stopping writer's checkpoint).
 
 ### 5.2 Option QUARANTINE (manual, uses today's code)
 
@@ -267,6 +317,12 @@ partial copy using fresh no-clobber names before retrying.
   affected events with downstream impact and follow-up recorded. This packet
   supplies no legacy delivery tooling. Never mark rows published to clear
   the gate.
+  Also name the controller composition that step 5 will start. This repository
+  ships the `ControllerStore` library but no controller CLI, and only tests
+  construct it, so the composition is external. Record its name, entry point
+  and revision, and before step 1 confirm that it is available and starts on
+  this host, tried against a throwaway store path in a private directory,
+  never `<store-db>`. If none is available, do not start: choose REFUSE.
 - Steps (**OPERATOR-RUN**):
   1. Stop every process that has `<store-db>` open. Confirm with the host's
      own process/handle tooling.
@@ -296,8 +352,13 @@ partial copy using fresh no-clobber names before retrying.
      use `<store-dir>/quarantine-<run-id>.db` and corresponding names for
      any WAL and SHM files. Keep owner-only
      permissions (directory 0700, file 0600 on POSIX).
-  5. Start the controller composition against `<store-db>` (now absent). The
-     store creates itself empty at version 2.
+  5. Start the composition named in the preconditions against `<store-db>`
+     (now absent). The store creates itself empty at version 2. If no
+     composition can run now, do not go on to step 6; use Rollback below. With
+     no new store there is nothing to move to `rejected-*` (if a failed start
+     left any file at the three `<store-db>` names, move it there as Rollback
+     says), but the check that all three names are absent and the hash
+     comparison still apply.
   6. Verify read-only: section 4 script on the new file shows versions 1 and 2
      with matching pins and zero rows in the six legacy tables.
 - Evidence to keep: backup path and hash, quarantine path, before/after
@@ -552,6 +613,15 @@ The damaged-file move-aside before a backup restore (section 5.2) and the
 DRAIN rollback move-aside and absent-names check (section 5.3) were added after
 these rehearsals and were not part of them. The later section 5.0 safeguards
 and outbox disposition gate were also outside those runs.
+
+The PowerShell form in section 4, the section 5.1 evidence forms and the
+composition precondition in section 5.2 are later still and were not part of
+the rehearsal. Checked afterwards on throwaway stores on Windows 11 only: the
+section 4 script gave the same output and exit codes run as a file (Windows
+PowerShell 5.1) and as the heredoc (Git Bash), and the section 5.1 (b) script
+(Python 3.11.15 and 3.13.14, SQLite 3.53.1) left the main and WAL hashes of an
+un-checkpointed original unchanged while the backup held the WAL-only rows.
+The `sqlite3` CLI and POSIX were not tried.
 
 Still not rehearsed (Windows and elsewhere): a real host, a real store, a
 schema-1 writer still running during the move, antivirus or backup agents that
