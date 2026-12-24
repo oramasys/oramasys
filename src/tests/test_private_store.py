@@ -699,7 +699,7 @@ def test_windows_unsafe_sidecar_that_comes_back_is_refused(
 
 
 @pytest.mark.parametrize("error", [PermissionError, OSError])
-def test_windows_unreadable_sidecar_status_is_never_taken_as_deleted(
+def test_windows_sidecar_unreadable_status_is_never_taken_as_deleted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[OSError]
 ) -> None:
     """Only a proven absence counts: access denied and unknown errors still refuse the open."""
