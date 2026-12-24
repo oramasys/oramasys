@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import stat
 from datetime import timedelta
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from orama.orchestrator_controller import store as store_module
 from orama.orchestrator_controller.ports import (
     CapabilityDecision,
     CapabilityQuery,
@@ -535,7 +537,7 @@ def test_ic25_refusal_under_write_contention_is_spooled_then_audited(tmp_path, c
     """IC-25: a refusal made while the write lock is held is never dropped from the audit.
 
     The refusal keeps its own code; its audit record waits in a private spool and enters
-    the audit table in the next write transaction, with no proof material anywhere.
+    the audit table in a later write transaction, with no proof material anywhere.
     """
     store = _contended_store(tmp_path, clock)
     service = _service(store, clock, grants)
@@ -634,7 +636,11 @@ def test_ic25_spool_from_another_store_is_never_imported(tmp_path, clock, grants
             live.rename(tmp_path / "state" / f"quarantined-{name}")
     fresh = ControllerStore(tmp_path / "state" / "c.db", clock=clock, busy_timeout=0.05)
     assert _audit_outcomes(fresh) == []
-    assert len(_spool_files(tmp_path)) == 1
+    (record,) = _spool_files(tmp_path)
+    saved = record.read_bytes()
+    declare(fresh)
+    assert _audit_outcomes(fresh) == []
+    assert _rejected(tmp_path) == {record.name: saved}
     fresh.close()
 
 
@@ -645,9 +651,10 @@ def test_ic25_malformed_spool_record_is_kept_and_does_not_block_writes(tmp_path,
     spool.mkdir(mode=0o700)
     bad = spool / f"event-{'0' * 32}.json"
     bad.write_text('{"event_id": "event-zz"}', encoding="utf-8")
+    saved = bad.read_bytes()
     _refused(_service(store, clock, grants), raw(capability_proof="forged-bad"))
     assert _audit_outcomes(store) == [("agent-a", "claim", "refused:capability.invalid")]
-    assert bad.exists()
+    assert _rejected(tmp_path) == {bad.name: saved}
     store.close()
 
 
@@ -684,31 +691,33 @@ def _malformed_spool_files(store, tmp_path) -> list[Path]:
 
 
 def test_ic25_malformed_spool_files_never_block_writes_or_reopen(tmp_path, clock, grants) -> None:
-    """IC-25: out-of-range, mistyped, deep or oversized spool files are left alone and block nothing.
+    """IC-25: out-of-range, mistyped, deep or oversized spool files are set aside and block nothing.
 
     A valid record beside them still drains; no audit row is made from a malformed one.
     """
     store = _contended_store(tmp_path, clock)
     bad = _malformed_spool_files(store, tmp_path)
+    saved = {path.name: path.read_bytes() for path in bad}
     good = _spool_record(store, tmp_path, "1", occurred_at=7)
     _refused(_service(store, clock, grants), raw(capability_proof="forged-after-bad"))
     assert [row[7] for row in store._read_all("audit")].count(7) == 1
     assert len(store._read_all("audit")) == 2
     assert not good.exists()
-    assert all(path.exists() for path in bad)
+    assert _rejected(tmp_path) == saved
     store.close()
     reopened = ControllerStore(tmp_path / "state" / "c.db", clock=clock, busy_timeout=0.05)
     assert len(reopened._read_all("audit")) == 2
-    assert all(path.exists() for path in bad)
+    assert _rejected(tmp_path) == saved
     reopened.close()
 
 
 def test_ic25_recursion_error_while_decoding_a_spool_file_is_malformed(
     tmp_path, clock, grants, monkeypatch,
 ) -> None:
-    """IC-25: a decoder that hits the recursion limit (older Pythons) leaves the file for review."""
+    """IC-25: a decoder that hits the recursion limit (older Pythons) sets the file aside for review."""
     store = _contended_store(tmp_path, clock)
     path = _spool_record(store, tmp_path, "2")
+    saved = path.read_bytes()
 
     def too_deep(text: str) -> object:
         """Fail like a JSON decoder on deeply nested input."""
@@ -717,7 +726,7 @@ def test_ic25_recursion_error_while_decoding_a_spool_file_is_malformed(
     monkeypatch.setattr("orama.orchestrator_controller.store.json.loads", too_deep)
     _refused(_service(store, clock, grants), raw(capability_proof="forged-deep"))
     assert len(store._read_all("audit")) == 1
-    assert path.exists()
+    assert _rejected(tmp_path) == {path.name: saved}
     store.close()
 
 
@@ -726,11 +735,241 @@ def test_ic25_spool_occurred_at_accepts_the_sqlite_integer_maximum(tmp_path, clo
     store = _contended_store(tmp_path, clock)
     edge = _spool_record(store, tmp_path, "3", occurred_at=2**63 - 1)
     over = _spool_record(store, tmp_path, "4", occurred_at=2**63)
+    saved = over.read_bytes()
     _refused(_service(store, clock, grants), raw(capability_proof="forged-edge"))
     assert 2**63 - 1 in [row[7] for row in store._read_all("audit")]
     assert not edge.exists()
-    assert over.exists()
+    assert _rejected(tmp_path) == {over.name: saved}
     store.close()
+
+
+# The documented number of spooled records one write transaction may handle.
+_BOUND = 32
+
+
+def _rejected(tmp_path) -> dict[str, bytes]:
+    """Return set-aside spool files as original name to bytes (the random suffix removed)."""
+    folder = tmp_path / "state" / "c.db.refusal-audit-spool" / "rejected"
+    if not folder.is_dir():
+        return {}
+    return {path.name.rsplit(".", 1)[0]: path.read_bytes() for path in folder.iterdir()}
+
+
+def _spool_many(store, tmp_path, count: int, *, start: int = 0, **override: object) -> list[Path]:
+    """Write ``count`` spool records with distinct event ids and return their paths."""
+    template = _spool_record(store, tmp_path, "7", **override)  # an id no number collides with
+    record = json.loads(template.read_text(encoding="utf-8"))
+    template.unlink()
+    paths = []
+    for number in range(start, start + count):
+        record["event_id"] = f"event-{number:032x}"
+        path = template.with_name(f"{record['event_id']}.json")
+        path.write_text(json.dumps(record), encoding="utf-8")
+        paths.append(path)
+    return paths
+
+
+def _count_spool_reads(monkeypatch) -> list[str]:
+    """Record the name of every spool record the store reads."""
+    reads: list[str] = []
+    real = store_module._read_spooled_refusal
+
+    def counting(path: Path, store_id: str):
+        """Note the read, then perform it."""
+        reads.append(path.name)
+        return real(path, store_id)
+
+    monkeypatch.setattr(store_module, "_read_spooled_refusal", counting)
+    return reads
+
+
+def _unreadable(monkeypatch, names: set[str]) -> None:
+    """Make opening any file in ``names`` fail like a Windows sharing violation."""
+    real = Path.open
+
+    def guarded(self: Path, *args, **kwargs):
+        """Refuse the listed names and open everything else."""
+        if self.name in names:
+            raise PermissionError("sharing violation")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guarded)
+
+
+def test_ic25_one_transaction_reads_a_bounded_part_of_the_backlog(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: the work done under the write lock does not grow with the spool."""
+    store = _contended_store(tmp_path, clock)
+    _spool_many(store, tmp_path, _BOUND * 3)
+    reads = _count_spool_reads(monkeypatch)
+    store.record_refusal("claim", "agent-a", "capability.invalid")
+    assert len(reads) == _BOUND
+    assert len(_spool_files(tmp_path)) == _BOUND * 2
+    assert len(store._read_all("audit")) == _BOUND + 1
+    assert store_module.SPOOL_DRAIN_LIMIT == _BOUND
+    store.close()
+
+
+def test_ic25_claim_and_expiry_sweep_succeed_over_a_large_backlog(tmp_path, clock, grants) -> None:
+    """IC-25: a claim and a lease expiry sweep commit while refusals are still waiting."""
+    store = _contended_store(tmp_path, clock)
+    _spool_many(store, tmp_path, _BOUND * 10)
+    receipt = _service(store, clock, grants).submit(raw(), transport=ATTESTED)
+    assert receipt.task_state == "claimed"
+    epoch = store.acquire_maintenance("sweeper", ttl=timedelta(hours=2))
+    clock.advance(3600)
+    (recovered,) = store.recover_expired("sweeper", epoch, limit=10, owner_ttl=timedelta(hours=1))
+    assert recovered.disposition == "pending"
+    assert _spool_files(tmp_path)
+    store.close()
+
+
+def test_ic25_bad_spool_files_do_not_starve_good_records(tmp_path, clock) -> None:
+    """IC-25: many bad files are set aside, so the good records behind them are imported."""
+    store = _contended_store(tmp_path, clock)
+    bad = _spool_many(store, tmp_path, _BOUND * 3, outcome="not-a-refusal")
+    saved = {path.name: path.read_bytes() for path in bad}
+    good = _spool_many(store, tmp_path, 5, start=10_000)
+    for _ in range(4):
+        declare(store)
+    assert not any(path.exists() for path in [*bad, *good])
+    assert len(store._read_all("audit")) == 5
+    assert _rejected(tmp_path) == saved
+    store.close()
+
+
+def test_ic25_temporarily_unreadable_record_stays_and_is_imported_later(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: a record that cannot be read just now is retried, never set aside."""
+    store = _contended_store(tmp_path, clock)
+    (held,) = _spool_many(store, tmp_path, 1)
+    with monkeypatch.context() as patch:
+        _unreadable(patch, {held.name})
+        declare(store)
+        declare(store)
+    assert held.exists() and _rejected(tmp_path) == {}
+    assert store._read_all("audit") == []
+    declare(store)
+    assert not held.exists()
+    assert len(store._read_all("audit")) == 1
+    store.close()
+
+
+def test_ic25_persistently_unreadable_records_do_not_starve_good_ones(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: more unreadable records than the bound still let later records through."""
+    store = _contended_store(tmp_path, clock)
+    held = _spool_many(store, tmp_path, _BOUND + 8)
+    good = _spool_many(store, tmp_path, 5, start=10_000)
+    _unreadable(monkeypatch, {path.name for path in held})
+    for _ in range(4):
+        declare(store)
+    assert not any(path.exists() for path in good)
+    assert all(path.exists() for path in held)
+    assert _rejected(tmp_path) == {}
+    store.close()
+
+
+def test_ic25_bad_file_that_cannot_be_moved_is_skipped_without_failing(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: a failed move leaves the file, fails no transaction and is not read again."""
+    store = _contended_store(tmp_path, clock)
+    (stuck,) = _spool_many(store, tmp_path, 1, outcome="not-a-refusal")
+
+    def refuse_rename(source, destination) -> None:
+        """Fail like a move of a file another program holds."""
+        raise PermissionError("sharing violation")
+
+    monkeypatch.setattr("orama.orchestrator_controller.store.os.rename", refuse_rename)
+    reads = _count_spool_reads(monkeypatch)
+    declare(store)
+    declare(store)
+    assert stuck.exists()
+    assert reads == [stuck.name]
+    store.close()
+
+
+def test_ic25_setting_aside_never_overwrites_an_earlier_file(tmp_path, clock) -> None:
+    """IC-25: two bad files with the same name are both kept."""
+    store = _contended_store(tmp_path, clock)
+    for content in ("first", "second"):
+        path = _spool_record(store, tmp_path, "5")
+        path.write_text(content, encoding="utf-8")
+        declare(store)
+    folder = tmp_path / "state" / "c.db.refusal-audit-spool" / "rejected"
+    assert sorted(path.read_bytes() for path in folder.iterdir()) == [b"first", b"second"]
+    store.close()
+
+
+def test_ic25_drain_method_empties_a_large_spool_and_reports_what_is_left(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: the operator drain imports every importable record and counts the rest."""
+    store = _contended_store(tmp_path, clock)
+    _spool_many(store, tmp_path, _BOUND * 3 + 4)
+    _spool_many(store, tmp_path, 3, start=10_000, outcome="not-a-refusal")
+    (held,) = _spool_many(store, tmp_path, 1, start=20_000)
+    with monkeypatch.context() as patch:
+        _unreadable(patch, {held.name})
+        report = store.drain_refusal_spool()
+    assert (report.remaining, report.rejected) == (1, 3)
+    assert len(store._read_all("audit")) == _BOUND * 3 + 4
+    report = store.drain_refusal_spool()
+    assert (report.remaining, report.rejected) == (0, 3)
+    assert len(store._read_all("audit")) == _BOUND * 3 + 5
+    store.close()
+
+
+def test_ic25_drain_method_stops_at_its_round_bound(tmp_path, clock) -> None:
+    """IC-25: a bounded number of rounds reports the records still waiting."""
+    store = _contended_store(tmp_path, clock)
+    _spool_many(store, tmp_path, _BOUND * 3)
+    report = store.drain_refusal_spool(max_rounds=1)
+    assert (report.remaining, report.rejected) == (_BOUND * 2, 0)
+    with pytest.raises(ValueError):
+        store.drain_refusal_spool(max_rounds=0)
+    store.close()
+
+
+def test_ic25_drain_method_never_reports_an_unlistable_spool_as_empty(tmp_path, clock) -> None:
+    """IC-25: a spool path that is not a directory raises instead of reporting nothing left."""
+    store = _contended_store(tmp_path, clock)
+    (tmp_path / "state" / "c.db.refusal-audit-spool").write_text("not a directory", encoding="utf-8")
+    with pytest.raises(OSError):
+        store.drain_refusal_spool()
+    store.close()
+
+
+def test_ic25_records_outside_a_backup_are_imported_once_after_restore(tmp_path, clock) -> None:
+    """IC-25: a copy of a non-empty spool, put back beside the restored backup, imports each once.
+
+    The C3d case: the backup is taken while records still wait. The restored database has the
+    same store id, so the copied records belong to it. One record was already audited before
+    the backup but its file was left behind; it must not be audited twice.
+    """
+    state = tmp_path / "state"
+    spool = state / "c.db.refusal-audit-spool"
+    store = _contended_store(tmp_path, clock)
+    (leftover,) = _spool_many(store, tmp_path, 1, start=50_000)
+    saved = leftover.read_bytes()
+    declare(store)
+    leftover.write_bytes(saved)
+    waiting = _spool_many(store, tmp_path, _BOUND * 2)
+    source = sqlite3.connect(state / "c.db")
+    backup = sqlite3.connect(tmp_path / "backup.db")
+    source.backup(backup)
+    backup.close()
+    source.close()
+    evidence = tmp_path / "evidence-spool"
+    shutil.copytree(spool, evidence)
+    store.drain_refusal_spool()  # the original goes on and consumes its own spool
+    store.close()
+    for name in ("c.db", "c.db-wal", "c.db-shm", spool.name):
+        live = state / name
+        if live.exists():
+            live.rename(state / f"damaged-{name}")
+    shutil.copyfile(tmp_path / "backup.db", state / "c.db")
+    shutil.copytree(evidence, spool)
+    restored = ControllerStore(state / "c.db", clock=clock, busy_timeout=0.05)
+    report = restored.drain_refusal_spool()
+    assert (report.remaining, report.rejected) == (0, 0)
+    imported = [row[1] for row in restored._read_all("audit")]
+    assert sorted(imported) == sorted([path.stem for path in waiting] + [leftover.stem])
+    restored.close()
 
 
 def test_refusal_messages_carry_only_the_code(store, clock, grants) -> None:

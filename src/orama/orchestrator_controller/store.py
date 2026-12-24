@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import hmac
+import itertools
 import json
 import os
 import re
@@ -52,8 +53,11 @@ MAX_LEASE_TTL = timedelta(days=1)
 MAX_SWEEP_LIMIT = 10_000
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 # IC-25: refusal audit records that could not be written under lock contention wait here,
-# one file per record, until the next write transaction moves them into ``audit``.
+# one file per record, until a write transaction moves them into ``audit``.
 _SPOOL_SUFFIX = ".refusal-audit-spool"
+_SPOOL_REJECTED = "rejected"  # subfolder for bad or foreign files; nothing in it is ever deleted
+SPOOL_DRAIN_LIMIT = 32  # most spooled files one write transaction reads
+SPOOL_DRAIN_ROUNDS = 10_000  # default transaction bound of ``drain_refusal_spool``
 _SPOOL_EVENT_ID = re.compile(r"event-[0-9a-f]{32}")
 _SPOOL_KEYS = frozenset(
     {"store_id", "event_id", "actor", "action", "outcome", "policy_version", "occurred_at"}
@@ -154,6 +158,14 @@ class ClaimReceipt:
 
 
 @dataclass(frozen=True, slots=True)
+class SpoolReport:
+    """What is left beside the store after ``ControllerStore.drain_refusal_spool``."""
+
+    remaining: int  # spooled records still waiting in the spool
+    rejected: int  # files set aside in the spool's ``rejected`` subfolder
+
+
+@dataclass(frozen=True, slots=True)
 class RecoveryReceipt:
     """The result of expiring one lease under the controller clock rule."""
 
@@ -195,6 +207,8 @@ class ControllerStore:
         self._lock = threading.Lock()
         prepared = prepare_private_store(path)
         self._spool = prepared.with_name(prepared.name + _SPOOL_SUFFIX)
+        self._spool_deferred: dict[str, None] = {}  # unreadable just now; retried, oldest first
+        self._spool_stuck: set[str] = set()  # bad files that could not be moved aside
         self._db = sqlite3.connect(
             str(prepared), isolation_level=None, check_same_thread=False, timeout=float(busy_timeout)
         )
@@ -278,8 +292,12 @@ class ControllerStore:
                     raise ClaimRefused("controller.busy") from error
                 raise
             for path in drained:
-                with contextlib.suppress(OSError):
+                try:
                     path.unlink()  # a leftover is re-drained and ignored by its unique event id
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    self._spool_deferred[path.name] = None
 
     def _now(self, db: sqlite3.Connection) -> int:
         """Return the effective controller time and persist the monotonic high-water mark."""
@@ -724,8 +742,8 @@ class ControllerStore:
 
         ``principal_hint`` is stored only when it is a valid opaque identifier; otherwise the
         actor is recorded as ``unknown``. When the write lock cannot be obtained, the record is
-        spooled durably next to the store and enters ``audit`` in the next write transaction,
-        so the refusal keeps its own code and its audit row is never dropped. If the record can
+        spooled durably next to the store and enters ``audit`` in a later write transaction
+        (each takes at most ``SPOOL_DRAIN_LIMIT`` files), so the refusal keeps its own code and its audit row is never dropped. If the record can
         be neither written nor spooled, the caller gets ``controller.busy`` instead of an
         unaudited refusal.
         """
@@ -772,33 +790,35 @@ class ControllerStore:
 
     def _ensure_spool_directory(self) -> None:
         """Create the private spool directory once; refuse links and widened permissions."""
-        try:
-            os.mkdir(self._spool, 0o700)
-            _fsync_directory(self._spool.parent)
-        except FileExistsError:
-            pass
-        status = os.lstat(self._spool)
-        if not stat.S_ISDIR(status.st_mode):
-            raise NotADirectoryError(f"{self._spool.name} is not a directory")
-        if os.name == "posix" and (stat.S_IMODE(status.st_mode) & 0o077 or status.st_uid != os.geteuid()):
-            raise PermissionError(f"{self._spool.name} is not private to the controller")
+        _ensure_private_directory(self._spool)
 
     def _drain_refusal_spool(self, db: sqlite3.Connection) -> list[Path]:
-        """Insert every well-formed spooled record into ``audit``; return the files consumed."""
-        try:
-            status = os.lstat(self._spool)
-        except FileNotFoundError:
-            return []
-        if not stat.S_ISDIR(status.st_mode):
-            return []
+        """Insert up to ``SPOOL_DRAIN_LIMIT`` spooled records into ``audit``.
+
+        Returns the files to delete after the commit. A bad or foreign file is set aside;
+        one that cannot be read just now stays for a later transaction. A filesystem error
+        never fails or blocks the caller's transaction.
+        """
         owner = db.execute("SELECT value FROM controller_meta WHERE key = 'store_id'").fetchone()
         if owner is None:
             return []  # a store without an identity yet cannot own any spooled record
+        try:
+            names = self._next_spool_names()
+        except OSError:
+            return []  # absent, not a directory or unlistable: nothing to do now
         drained = []
-        for path in sorted(self._spool.glob("event-*.json")):
-            row = _read_spooled_refusal(path, str(owner[0]))
+        for name in names:
+            path = self._spool / name
+            try:
+                row = _read_spooled_refusal(path, str(owner[0]))
+            except FileNotFoundError:
+                continue  # already consumed by another process
+            except OSError:
+                self._spool_deferred[name] = None
+                continue
             if row is None:
-                continue  # malformed or another store's record: kept for review, never blocking
+                self._set_aside(name)
+                continue
             db.execute(
                 "INSERT OR IGNORE INTO audit (event_id, actor, action, outcome, lineage,"
                 " policy_version, occurred_at) VALUES (?, ?, ?, ?, NULL, ?, ?)",
@@ -806,6 +826,100 @@ class ControllerStore:
             )
             drained.append(path)
         return drained
+
+    def _next_spool_names(self) -> list[str]:
+        """Pick this transaction's files without sorting or reading the whole backlog.
+
+        Files not yet tried come first; spare room retries the oldest unreadable ones, so
+        those can never keep later records out.
+        """
+        names: list[str] = []
+        if not stat.S_ISDIR(os.lstat(self._spool).st_mode):
+            return names
+        with os.scandir(self._spool) as entries:
+            for entry in entries:
+                name = entry.name
+                if (_is_spool_record(name) and name not in self._spool_deferred
+                        and name not in self._spool_stuck):
+                    names.append(name)
+                    if len(names) == SPOOL_DRAIN_LIMIT:
+                        break
+        for name in list(itertools.islice(self._spool_deferred, SPOOL_DRAIN_LIMIT - len(names))):
+            del self._spool_deferred[name]
+            names.append(name)
+        return names
+
+    def _set_aside(self, name: str) -> None:
+        """Move a bad or foreign spool file into ``rejected`` under a new, unused name.
+
+        The random suffix means an earlier file is never overwritten. A file that cannot be
+        moved stays where it is and is skipped by this instance.
+        """
+        folder = self._spool / _SPOOL_REJECTED
+        try:
+            _ensure_private_directory(folder)
+            os.rename(self._spool / name, folder / f"{name}.{secrets.token_hex(8)}")
+        except FileNotFoundError:
+            pass  # already moved by another process
+        except OSError:
+            self._spool_stuck.add(name)
+
+    def drain_refusal_spool(self, *, max_rounds: int = SPOOL_DRAIN_ROUNDS) -> SpoolReport:
+        """Drain in repeated bounded transactions until no importable record is left.
+
+        For the operator, with other writers stopped. Every file is tried again, including
+        ones this instance had skipped. Stops after ``max_rounds`` transactions at the
+        latest. A spool that cannot be listed raises ``OSError`` rather than reporting
+        nothing left, and a held write lock raises ``controller.busy``.
+        """
+        if isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or max_rounds < 1:
+            raise ValueError("max_rounds must be a positive integer")
+        with self._lock:
+            self._spool_deferred.clear()
+            self._spool_stuck.clear()
+        for _ in range(max_rounds):
+            before = _list_names(self._spool, _is_spool_record)
+            if not before:
+                break
+            with self._tx():
+                pass  # opening the transaction drains one bounded batch
+            after = _list_names(self._spool, _is_spool_record)
+            with self._lock:
+                untried = set(after) - set(self._spool_deferred) - self._spool_stuck
+            if len(after) >= len(before) and not untried:
+                break
+        return SpoolReport(
+            remaining=len(_list_names(self._spool, _is_spool_record)),
+            rejected=len(_list_names(self._spool / _SPOOL_REJECTED, lambda name: True)),
+        )
+
+
+def _ensure_private_directory(path: Path) -> None:
+    """Create a private directory once; refuse links and widened permissions."""
+    try:
+        os.mkdir(path, 0o700)
+        _fsync_directory(path.parent)
+    except FileExistsError:
+        pass
+    status = os.lstat(path)
+    if not stat.S_ISDIR(status.st_mode):
+        raise NotADirectoryError(f"{path.name} is not a directory")
+    if os.name == "posix" and (stat.S_IMODE(status.st_mode) & 0o077 or status.st_uid != os.geteuid()):
+        raise PermissionError(f"{path.name} is not private to the controller")
+
+
+def _is_spool_record(name: str) -> bool:
+    """Return whether a file name is one the drain reads."""
+    return name.startswith("event-") and name.endswith(".json")
+
+
+def _list_names(directory: Path, wanted: Callable[[str], bool]) -> list[str]:
+    """Return the wanted names in ``directory``: none if absent, ``OSError`` if unlistable."""
+    try:
+        with os.scandir(directory) as entries:
+            return [entry.name for entry in entries if wanted(entry.name)]
+    except FileNotFoundError:
+        return []
 
 
 def _fsync_directory(path: Path) -> None:
@@ -822,12 +936,13 @@ def _fsync_directory(path: Path) -> None:
 def _read_spooled_refusal(path: Path, store_id: str) -> tuple[str, str, str, str, str, int] | None:
     """Return a spooled refusal as an audit row, or ``None`` if malformed or another store's.
 
-    Never raises for file content: ``None`` leaves the file in place for review and must not
-    block a write or a reopen. ``occurred_at`` is capped at SQLite's signed 64-bit maximum
+    Never raises for file content: ``None`` means the file is bad and is set aside for review.
+    ``OSError`` means it could not be read just now (or is gone) and says nothing about the
+    content. ``occurred_at`` is capped at SQLite's signed 64-bit maximum
     so the later insert cannot overflow.
     """
+    status = os.lstat(path)
     try:
-        status = os.lstat(path)
         if not stat.S_ISREG(status.st_mode) or status.st_size > _SPOOL_MAX_BYTES:
             return None
         with path.open("rb") as handle:
@@ -835,7 +950,7 @@ def _read_spooled_refusal(path: Path, store_id: str) -> tuple[str, str, str, str
         if len(data) > _SPOOL_MAX_BYTES:
             return None
         record = json.loads(data.decode("utf-8"))
-    except (OSError, ValueError, RecursionError):
+    except (ValueError, RecursionError):
         # RecursionError is not a ValueError: deeply nested JSON must not block writes
         return None
     if not isinstance(record, dict) or set(record) != _SPOOL_KEYS:
@@ -890,6 +1005,8 @@ __all__ = [
     "MAX_SWEEP_LIMIT",
     "POLICY_VERSION",
     "RecoveryReceipt",
+    "SPOOL_DRAIN_LIMIT",
+    "SpoolReport",
     "TaskView",
     "from_micros",
     "to_micros",
