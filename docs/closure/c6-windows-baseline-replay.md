@@ -337,3 +337,85 @@ equals the user, and the unsupplied foreign-owner fixture.
 Evidence `SHA256SUMS` SHA-256 digests, each list verified file by file:
 `0a523745be18439b9d49601e70b06f32d789f5a927a05a583b4ca1a7d2b6ca00` (Tier 1, Tier 2, control A) and
 `968aac14d608ab7f4b1bf2736c2ae67099559159e84febb1f6f8da9432878e13` (control B, with its own Tier 2 check).
+
+## 8. 2026-12-23/24 service-account run (evidence, not qualification)
+
+The cell set ran on native Windows from 2026-12-23 23:45 to 2026-12-24 00:00
+(UTC) as the dedicated service account: a batch logon started by a scheduled
+task, with a non-administrator token at medium integrity and normal process
+priority. The operator approved the inputs on 2026-12-24, with Control B
+added, and started the run. Serving stayed off. This records results; it
+qualifies nothing and is not a qualification sign-off.
+
+Trees: Oramasys `f53bd7ae5ce52b59f7500295f7713b1a145fa5e2` and Phylax
+`2c11d15820532f43e588a732f7b2b6509551a1f2`, fresh clean clones. Runtime: CPython
+3.13.14, SQLite 3.53.1. Harness SHA-256 as checked out (CRLF):
+`df6e8f6b9e5fc8146ea7a748769877682bf9e58bc0a561a415c223c97fe89b48`.
+
+### Tier 3 results
+
+| Cell | Ended `sent` | First-try unavailable | Scheduled p95 | Send p95 | Scheduled p99 |
+| --- | --- | --- | --- | --- | --- |
+| Control A | 2,400 of 2,400 | 1 | 157.18 ms | 155.44 ms | 180.57 ms |
+| Control B | 300 of 300 | 0 | 11.75 ms | 9.81 ms | 37.01 ms |
+| Candidate 1 | 2,400 of 2,400 | 3 | 156.69 ms | 154.21 ms | 180.19 ms |
+| Candidate 2 | 2,400 of 2,400 | 2 | 161.36 ms | 158.68 ms | 189.39 ms |
+| Candidate 3 | 2,400 of 2,400 | 2 | 155.26 ms | 152.55 ms | 187.55 ms |
+
+- **Budget.** Control A and all three candidates miss the 150 ms p95 target for
+  both measures and stay inside the 200 ms inclusive ceiling. Control B meets
+  the target. Every scheduled p99 is under 250 ms. The checker returned rc 0,
+  `within_budget` true and `qualifies_run` false for every cell.
+- **Final errors.** None in any cell. The upper 95% bound is 0.125% for each
+  2,400-send cell and 0.994% for Control B, assuming independent trials.
+- **First-try failures.** All eight were `SQLITE_BUSY` lookups that failed
+  closed and recovered on retry. All refreshes succeeded.
+- **November final errors.** The November 15 control A recorded 4 final errors
+  in 2,400 sends. This run is the re-measurement section 6 asked for: 0 of
+  2,400. One sample does not explain the November figure. The 0.125% upper bound
+  is still above the 0.1% final-error line.
+
+### Other cells
+
+- **Tier 1** ran three times, rc 0 each.
+- **Tier 2 import check** returned rc 0 with all five imports `ok`. It is a new
+  baseline with its own argv, not a replay of the November cell.
+- **`tests/windows`** gave 44 passed and 3 skipped: the token lacks
+  `SeRestorePrivilege`, the token's default owner already equals the user, and
+  the foreign-owner fixture was not supplied.
+
+### Digests
+
+The recorded and recomputed argv digests agree for all nine cells. The receipt
+digest also agrees for the five Tier 3 cells.
+
+| Cell | `argv_sha256` |
+| --- | --- |
+| `tier1-run1` | `369d3b956ee6e11e385985f4fbc66574a7a1e1c289f57642952d0505cf0f644c` |
+| `tier1-run2` | `4f4c667e15ce565fdd518b0b545ec21f8fc1056dc1f8a1b5f977e88f6403dae8` |
+| `tier1-run3` | `f1c476e4bbbc799d543cdbfba58c35caf334e2919ab4a2d9ecf64ce67933f826` |
+| `tier2-import-check` | `5aefa446bd2dde25bfc5aee64ac5fc4b7824f86ca2991b43357775e27e95f0c8` |
+| `controlA` | `94cfd968a7c1a4c0401239837633e738d777770ee1bc36b7227c15e0543bcf9a` |
+| `controlB` | `19e1c5dc3c61804fcbc76eea6ec3f556e488e8d55e18f712233f030bf7cc4991` |
+| `candidate1` | `a6616c76b1382bf8b6b20702f67f19c6112e35bdae69b1096c13ddf8e1a3f6ea` |
+| `candidate2` | `e984157b741f79feca5cc5df3ebd6d8f51f0da43db280c50a9a10441e97a1bef` |
+| `candidate3` | `150e6333aa874389032ae3b333be582c640cc90440cdbc21fa8a544feca693ae` |
+| Private manifest | SHA-256 `225a25e4250ee47a72a47ee135541cd3edfcf5a5028072f5c66a6b7de7017910` |
+| Evidence `SHA256SUMS` | SHA-256 `bd57e382da5326395260180a71c02ff915d2080acede25388a69f49dcde35852`, all 113 files verified |
+
+### Earlier attempts on the same day
+
+1. The first stopped before the task ran. No cell was launched.
+2. The second completed Tier 1 (rc 0, three times). Tier 2 and all five Tier 3
+   cells returned rc 1 before measuring, because the account could not read
+   the environment's crypto extension, and `tests/windows` did not run. Those
+   cells are `unknown`. The attempt is kept unchanged; its `SHA256SUMS`
+   SHA-256 is `99968d05a43866c34f3eea9cd6775bf8d947e242abfc3610e54d4da926f6a179`.
+
+The successful run used a byte copy of the same Python environment in its own
+source folder. The version, SQLite and launcher hash match the approved input.
+
+### What remains open
+
+- The operator's disposition of the p95 values between target and ceiling.
+- Real-host qualification, independent review, promotion and serving authorization.
