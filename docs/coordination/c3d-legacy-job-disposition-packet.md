@@ -282,7 +282,10 @@ partial copy using fresh no-clobber names before retrying.
     source.close()
     ```
 
-    If it fails, do not use any file it left; choose a new name. Confirm the
+    If it fails, do not use any file it left; choose a new name. If the
+    read-only open itself fails, as it can when the sidecars are not readable,
+    this backup cannot work either: stop, record the error and escalate. Do not
+    loosen the mode or the permissions. After a successful run, confirm the
     backup has no WAL or SHM and hash it before anything opens it, then run
     section 4 on a disposable private copy (as in section 5.2 step 3). That
     hash and report are the evidence. They describe the store as of the
