@@ -288,7 +288,7 @@ empty only when it then prints `remaining=0`, `rejected=0` and
 section 4 report again (the drain adds audit rows), use that as the pre-change
 report, and take the backup.
 
-**Restoring room in a full spool** (**OPERATOR-RUN**). The spool holds at most
+**Restoring room in a full spool** (**OPERATOR-RUN**). The spool holds about
 10,000 entries, and files in `rejected` count. At the limit every refusal that
 needs the spool returns `controller.busy`. The command above makes room by
 importing good records, but it never empties `rejected`. If files accumulate
