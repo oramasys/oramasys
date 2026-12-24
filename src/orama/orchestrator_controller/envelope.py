@@ -247,16 +247,22 @@ class ClaimRequest:
         A header without a validator fails closed with ``header.missing_validator``.
         Nothing is looked up here.
         """
-        if header is not None and header_validator is None:
-            raise ClaimRefused("header.missing_validator")
         parsed = cls._parse_checked(body)
-        if header is None:
-            return parsed
-        assert header_validator is not None
+        return parsed if header is None else parsed.with_header(header, header_validator)
+
+    def with_header(
+        self, header: Mapping[str, object], header_validator: HeaderValidator | None
+    ) -> ClaimRequest:
+        """Return this request with the validated header attached as evidence (IC-29).
+
+        Separate from body parsing so the service can verify the transport in between.
+        """
+        if header_validator is None:
+            raise ClaimRefused("header.missing_validator")
         if not isinstance(header, Mapping):
             raise ClaimRefused("header.invalid")
-        validated = cls._validate_header(header, header_validator, parsed.task_id, parsed.principal)
-        return replace(parsed, claim_header=validated)
+        validated = self._validate_header(header, header_validator, self.task_id, self.principal)
+        return replace(self, claim_header=validated)
 
     @classmethod
     def _parse_checked(cls, body: Mapping[str, object]) -> ClaimRequest:

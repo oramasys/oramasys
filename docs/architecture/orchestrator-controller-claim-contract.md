@@ -175,13 +175,14 @@ worker may start.
 
 Every request passes, in this order, before any task or idempotency row is read:
 
-1. envelope validation and task/principal projection equality (IC-28), plus the
-   optional Doc 69 header through the injected `HeaderValidator` (IC-29) → `400`;
+1. envelope validation and task/principal projection equality (IC-28) → `400`;
 2. Telos transport attestation via `TransportVerifier` → `401`;
-3. round projection through the injected `RoundResolver` (IC-28) → `400`;
-4. Phylax capability via `CapabilityVerifier`, then the controller re-checks the
+3. the optional Doc 69 header through the injected `HeaderValidator` (IC-29), so an
+   unverified caller cannot drive the validator → `400`;
+4. round projection through the injected `RoundResolver` (IC-28) → `400`;
+5. Phylax capability via `CapabilityVerifier`, then the controller re-checks the
    decision's principal, operation, task scope, audience and expiry → `401`/`403`;
-5. the store transaction (idempotency, task, lease, version) → `404`/`409` or a receipt.
+6. the store transaction (idempotency, task, lease, version) → `404`/`409` or a receipt.
 
 Default ports deny everything. A port that raises is treated as a denial.
 
@@ -257,7 +258,7 @@ IC-24 names 400/401/403/409. `404 task.unknown` and `503 controller.busy` are
 additions recorded here: both are determinate refusals that change no state.
 No path returns a generic success for an indeterminate outcome.
 
-Refusals at stages 2–4 are audited with the opaque principal (or `unknown`), the
+Refusals at stages 2–5 are audited with the opaque principal (or `unknown`), the
 operation and the code; proof material and lease tokens never enter the audit
 row (IC-25).
 

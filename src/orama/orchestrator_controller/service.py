@@ -82,17 +82,18 @@ class ControllerService:
     ) -> ClaimReceipt:
         """Admit and apply one request, returning its receipt or raising ``ClaimRefused``.
 
-        An optional header is validated by the injected callable before transport,
-        capability or state lookup; a header without a validator, or an invalid header,
-        refuses ``400`` before the capability port. Omitting both preserves the
+        An optional header is validated by the injected callable after transport
+        verification, so an unverified caller cannot drive the validator, and before the
+        round, capability or state lookup. A header without a validator, or an invalid
+        header, refuses ``400`` before the capability port. Omitting both preserves the
         Doc 68-only behavior.
         """
         operation, principal_hint = _hints(body)
         try:
-            request = ClaimRequest.from_mapping(
-                body, header=header, header_validator=header_validator
-            )
+            request = ClaimRequest.from_mapping(body)
             self._check_transport(transport)
+            if header is not None:
+                request = request.with_header(header, header_validator)
             self._check_round_projection(request)
             admission = self._check_capability(request)
             return self._store.apply_admitted(request, admission)

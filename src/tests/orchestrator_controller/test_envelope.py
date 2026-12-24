@@ -277,6 +277,31 @@ def test_digest_excludes_the_header() -> None:
     assert first.request_digest() == request().request_digest()
 
 
+@pytest.mark.parametrize("with_validator", [True, False])
+def test_header_is_not_examined_for_an_unverified_transport(
+    tmp_path: Path, with_validator: bool,
+) -> None:
+    """IC-29: a caller without a verified transport gets 401 and never reaches the validator."""
+    store = open_store(tmp_path)
+    declare(store)
+    service = ControllerService(
+        store, audience=AUDIENCE, clock=FakeClock(), transport_verifier=TransportDouble(),
+    )
+    calls: list[object] = []
+
+    def validator(header: Mapping[str, object], *, task_id: str, principal_id: str) -> Mapping[str, object]:
+        """Record the call, then refuse, as an oracle would."""
+        calls.append(header)
+        raise ValueError("not a validated header")
+
+    with pytest.raises(ClaimRefused) as caught:
+        service.submit(raw(), transport=None, header={"envelope_kind": "claim"},
+                       header_validator=validator if with_validator else None)
+    assert (caught.value.code, caught.value.status) == ("transport.unverified", 401)
+    assert calls == []
+    store.close()
+
+
 def test_invalid_header_refused_before_capability_or_state(tmp_path: Path) -> None:
     """IC-29: an invalid header refuses 400 before the capability port or any state change."""
     store = open_store(tmp_path)
