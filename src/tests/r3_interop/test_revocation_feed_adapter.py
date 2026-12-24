@@ -1326,8 +1326,7 @@ def test_same_cache_adapters_never_contend_inside_one_process(
 
     monkeypatch.setattr(MODULE.sqlite3, "connect", connect)
     # Overlap is the subject here, not the limit; slow disks must not turn it into a timeout.
-    # ``raising=False`` lets an adapter without a queue reach the overlap assertion.
-    monkeypatch.setattr(MODULE, "CACHE_LOCK_WAIT_SECONDS", 30, raising=False)
+    monkeypatch.setattr(MODULE, "CACHE_LOCK_WAIT_SECONDS", 30)
     answers, _ = lookups_together([first, second] * 4)
     assert answers == [False] * 8
     assert most == [1]
@@ -1397,7 +1396,7 @@ def test_whole_lookup_waits_at_most_one_limit(
             """Refresh while event ingestion pauses."""
             return slow.refresh(*snapshot)
     # A long limit keeps scheduling noise small next to one extra wait.
-    monkeypatch.setattr(MODULE, "CACHE_LOCK_WAIT_SECONDS", 1.0, raising=False)
+    monkeypatch.setattr(MODULE, "CACHE_LOCK_WAIT_SECONDS", 1.0)
     errors: list[BaseException] = []
     limits: dict[int, list[float]] = {}
     turn = reader._gate.turn
