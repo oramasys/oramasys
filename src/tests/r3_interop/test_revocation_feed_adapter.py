@@ -1386,11 +1386,16 @@ def test_whole_lookup_waits_at_most_one_limit(
     slow.refresh(*snapshot)
     reader.refresh(*snapshot)
     if holder == "lookup":
-        work: Callable[[], Any] = lambda: slow.revoked("safe", ISSUER)
+        def work() -> Any:
+            """Look up through the adapter whose approval callback pauses."""
+            return slow.revoked("safe", ISSUER)
     else:
         original = store.ingest_events
         monkeypatch.setattr(store, "ingest_events", lambda *a: (pause(), original(*a)))
-        work = lambda: slow.refresh(*snapshot)
+
+        def work() -> Any:
+            """Refresh while event ingestion pauses."""
+            return slow.refresh(*snapshot)
     # A long limit keeps scheduling noise small next to one extra wait.
     monkeypatch.setattr(MODULE, "CACHE_LOCK_WAIT_SECONDS", 1.0, raising=False)
     errors: list[BaseException] = []
