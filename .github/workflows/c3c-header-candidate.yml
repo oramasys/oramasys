@@ -2,10 +2,10 @@ name: C3c header candidate
 
 # Runs the whole orchestrator-controller suite with a Doc 69 claim header attached to
 # every request (IC-29), validated by the candidate Core claim-header validator
-# (oramasys/perpetua-core#15, draft). The production Core pin is unchanged: the
+# (oramasys/perpetua-core#15, merged). The production Core pin is unchanged: the
 # candidate is checked out beside this repository and handed to the IC-29 runner
 # through C3C_CORE_SRC. C3C_REQUIRE_IC29 makes a missing validator a failure, never
-# a silent skip. Move CORE_HEADER_CANDIDATE to the merged Core commit once #15 lands.
+# a silent skip. CORE_HEADER_CANDIDATE is the merge commit of #15; move it on purpose.
 
 on:
   pull_request:
@@ -24,8 +24,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       C3C_REQUIRE_IC29: "1"
-      # oramasys/perpetua-core#15 head: Doc 69 claim-header validator
-      CORE_HEADER_CANDIDATE: 5b140dbd78b6bbd2b0609ff4ea16496c19bd9145
+      # oramasys/perpetua-core#15 merge commit: Doc 69 claim-header validator
+      CORE_HEADER_CANDIDATE: efdc5b6980b8a325c5ea77e5ed3b5330246f592d
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:

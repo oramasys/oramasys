@@ -161,8 +161,8 @@ on one Mac; it is not host qualification evidence.
 Native Windows, CPython 3.11, on this branch with the worker environment fix in `harness.py`:
 
 - `python -m pytest -q src/tests/orchestrator_controller`: **358 passed, 8 skipped, 0 failed**.
-- The same suite in header mode with Core `5b140db`: **358 passed, 8 skipped, 0 failed**.
-- `test_ic29.py` with `C3C_REQUIRE_IC29=1` and Core `5b140db`: **12 passed, 2 skipped**.
+- The same suite in header mode with Core `efdc5b6`: **358 passed, 8 skipped, 0 failed**.
+- `test_ic29.py` with `C3C_REQUIRE_IC29=1` and Core `efdc5b6`: **12 passed, 2 skipped**.
 - Before the fix, two subprocess worker tests failed here in header mode with either Core commit
   (`a935a63` or `2e8728b`), because the workers started without `SYSTEMROOT`.
 
@@ -175,7 +175,7 @@ Native Windows, CPython 3.11, on this branch with the worker environment fix in 
 - IC-25: operator decision 2026-12-22, the refusal audit row must survive a locked database; implemented in `657af31`.
 - IC-28: operator decision 2026-12-24, the distinct round refusal codes are accepted (see the IC-28 row).
 - IC-19: `task.source_mismatch` moved from `409` to `400` (`b8bd034`). The operator confirmed `400` on 2026-12-24.
-- IC-29 runs in CI through the `C3c header candidate` workflow, which checks out Core candidate `5b140db` (perpetua-core#15) and sets `C3C_REQUIRE_IC29=1`. Move that SHA to the merged Core commit when #15 lands; the production Core pin is unchanged.
+- IC-29 runs in CI through the `C3c header candidate` workflow, which checks out Core `efdc5b6`, the merge commit of perpetua-core#15, and sets `C3C_REQUIRE_IC29=1`; the production Core pin is unchanged.
 
 ## Routes for open invariant evidence
 
