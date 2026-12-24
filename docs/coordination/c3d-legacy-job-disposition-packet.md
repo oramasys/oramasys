@@ -377,13 +377,24 @@ the backup; they can be added from a copy the same way. Record that choice.
 Never place a spool beside a store its records do not name.
 
 **Reconciling a temporary file** (**OPERATOR-RUN**). A crash just before the
-final rename leaves `.event-<id>.tmp`, which may hold a complete record. The
-drain does not read it. With writers stopped, and only after a hash-verified
-`spool-copy` of it exists (never rename inside `spool-copy`), rename the file
-in the live spool to `event-<id>.json` (`<id>` unchanged, no overwrite) and run
-the command above. A complete record is imported once; a partial one moves to
-`rejected` and stays as evidence. This applies before a backup and to a spool
-put back after a restore.
+final rename leaves `.event-<random>.tmp`, which may hold a complete record. The
+drain does not read it. The random part is not the event id; that is inside the
+file. This applies before a backup and to a spool put back after a restore:
+
+1. Stop writers, make a hash-verified `spool-copy` of the file (never rename
+   inside `spool-copy`) and run the drain command above, so that no saved record
+   already uses the name.
+2. Print the event id saved in the file:
+
+   ```sh
+   python -I -c 'import json, re, sys; print(re.fullmatch("event-[0-9a-f]{32}", json.load(open(sys.argv[1], "rb"))["event_id"]).group())' "<temporary-file>"
+   ```
+
+3. If it prints an event id, rename the file in the live spool to
+   `<event-id>.json`, without overwriting, and run the drain command again. The
+   record is imported once; one that `audit` already holds is dropped.
+4. If it fails, the file is incomplete and cannot be imported. Archive it and
+   then remove it, as for `rejected` files under "Restoring room in a full spool".
 
 For a backup restore, verify that the sealed backup is standalone (no WAL
 or SHM) and matches its recorded SHA-256. Quiesce all processes, preserve
