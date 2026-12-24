@@ -1117,13 +1117,26 @@ def test_service_requires_an_opaque_audience(store, clock) -> None:
         ControllerService(store, audience="/controller", clock=clock)
 
 
-def test_ic25_long_action_spooled_by_earlier_code_is_still_imported(tmp_path, clock) -> None:
-    """IC-25: a record with a longer operation name than the writer now allows is not lost."""
+@pytest.mark.parametrize("length", [65, 5000, 60_000], ids=["over-name-limit", "over-writer-size", "near-read-size"])
+def test_ic25_long_action_spooled_by_earlier_code_is_still_imported(tmp_path, clock, length) -> None:
+    """IC-25: a record longer than the writer now allows, in its name or as a file, is not lost."""
     store = _contended_store(tmp_path, clock)
-    path = _spool_record(store, tmp_path, "9", action="a" * 65)
+    path = _spool_record(store, tmp_path, "9", action="a" * length)
     declare(store)
     assert not path.exists() and _rejected(tmp_path) == {}
     assert len(store._read_all("audit")) == 1
+    store.close()
+
+
+def test_ic25_record_over_the_read_limit_is_set_aside_unchanged(tmp_path, clock) -> None:
+    """IC-25: reading stays bounded; a larger file is kept and reported, never imported or deleted."""
+    store = _contended_store(tmp_path, clock)
+    path = _spool_record(store, tmp_path, "9", action="a" * 70_000)
+    content = path.read_bytes()
+    report = store.drain_refusal_spool()
+    assert (report.remaining, report.rejected, report.other) == (0, 1, 0)
+    assert [kept.read_bytes() for kept in (path.parent / "rejected").iterdir()] == [content]
+    assert store._read_all("audit") == []
     store.close()
 
 

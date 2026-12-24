@@ -62,7 +62,8 @@ _SPOOL_EVENT_ID = re.compile(r"event-[0-9a-f]{32}")
 _SPOOL_KEYS = frozenset(
     {"store_id", "event_id", "actor", "action", "outcome", "policy_version", "occurred_at"}
 )
-_SPOOL_MAX_BYTES = 4096
+_SPOOL_MAX_BYTES = 4096  # most the writer saves
+_SPOOL_READ_MAX_BYTES = 65_536  # most the reader accepts: earlier code saved larger records
 _MAX_ACTION_CHARS = 64  # a longer operation name is audited as ``unknown``
 _SQLITE_INT_MAX = 2**63 - 1
 _MICRO = timedelta(microseconds=1)
@@ -962,11 +963,11 @@ def _read_spooled_refusal(path: Path, store_id: str) -> tuple[str, str, str, str
     """
     status = os.lstat(path)
     try:
-        if not stat.S_ISREG(status.st_mode) or status.st_size > _SPOOL_MAX_BYTES:
+        if not stat.S_ISREG(status.st_mode) or status.st_size > _SPOOL_READ_MAX_BYTES:
             return None
         with path.open("rb") as handle:
-            data = handle.read(_SPOOL_MAX_BYTES + 1)  # bound the read even if the file grew
-        if len(data) > _SPOOL_MAX_BYTES:
+            data = handle.read(_SPOOL_READ_MAX_BYTES + 1)  # bound the read even if the file grew
+        if len(data) > _SPOOL_READ_MAX_BYTES:
             return None
         record = json.loads(data.decode("utf-8"))
     except (ValueError, RecursionError):

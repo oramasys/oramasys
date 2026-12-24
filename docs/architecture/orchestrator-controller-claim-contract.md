@@ -267,7 +267,9 @@ identifier of at most 64 characters is audited as `unknown`. Only a record the
 drain will accept is spooled; otherwise (for example a clock before 1970) the
 caller gets `controller.busy`. The files are chosen before the write transaction
 begins, so no directory is listed under the write lock. Each write transaction
-reads at most 32 spooled files and moves their records into `audit`. A file with bad
+reads at most 32 spooled files and moves their records into `audit`. The writer
+saves at most 4 KiB per file; the reader accepts up to 64 KiB, because earlier code
+on this branch could save longer records. A file over that limit, one with bad
 content, or one naming another store, is moved into the spool's `rejected`
 subfolder under its name plus a random suffix; nothing there is deleted or
 overwritten. A file that cannot be read just now stays and is retried.
