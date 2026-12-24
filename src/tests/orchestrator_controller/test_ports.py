@@ -1297,6 +1297,8 @@ def test_ic25_unsafe_rejected_folder_is_not_used(tmp_path, clock) -> None:
     with _widened(folder):
         declare(store)
         assert bad.exists() and list(folder.iterdir()) == []
+        with pytest.raises(PermissionError):
+            store.drain_refusal_spool()
     store.close()
 
 

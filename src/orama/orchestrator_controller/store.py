@@ -892,9 +892,9 @@ class ControllerStore:
 
         For the operator, with other writers stopped. Every file is tried again, including
         ones this instance had skipped. Stops after ``max_rounds`` transactions at the
-        latest. A spool that cannot be listed or is not private raises ``OSError``
-        (``PermissionError`` if not private) rather than returning a report, and a held write
-        lock raises ``controller.busy``.
+        latest. A spool that cannot be listed raises ``OSError``, and a spool or ``rejected``
+        folder that is not private raises ``PermissionError``, rather than returning a report.
+        A held write lock raises ``controller.busy``.
         """
         if isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or max_rounds < 1:
             raise ValueError("max_rounds must be a positive integer")
@@ -902,8 +902,9 @@ class ControllerStore:
             self._spool_deferred.clear()
             self._spool_stuck.clear()
         for _ in range(max_rounds):
-            with suppress(FileNotFoundError):  # an absent spool is simply empty
-                validate_private_directory(self._spool)
+            for folder in (self._spool, self._spool / _SPOOL_REJECTED):
+                with suppress(FileNotFoundError):  # an absent folder is simply empty
+                    validate_private_directory(folder)
             before = _list_names(self._spool, _is_spool_record)
             if not before:
                 break
