@@ -64,7 +64,6 @@ _SPOOL_REJECTED = "rejected"  # subfolder for bad or foreign files; nothing in i
 SPOOL_MAX_ENTRIES = 10_000  # with this many here and in ``rejected`` together, nothing more is spooled
 SPOOL_DRAIN_LIMIT = 32  # most spooled files one write transaction reads
 SPOOL_DRAIN_ROUNDS = 10_000  # default transaction bound of ``drain_refusal_spool``
-REVIEW_LOOKAHEAD = 1_000  # most lost reviews that recovery after a restore can step over
 _SPOOL_EVENT_ID = re.compile(r"event-[0-9a-f]{32}")
 _SPOOL_KEYS = frozenset(
     {"store_id", "event_id", "actor", "action", "outcome", "policy_version", "occurred_at"}
@@ -306,8 +305,10 @@ class ControllerStore:
 
     @contextmanager
     def _tx(self, first: str | None = None) -> Iterator[sqlite3.Connection]:
-        """Run one ``BEGIN IMMEDIATE`` transaction; a lock timeout refuses ``controller.busy``.
+        """Run one ``BEGIN IMMEDIATE`` transaction; refuse ``controller.busy`` if it has no room.
 
+        That is a lock timeout or a full disk: nothing was written and a later try can succeed.
+        Any other SQLite error is raised as it is, because a failed commit may be uncertain.
         Spooled files are chosen before ``BEGIN`` so no directory is listed under the write lock.
         ``first`` names one spool file to import ahead of the backlog.
         """
@@ -315,21 +316,13 @@ class ControllerStore:
             names = self._next_spool_names(first)
             try:
                 self._db.execute("BEGIN IMMEDIATE")
-            except sqlite3.OperationalError as error:
-                if "locked" in str(error) or "busy" in str(error):
-                    raise ClaimRefused("controller.busy") from error
-                raise
-            try:
                 drained = self._drain_refusal_spool(self._db, names)
                 yield self._db
-            except BaseException:
-                self._db.execute("ROLLBACK")
-                raise
-            try:
                 self._db.execute("COMMIT")
-            except sqlite3.OperationalError as error:
-                self._db.execute("ROLLBACK")
-                if "locked" in str(error) or "busy" in str(error):
+            except BaseException as error:
+                with suppress(sqlite3.Error):  # SQLite itself already rolls back on a full disk
+                    self._db.execute("ROLLBACK")
+                if isinstance(error, sqlite3.OperationalError) and _is_retryable(error):
                     raise ClaimRefused("controller.busy") from error
                 raise
             for path in drained:
@@ -725,9 +718,10 @@ class ControllerStore:
         lineage: dict[str, str | bool] | None,
         policy_version: str,
         event: dict[str, Any] | None,
+        event_id: str | None = None,
     ) -> None:
         """Write the audit row and, when ``event`` is given, its redacted outbox row."""
-        event_id = f"event-{secrets.token_hex(16)}"
+        event_id = event_id or f"event-{secrets.token_hex(16)}"
         db.execute(
             "INSERT INTO audit (event_id, actor, action, outcome, lineage, policy_version, occurred_at)"
             " VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -785,7 +779,8 @@ class ControllerStore:
 
         ``principal_hint`` is stored only when it is a valid opaque identifier; otherwise the
         actor is recorded as ``unknown``. So is an ``operation`` that is not an identifier of
-        at most 64 characters. When the write lock cannot be obtained, the record is
+        at most 64 characters. When the record cannot be written, for example because the
+        write lock is held, the disk is full or the store is closed, it is
         spooled durably next to the store and enters ``audit`` in a later write transaction
         (each takes at most ``SPOOL_DRAIN_LIMIT`` files), so the refusal keeps its own code and
         its audit row is never dropped. If the record can be neither written nor spooled, the
@@ -810,7 +805,7 @@ class ControllerStore:
                 now = self._now(db)
                 self._record(db, now, actor=actor, action=action, outcome=f"refused:{code}",
                              lineage=None, policy_version=POLICY_VERSION, event=None)
-        except ClaimRefused:
+        except (ClaimRefused, sqlite3.Error, ValueError):  # ValueError: an unusable clock
             self._spool_refusal(f"event-{secrets.token_hex(16)}", actor=actor, action=action,
                                 outcome=f"refused:{code}")
 
@@ -822,7 +817,7 @@ class ControllerStore:
         The record goes to the spool first, under an event id that is fixed until the next
         review, and is then imported like any other. One thread per process decides at a time.
         Processes that decide at the same moment can each save the file once, but the event id
-        is unique in ``audit``, so one row remains and the other copies are dropped. Repeats
+        is unique in ``audit``, so one row remains and the others move to ``rejected``. Repeats
         use their own read connection and wait for no writer. If the record cannot be saved,
         the caller gets ``controller.busy``.
         """
@@ -833,8 +828,8 @@ class ControllerStore:
                 self._unverified_suppressed = (event_id, self._repeats(event_id) + 1)
                 return
             self._spool_refusal(event_id, actor=actor, action=action, outcome=outcome)
-        with suppress(ClaimRefused), self._tx(name):
-            pass  # imports the record now if the lock is free, otherwise a later write does
+        with suppress(ClaimRefused, sqlite3.Error), self._tx(name):
+            pass  # imports the record now if that is possible, otherwise a later write does
 
     def _repeats(self, event_id: str) -> int:
         """Return the repeats counted for ``event_id``. The caller holds ``_UNVERIFIED_GATE``."""
@@ -845,7 +840,7 @@ class ControllerStore:
         """Return the current shared event id. The caller holds ``_UNVERIFIED_GATE``."""
         try:
             return self._unverified_event_id(self._reader)
-        except sqlite3.OperationalError as error:
+        except sqlite3.Error as error:  # also a store that is closed
             raise ClaimRefused("controller.busy") from error
 
     def _unverified_is_recorded(self, event_id: str) -> bool:
@@ -885,29 +880,29 @@ class ControllerStore:
             return self._reader.execute(
                 "SELECT event_id, actor, action, outcome, occurred_at FROM audit WHERE event_id = ?",
                 (event_id,)).fetchone()
-        except sqlite3.OperationalError as error:
+        except sqlite3.Error as error:
             raise ClaimRefused("controller.busy") from error
 
     def _unverified_event_id(self, db: sqlite3.Connection) -> str:
-        """Return the event id that all unverified refusals share until the next review."""
-        return self._shared_event_id(_unverified_reviews(db))
+        """Return the event id that all unverified refusals share until the next review.
 
-    def _shared_event_id(self, reviews: int) -> str:
-        """Return the shared event id for one value of the review counter."""
-        return f"event-{sha256_hex(f'unverified:{self._store_id}:{reviews}')[:32]}"
-
-    def _recorded_review(self, db: sqlite3.Connection, start: int, spooled: set[str]) -> int:
-        """Return the first counter from ``start`` whose shared record exists, else ``start``.
-
-        Only a restored backup has records ahead of its counter: ones saved after reviews that
-        the backup does not hold. ``spooled`` are the spool's file names, so that a record not
-        yet imported is not stepped over.
+        It is a shared record in ``audit`` that has no review row, or else the next unused id.
+        Only a store restored from a backup can hold several without a review; the newest
+        comes first. This follows from ``audit`` alone, so the order of imports cannot hide a
+        record or undo a review. While a record waits, this is one or two index lookups.
         """
-        for reviews in range(start, start + REVIEW_LOOKAHEAD + 1):
-            event_id = self._shared_event_id(reviews)
-            if f"{event_id}.json" in spooled or _is_audited(db, event_id):
-                return reviews
-        return start
+        prefix = _shared_prefix(self._store_id)
+        numbered = (prefix + "0" * 16, prefix + "f" * 16)
+        row = db.execute(
+            "SELECT event_id FROM audit AS record WHERE event_id BETWEEN ? AND ? AND NOT EXISTS"
+            " (SELECT 1 FROM audit WHERE event_id = ? || substr(record.event_id, -16))"
+            " ORDER BY event_id DESC LIMIT 1",
+            (*numbered, _shared_prefix(self._store_id, "reviewed"))).fetchone()
+        if row is not None:
+            return str(row[0])
+        (last,) = db.execute(
+            "SELECT MAX(event_id) FROM audit WHERE event_id BETWEEN ? AND ?", numbered).fetchone()
+        return f"{prefix}{0 if last is None else int(last[-16:], 16) + 1:016x}"
 
     def unverified_refusals(self) -> UnverifiedRefusals:
         """Return the record waiting for a review, if any, and how many repeats were not written.
@@ -936,23 +931,20 @@ class ControllerStore:
 
         Returns ``False``, recording no review, unless ``event_id`` is the shared record that is
         in ``audit`` now, so an operator approves exactly what ``unverified_refusals`` showed.
-        The review is itself audited. After a restore, a recovered later record waits next.
+        The review is itself audited, with the reviewed event id in its outcome. Its own event
+        id has the same number, which marks the record as reviewed and is unique in ``audit``.
         """
         reviewer = validate_opaque_id(reviewer_id, "reviewer")
         with _UNVERIFIED_GATE:
             if event_id != self._waiting_event_id() or self._audited_unverified(event_id) is None:
                 return False
-        spooled: set[str] = set()
-        with suppress(OSError):  # a spool that cannot be listed does not stop a review
-            spooled.update(_list_names(self._spool, _is_spool_record))
         with self._tx() as db:
             if self._unverified_event_id(db) != event_id:
                 return False  # another process reviewed it since the check above
-            _set_unverified_reviews(
-                db, self._recorded_review(db, _unverified_reviews(db) + 1, spooled))
             self._record(db, self._now(db), actor=reviewer, action="review",
-                         outcome="reviewed:unverified-refusals", lineage=None,
-                         policy_version=POLICY_VERSION, event=None)
+                         outcome=f"reviewed:{event_id}", lineage=None,
+                         policy_version=POLICY_VERSION, event=None,
+                         event_id=_shared_prefix(self._store_id, "reviewed") + event_id[-16:])
         return True
 
     # --- IC-25 refusal audit spool ---------------------------------------------------------
@@ -962,7 +954,8 @@ class ControllerStore:
 
         The temporary file has a random name, so one left by a crash never blocks a later save
         under the same event id. Its record holds the event id it must be renamed to. If the save
-        fails without a crash the file is removed, so retries cannot fill the spool.
+        fails without a crash the file is removed, so retries cannot fill the spool. Only the
+        shared unverified record stays when its folder cannot be flushed: retries reuse its name.
         """
         try:
             occurred = to_micros(self._clock())
@@ -995,7 +988,13 @@ class ControllerStore:
                 with suppress(OSError):
                     temporary.unlink()  # the caller gets controller.busy, not the refusal
                 raise
-            _fsync_directory(self._spool)
+            try:
+                _fsync_directory(self._spool)
+            except OSError:
+                if not event_id.startswith(_shared_prefix(self._store_id)):
+                    with suppress(OSError):
+                        (self._spool / f"{event_id}.json").unlink()
+                raise
         except OSError as error:
             raise ClaimRefused("controller.busy") from error
 
@@ -1021,7 +1020,8 @@ class ControllerStore:
         """Insert the records of the chosen spool files ``names`` into ``audit``.
 
         Returns the files to delete after the commit. A bad or foreign file is set aside;
-        one that cannot be read just now stays for a later transaction. A filesystem error
+        so is one that differs from the audited record with its event id. One that cannot be
+        read just now stays for a later transaction. A filesystem error
         never fails or blocks the caller's transaction.
         """
         owner = db.execute("SELECT value FROM controller_meta WHERE key = 'store_id'").fetchone()
@@ -1041,11 +1041,16 @@ class ControllerStore:
             if row is None:
                 self._set_aside(name)
                 continue
-            db.execute(
+            inserted = db.execute(
                 "INSERT OR IGNORE INTO audit (event_id, actor, action, outcome, lineage,"
                 " policy_version, occurred_at) VALUES (?, ?, ?, ?, NULL, ?, ?)",
                 row,
-            )
+            ).rowcount
+            if not inserted and row != db.execute(
+                    "SELECT event_id, actor, action, outcome, policy_version, occurred_at"
+                    " FROM audit WHERE event_id = ?", (row[0],)).fetchone():
+                self._set_aside(name)  # another record holds this id; never drop this one silently
+                continue
             drained.append(path)
         return drained
 
@@ -1091,6 +1096,9 @@ class ControllerStore:
         try:
             _ensure_private_directory(folder)
             os.rename(self._spool / name, folder / f"{name}.{secrets.token_hex(8)}")
+            with suppress(OSError):  # moved already; ``drain_refusal_spool`` flushes again
+                _fsync_directory(folder)  # the new name first, so a crash cannot lose both
+                _fsync_directory(self._spool)
         except FileNotFoundError:
             pass  # already moved by another process
         except OSError:
@@ -1101,10 +1109,9 @@ class ControllerStore:
 
         For the operator, with other writers stopped. Every file is tried again, including
         ones this instance had skipped. Stops after ``max_rounds`` transactions at the
-        latest. A spool that cannot be listed raises ``OSError``, and a spool or ``rejected``
+        latest. A spool that cannot be listed or flushed raises ``OSError``, and a spool or ``rejected``
         folder that is not private raises ``PermissionError``, rather than returning a report.
-        A held write lock raises ``controller.busy``. After a restore, a recovered shared record
-        of the unverified callers becomes the one that waits for a review.
+        A held write lock raises ``controller.busy``.
         """
         if isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or max_rounds < 1:
             raise ValueError("max_rounds must be a positive integer")
@@ -1125,7 +1132,9 @@ class ControllerStore:
                 untried = set(after) - set(self._spool_deferred) - self._spool_stuck
             if len(after) >= len(before) and not untried:
                 break
-        self._recover_review_counter(set(_list_names(self._spool, _is_spool_record)))
+        for folder in (self._spool / _SPOOL_REJECTED, self._spool):
+            with suppress(FileNotFoundError):
+                _fsync_directory(folder)  # files moved aside, also by earlier writes, are durable
         return SpoolReport(
             remaining=len(_list_names(self._spool, _is_spool_record)),
             rejected=len(_list_names(self._spool / _SPOOL_REJECTED, lambda name: True)),
@@ -1133,41 +1142,29 @@ class ControllerStore:
                 self._spool, lambda name: name != _SPOOL_REJECTED and not _is_spool_record(name))),
         )
 
-    def _recover_review_counter(self, spooled: set[str]) -> None:
-        """Move the review counter to the first shared record that a restored backup lacked."""
-        with self._lock:
-            reviews = _unverified_reviews(self._db)
-            if self._recorded_review(self._db, reviews, spooled) == reviews:
-                return
-        with self._tx() as db:
-            _set_unverified_reviews(
-                db, self._recorded_review(db, _unverified_reviews(db), spooled))
-
 
 def _ensure_private_directory(path: Path) -> None:
-    """Create a private directory once; refuse links, other owners and widened access."""
-    if prepare_private_directory(path):
-        _fsync_directory(path.parent)
+    """Create a private directory once; refuse links, other owners and widened access.
+
+    The parent is flushed every time: an earlier call may have made the folder and then failed.
+    """
+    prepare_private_directory(path)
+    _fsync_directory(path.parent)
 
 
-def _is_audited(db: sqlite3.Connection, event_id: str) -> bool:
-    """Return whether ``audit`` holds ``event_id`` (a lookup in its unique index)."""
-    return db.execute("SELECT 1 FROM audit WHERE event_id = ?", (event_id,)).fetchone() is not None
+def _is_retryable(error: sqlite3.OperationalError) -> bool:
+    """Return whether SQLite wrote nothing because of a lock or a full disk."""
+    return any(word in str(error) for word in ("locked", "busy", "disk is full"))
 
 
-def _unverified_reviews(db: sqlite3.Connection) -> int:
-    """Return the review counter: one step per review, more when a restore is recovered."""
-    row = db.execute("SELECT value FROM controller_meta WHERE key = 'unverified_reviews'").fetchone()
-    return 0 if row is None else int(row[0])
+def _shared_prefix(store_id: str, kind: str = "unverified") -> str:
+    """Return what the ids of this store's shared records (or, for ``reviewed``, reviews) start with.
 
-
-def _set_unverified_reviews(db: sqlite3.Connection, reviews: int) -> None:
-    """Store the review counter inside the caller's transaction."""
-    db.execute(
-        "INSERT INTO controller_meta (key, value) VALUES ('unverified_reviews', ?)"
-        " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        (str(reviews),),
-    )
+    A 16-digit hexadecimal number follows. It counts up by one per record, and a review has the
+    number of the record it reviewed. All other event ids are 128 random bits; one that looks
+    like these is as unlikely as guessing 64 bits.
+    """
+    return f"event-{sha256_hex(f'{kind}:{store_id}')[:16]}"
 
 
 def _is_action(value: object) -> bool:
