@@ -293,8 +293,10 @@ unique event id imports each one once (one already in the backup's audit table
 is ignored). First complete the restore checks below. Then, with writers
 stopped and the live spool name absent, copy (do not move) `spool-copy` to
 `<store-db>.refusal-audit-spool`, keep it private (directory 0700 and files
-0600 on POSIX, the operator-only DACL on Windows), verify the hashes and run
-the command above. Audit rows now exceed the pre-change report by the number
+0600 on POSIX, the operator-only DACL on Windows, both owned by the account
+that runs the controller), verify the hashes and run the command above. If
+the folder is not private or has another owner, the command raises
+`PermissionError` and imports nothing. Audit rows now exceed the pre-change report by the number
 imported. Files under `rejected` are not read. To retry one that names this
 store, move it up into the spool under its `event-*.json` name and run the
 command again; if it is set aside again, keep it as evidence only. A spool

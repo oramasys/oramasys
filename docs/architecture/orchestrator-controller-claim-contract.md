@@ -227,7 +227,7 @@ The monotonic stamp is in-process admission data, not a persisted or cross-proce
 | `header.invalid` | 400 | the injected validator rejected the header or returned a mutable value; Core's profile is stricter about IDs than this contract, so a dotted or credential-like ID (`job.alpha`, `token-rotation`) is refused once a header is attached |
 | `round.resolver_absent` | 400 | a round projection was supplied without a `RoundResolver` |
 | `round.not_unique` | 400 | zero or many canonical round records |
-| `round.resolution_failed` | 400 | the round resolver raised any error, including a `ClaimRefused` carrying another stage's code, or returned a value that is not a record sequence |
+| `round.resolution_failed` | 400 | the round resolver raised any error, including a `ClaimRefused` carrying another stage's code, returned a value that is not a record sequence, or returned a record whose `round_id` is missing or cannot be read |
 | `transport.unverified` | 401 | no Telos attestation, or verification failed |
 | `capability.missing` | 401 | no proof presented |
 | `capability.invalid` | 401 | proof rejected |
