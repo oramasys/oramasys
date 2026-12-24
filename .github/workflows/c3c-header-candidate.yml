@@ -25,7 +25,7 @@ jobs:
     env:
       C3C_REQUIRE_IC29: "1"
       # oramasys/perpetua-core#15 head: Doc 69 claim-header validator
-      CORE_HEADER_CANDIDATE: a935a63ef2f0eecbd1bb223650303a12062aae06
+      CORE_HEADER_CANDIDATE: 618beaf98611783ed7ff05ac86a95665376fec9f
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
