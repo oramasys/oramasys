@@ -39,7 +39,27 @@ the private manifest, never in shared text.
    (normal). The Task Scheduler default of 7 is below normal and would distort
    the latency cells. Record the process priority with the run context.
 
-## 1. Record the execution context
+## 1. Pin temporary storage, then record the execution context
+
+The benchmark creates its SQLite databases in Python's temporary directory, not
+beside `--samples-jsonl`. Pin that directory to `<run-root>` first, or the cells
+can measure another volume. In the same session that launches the cells:
+
+```powershell
+$RunTmp = "<run-root>\tmp"
+New-Item -ItemType Directory -Path $RunTmp -ErrorAction Stop | Out-Null
+icacls.exe $RunTmp   # only the entries inherited from the private <run-root>
+$env:TMPDIR = $null  # Python reads TMPDIR before TEMP and TMP
+$env:TEMP = $RunTmp
+$env:TMP = $RunTmp
+$Seen = & "<python>" -I -c "import tempfile; print(tempfile.gettempdir())"
+if ($LASTEXITCODE -ne 0 -or $Seen -ne $RunTmp) { throw "Python uses another temporary directory. Stop." }
+"temp_class=run-root" | Out-File "<evidence-out>\context-temp.txt" -Encoding utf8
+```
+
+Python falls back to another directory without an error when it cannot write to
+the one selected, so do not skip the comparison. The launcher in section 2
+records the names of these variables, not their values.
 
 ```powershell
 $env:ORAMA_GRANT_SERVING = $null
@@ -64,7 +84,8 @@ record = {"schema": "c6-argv-v1", "cell_id": cell, "orig_argv": argv,
           "argv_sha256": hashlib.sha256(canon).hexdigest(),
           "script_sha256": {str(i): hashlib.sha256(open(a, "rb").read()).hexdigest()
                             for i, a in enumerate(argv) if a.endswith(".py") and os.path.isfile(a)},
-          "env_delta": {"unset": ["ORAMA_GRANT_SERVING"], "set": ["PYTHONPATH"]},
+          "env_delta": {"unset": ["ORAMA_GRANT_SERVING", "TMPDIR"],
+                        "set": ["PYTHONPATH", "TEMP", "TMP"]},
           "cwd_class": "oramasys-clone",
           "launched_utc": datetime.datetime.now(datetime.timezone.utc).isoformat()}
 with open(os.path.join(out_dir, cell + ".argv.json"), "x", encoding="utf-8") as f:

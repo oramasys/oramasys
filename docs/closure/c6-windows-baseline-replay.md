@@ -415,6 +415,14 @@ digest also agrees for the five Tier 3 cells.
 The successful run used a byte copy of the same Python environment in its own
 source folder. The version, SQLite and launcher hash match the approved input.
 
+### Storage location was not recorded
+
+The benchmark creates its databases in the account's default temporary directory.
+This run neither pinned nor recorded that directory, so its evidence does not show
+that the Tier 3 databases were on the approved volume. Tier 1 used an explicit
+directory inside the run root. The command card now pins and checks the temporary
+directory before any cell, and the next run must do so.
+
 ### Operator disposition, 2026-12-24
 
 The operator accepted the 152-161 ms p95 results of this run as within the
