@@ -110,27 +110,78 @@ def test_cli_distinguishes_a_git_error_from_a_refusal(tmp_path: Path) -> None:
     assert guard.main(["x", "only-one-arg"]) == 2
 
 
-def test_cli_refuses_divergent_consumer_and_harness_histories(
+def _rewritten(repo: Path, consumer: str, changed: str | None) -> str:
+    """Return a commit without history whose tree is the consumer's, plus one change to ``changed``."""
+    _git(repo, "checkout", "-q", "--orphan", "rewritten", consumer)
+    if changed is not None:
+        target = repo / changed
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("rewritten = 1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "rewritten")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize(("changed", "status", "group"), [
+    ("scripts/new_tool.py", 0, "allowed"),
+    ("src/orama/a.py", 1, "forbidden"),
+    ("pyproject.toml", 1, "forbidden"),
+    ("README.md", 1, "unclassified"),
+])
+def test_cli_judges_a_rewritten_history_by_its_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], changed: str, status: int, group: str,
+) -> None:
+    """A harness without common history passes or fails on the two trees alone."""
+    repo, consumer, _harness = _repo_with(tmp_path, "scripts/tool.py")
+    harness = _rewritten(repo, consumer, changed)
+    assert guard.main(["x", consumer, harness, "--repo", str(repo)]) == status
+    assert json.loads(capsys.readouterr().out)[group] == [changed]
+
+
+def test_cli_accepts_a_rewritten_history_with_the_same_files(tmp_path: Path) -> None:
+    """Equal trees have nothing to refuse, whatever their commits are."""
+    repo, consumer, _harness = _repo_with(tmp_path, "scripts/tool.py")
+    harness = _rewritten(repo, consumer, None)
+    assert harness != consumer
+    assert guard.main(["x", consumer, harness, "--repo", str(repo)]) == 0
+
+
+def test_cli_refuses_runtime_code_that_only_the_consumer_has(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A directional diff is sound only when the consumer is an ancestor of the harness."""
-    repo = tmp_path / "r"
-    repo.mkdir()
-    _git(repo, "init", "-q")
-    _git(repo, "config", "user.email", "t@example.invalid")
-    _git(repo, "config", "user.name", "t")
-    (repo / "scripts").mkdir()
-    (repo / "scripts" / "base.py").write_text("base = 1\n")
-    base = _commit_all(repo, "base")
-    _git(repo, "checkout", "-qb", "consumer")
-    (repo / "scripts" / "consumer.py").write_text("consumer = 1\n")
+    """On divergent histories a change made after the fork by the consumer counts too."""
+    repo, base, _harness = _repo_with(tmp_path, "scripts/tool.py")
+    _git(repo, "checkout", "-q", "-b", "consumer", base)
+    (repo / "src" / "orama" / "only_consumer.py").write_text("c = 1\n")
     consumer = _commit_all(repo, "consumer")
     _git(repo, "checkout", "-q", "-b", "harness", base)
-    (repo / "scripts" / "harness.py").write_text("harness = 1\n")
+    (repo / "scripts").mkdir()
+    (repo / "scripts" / "harness.py").write_text("h = 1\n")
     harness = _commit_all(repo, "harness")
+    assert guard.main(["x", consumer, harness, "--repo", str(repo)]) == 1
+    verdict = json.loads(capsys.readouterr().out)
+    assert verdict["forbidden"] == ["src/orama/only_consumer.py"]
+    assert verdict["allowed"] == ["scripts/harness.py"]
 
-    assert guard.main(["x", consumer, harness, "--repo", str(repo)]) == 2
-    assert "consumer is not an ancestor of harness" in capsys.readouterr().err
+
+def test_a_local_replace_ref_cannot_hide_a_runtime_change(tmp_path: Path) -> None:
+    """``git replace`` changes what other commands show; the guard reads the real commits."""
+    repo, consumer, harness = _repo_with(tmp_path, "src/orama/b.py")
+    _git(repo, "replace", harness, _rewritten(repo, consumer, "scripts/x.py"))
+    assert guard.main(["x", consumer, harness, "--repo", str(repo)]) == 1
+
+
+def test_cli_requires_commits_and_reports_their_full_ids(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A tree id is not a revision; a name is reported as the commit it stood for."""
+    repo, consumer, harness = _repo_with(tmp_path, "scripts/tool.py")
+    tree = _git(repo, "rev-parse", f"{harness}^{{tree}}")
+    assert guard.main(["x", consumer, tree, "--repo", str(repo)]) == 2
+    assert "harness is not a commit" in capsys.readouterr().err
+    assert guard.main(["x", consumer[:12], "HEAD", "--repo", str(repo)]) == 0
+    verdict = json.loads(capsys.readouterr().out)
+    assert (verdict["consumer"], verdict["harness"]) == (consumer, harness)
 
 
 @pytest.mark.parametrize("bad", ["", "-x", "--all"])
@@ -145,27 +196,19 @@ def test_cli_rejects_a_revision_that_could_be_read_as_a_git_option(
     assert "must be non-empty and must not start with '-'" in capsys.readouterr().err
 
 
-def test_cli_reports_a_shallow_checkout_instead_of_a_false_divergence(
+def test_cli_needs_both_commits_but_not_their_history(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A truncated history cannot prove ancestry, and the error must say so."""
-    source = tmp_path / "source"
-    source.mkdir()
-    _git(source, "init", "-q")
-    _git(source, "config", "user.email", "t@example.invalid")
-    _git(source, "config", "user.name", "t")
+    """In a shallow checkout a missing commit is an error; once fetched, the trees are enough."""
+    source, consumer, harness = _repo_with(tmp_path, "scripts/tool.py")
     _git(source, "config", "uploadpack.allowAnySHA1InWant", "true")
-    (source / "scripts").mkdir()
-    (source / "scripts" / "a.py").write_text("a = 1\n")
-    consumer = _commit_all(source, "consumer")
-    (source / "scripts" / "b.py").write_text("b = 1\n")
-    harness = _commit_all(source, "harness")
     clone = tmp_path / "clone"
     subprocess.run(["git", "clone", "-q", "--depth", "1", source.as_uri(), str(clone)], check=True)
-    _git(clone, "fetch", "-q", "--depth", "1", "origin", consumer)
 
     assert guard.main(["x", consumer, harness, "--repo", str(clone)]) == 2
-    assert "shallow checkout" in capsys.readouterr().err
+    assert "consumer is not a commit in this checkout" in capsys.readouterr().err
+    _git(clone, "fetch", "-q", "--depth", "1", "origin", consumer)
+    assert guard.main(["x", consumer, harness, "--repo", str(clone)]) == 0
 
 
 def _commit_all(repo: Path, message: str) -> str:
