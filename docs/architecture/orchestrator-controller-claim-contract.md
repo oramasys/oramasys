@@ -281,7 +281,8 @@ opening the store alone does not empty a large spool.
 
 The spool holds at most 10,000 entries, including temporary files left by a crash
 and the files in `rejected`. At that limit a refusal that needs the spool returns
-`controller.busy`; no audit record is deleted to make room.
+`controller.busy`; no audit record is deleted to make room. **Operator decision
+2026-12-24:** both the limit and this answer are confirmed.
 
 Known limits: files that cannot be imported (unreadable, unmovable, temporary or
 unrelated) count towards the limit and lengthen the listing made before the write

@@ -231,7 +231,8 @@ These limit the IC-25 guarantee. They do not change its status or the counts.
 - **A full spool refuses, it does not discard.** From `f1f3ab1` the spool holds at most 10,000 entries (`SPOOL_MAX_ENTRIES`), counting
   temporary files and everything in `rejected`, but not that folder itself. The controller writes at most 4 KiB per record, so its own records use about
   40 MB at most. At the limit a refusal that needs the spool returns `controller.busy`, the answer already given when a record
-  cannot be spooled, and no audit record is deleted. A drain makes room, but only the operator can clear `rejected`. The limit
+  cannot be spooled, and no audit record is deleted. Operator decision 2026-12-24: both the limit and this answer are
+  confirmed. A drain makes room, but only the operator can clear `rejected`. The limit
   is per store, and processes that check at the same moment can each go over it by one record. It limits entries, not free
   disk space: a volume that is already nearly full can still fill up.
 - **Power loss on Windows.** From `b487988` the final rename is `MoveFileExW` with write-through, so Windows is asked to finish it
