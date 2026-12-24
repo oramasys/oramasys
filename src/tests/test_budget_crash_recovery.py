@@ -4,11 +4,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import select
+import queue
 import signal
 import subprocess
 import sys
 import textwrap
+import threading
 
 import pytest
 
@@ -18,11 +19,15 @@ RUN_ID = "crash-recovery-run"
 ATTEMPT_ID = "crash-attempt"
 LEGACY_ATTEMPT_ID = "legacy-uncertain"
 RESULT_DIGEST = "result-digest"
+# SIGKILL on POSIX. Windows has no SIGKILL: os.kill() there calls TerminateProcess with this value as the
+# exit code, and 9 (unlike kill()'s fixed 1) cannot be mistaken for an ordinary interpreter failure.
+_KILL_SIGNAL = getattr(signal, "SIGKILL", 9)
+_KILLED_RETURNCODE = _KILL_SIGNAL if os.name == "nt" else -_KILL_SIGNAL
 
 CRASH_SCRIPT = textwrap.dedent(
     f"""
-    import signal
     import sys
+    import time
 
     from orama.graph.accounting_types import ChargeUnits
     from orama.graph.execution_guard import StepLedger
@@ -47,7 +52,8 @@ CRASH_SCRIPT = textwrap.dedent(
 
     def checkpoint(name):
         print(name, flush=True)
-        signal.pause()
+        while True:  # block until the parent kills us
+            time.sleep(60)
 
     ledger = StepLedger(database)
     epoch = ledger.open_lease(run_id, max_steps=limits.steps)
@@ -154,28 +160,33 @@ def _crash_at_marker(database: Path, phase: str) -> None:
         text=True,
     )
     assert process.stdout is not None
-    ready, _, _ = select.select([process.stdout], [], [], 5)
-    if not ready:
+    # A reader thread bounds the wait; select() does not accept pipes on Windows.
+    lines: queue.Queue[str] = queue.Queue()
+    stdout = process.stdout
+    threading.Thread(target=lambda: lines.put(stdout.readline()), daemon=True).start()
+    try:
+        line = lines.get(timeout=5)
+    except queue.Empty:
         if process.poll() is None:
-            os.kill(process.pid, signal.SIGKILL)
+            os.kill(process.pid, _KILL_SIGNAL)
         _, stderr = process.communicate(timeout=5)
         pytest.fail(
             f"crash worker timed out before {phase!r}; "
             f"returncode={process.returncode}, stderr={stderr!r}"
         )
-    marker = process.stdout.readline().strip()
+    marker = line.strip()
     if marker != phase:
         if process.poll() is None:
-            os.kill(process.pid, signal.SIGKILL)
+            os.kill(process.pid, _KILL_SIGNAL)
         _, stderr = process.communicate(timeout=5)
         pytest.fail(
             f"crash worker did not reach {phase!r}; "
             f"marker={marker!r}, returncode={process.returncode}, stderr={stderr!r}"
         )
 
-    os.kill(process.pid, signal.SIGKILL)
+    os.kill(process.pid, _KILL_SIGNAL)
     _, stderr = process.communicate(timeout=5)
-    assert process.returncode == -signal.SIGKILL, stderr
+    assert process.returncode == _KILLED_RETURNCODE, stderr
 
 
 def _recover_in_fresh_process(database: Path) -> dict[str, object]:
