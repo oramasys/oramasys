@@ -4,53 +4,145 @@
 of a measured design before lock ordering changes. This change qualifies nothing,
 and earlier Windows receipts describe the code without it.
 
+Two independent reviews of the first version (`759d59de`) said "accept with
+changes". This text describes the corrected version, which needs a new review.
+
 ## Problem
 
-Senders in one process share one revocation cache file. A sender that finds the
-file locked waits inside SQLite, which sleeps and polls. At the default Windows
-timer resolution those sleeps last much longer than requested, so the file sits
-free while senders are still asleep. The prewarm read also contends with the
-write transactions of other senders.
+Senders in one process share one revocation cache file. Two things made them slow:
+
+- A sender that finds the file locked waits inside SQLite, which sleeps and polls.
+  At the default Windows timer resolution those sleeps last much longer than
+  requested, so the file sits free while senders are still asleep.
+- A refresh could land between a lookup's preparation and its transaction. The
+  lookup then verified the whole new snapshot while holding the write lock, about
+  0.35 s for 4,096 events, and every other sender waited or was refused.
 
 ## Change
 
-Instances in one process that name the same cache file share one queue.
+Adapter instances in one process that open the same cache file share one queue.
 
 - A thread takes a turn for each write transaction and each snapshot read, and
   the next thread is woken when the turn ends. Wake order is not strictly
   guaranteed.
-- No turn is held during a lookup's snapshot replay or signature preparation.
 - While a refresh holds the turn, snapshot reads pass it, as SQLite already
   allowed. Without this, each lookup would wait out the limit during a refresh.
+- The queue is found by the file's identity, so another letter case, an
+  extended-length path or a hard link leads to the same queue. If the identity is
+  unavailable, the resolved path is used. SQLite itself does not support a
+  database opened through different hard links, and this does not change that.
+- After a fork, the child starts with free queues. SQLite connections and the
+  adapter's older locks are still unsafe to carry across a fork.
+- No lookup verifies a snapshot while holding the write lock. If the snapshot
+  changed after preparation, the lookup prepares once more, unlocked. If it
+  changes again, the lookup is refused as unavailable and can be retried.
+
+## The 100 ms limit
+
+- One lookup has one 100 ms limit for waiting on locks: its snapshot read, its
+  queue time, SQLite's lock wait and, if needed, its second attempt.
+- The limit does not cover signature checks, or waiting for another thread of the
+  same instance to finish verifying the same snapshot. A lookup can take longer
+  than 100 ms.
+- A refresh has a separate limit for each of its cache accesses, as before.
+- A timeout raises the same busy error as before, so a lookup still fails closed.
 
 ## Unchanged
 
-- `BEGIN IMMEDIATE`, `synchronous=FULL`, the rollback journal and the one durable
-  clock transaction per lookup.
-- The 100 ms limit. Queue time is subtracted from SQLite's lock wait, and
-  a timeout raises the same busy error, so a lookup still fails closed.
+- `BEGIN IMMEDIATE`, `synchronous=FULL`, the rollback journal and one durable
+  clock transaction per attempt. A lookup that prepares twice records the time twice.
 - The cache-then-store order in a refresh. A lookup holding the store lock can
-  wait for the queue, but only up to that limit, as it did for SQLite's lock.
+  wait for the queue, but only up to its limit, as it did for SQLite's lock.
 - Separate processes. They are serialized by SQLite alone and still poll.
 
 ## Measurements
 
-Native Windows, interactive user, 8 senders, 0.2 s send interval, Phylax
-`2c11d15`. Single short runs of 240 to 480 sends: diagnostic, not budget evidence.
+Native Windows, interactive user, Phylax `2c11d15`, 0.2 s send interval, separate
+refresh instance every 2 s, two retries. "Refused first" counts sends whose first
+try was unavailable. "Failed" counts sends that never succeeded.
 
-| Events | Refresh | Code | Scheduled p95 | Scheduled p99 | First-try unavailable |
-| --- | --- | --- | --- | --- | --- |
-| 256 | none | This change | 31.39 ms | 35.08 ms | 0 of 480 |
-| 256 | every 2 s | Base | 146.28 ms | 168.16 ms | 0 of 320 |
-| 256 | every 2 s | This change | 38.20 ms | 49.80 ms | 0 of 480 |
-| 4,096 | every 2 s | Base | 1,026.24 ms | 1,394.27 ms | 20 of 240 |
-| 4,096 | every 2 s | This change | 359.43 ms | 478.94 ms | 4 of 240 |
+These are short diagnostic runs, not budget evidence. Samples are small, and a run
+with no failures does not show that failures cannot happen. Every completed
+paired run is listed, for each version of the change.
 
-No send ended in a final error. The 4,096-event shape still exceeds the C6
-limits: a refresh holds the write lock while the attempt store ingests events.
+Times are scheduled latency in milliseconds. The base is `main` at `302ccd8`.
+
+### This version
+
+| Events | Pair | `main` p95 / p99 | This PR p95 / p99 | Refused first, `main` / PR | Failed, `main` / PR | Refreshes ok (failed), `main` / PR |
+| --- | --- | --- | --- | --- | --- | --- |
+| 256 | 1 | 142.5 / 183.6 | 38.9 / 47.4 | 0 / 0 of 480 | 0 / 0 | 5 (0) / 5 (0) |
+| 256 | 2 | 138.8 / 176.9 | 37.9 / 47.5 | 0 / 0 of 480 | 0 / 0 | 5 (0) / 5 (0) |
+| 256 | 3 | 144.7 / 168.7 | 41.5 / 51.2 | 0 / 0 of 480 | 0 / 0 | 5 (0) / 5 (0) |
+| 4,096 | 1 | 683.6 / 889.8 | 374.5 / 398.2 | 15 / 0 of 240 | 0 / 0 | 2 (0) / 2 (0) |
+| 4,096 | 2 | 1152.6 / 1371.9 | 364.0 / 388.7 | 18 / 0 of 240 | 0 / 0 | 3 (0) / 2 (0) |
+| 4,096 | 3 | 746.9 / 1000.1 | 386.9 / 409.2 | 6 / 0 of 240 | 0 / 0 | 3 (0) / 2 (0) |
+| 4,096 | 4 | 781.4 / 1016.9 | 381.9 / 432.2 | 16 / 0 of 240 | 0 / 0 | 3 (0) / 2 (0) |
+| 256, one sender, no refresh | 1 | 10.5 / 14.2 | 8.5 / 9.5 | 0 / 0 of 40 | 0 / 0 | none |
+| 256, one sender, no refresh | 2 | 9.1 / 13.2 | 7.8 / 11.3 | 0 / 0 of 40 | 0 / 0 | none |
+| 256, one sender, no refresh | 3 | 9.7 / 10.8 | 8.7 / 9.1 | 0 / 0 of 40 | 0 / 0 | none |
+
+Pair 1 at 4,096 events overlapped other work on the same machine during its `main`
+run, so pair 4 was added.
+
+### Earlier corrected version, not committed
+
+This version gave each lookup one limit but could still verify a snapshot while
+holding the lock. With the shorter wait, some sends failed for good at 4,096
+events, which led to the second change above.
+
+| Events | Pair | `main` p95 / p99 | This PR p95 / p99 | Refused first, `main` / PR | Failed, `main` / PR | Refreshes ok (failed), `main` / PR |
+| --- | --- | --- | --- | --- | --- | --- |
+| 256 | 1 | 145.9 / 184.2 | 38.0 / 47.9 | 1 / 0 of 480 | 0 / 0 | 5 (0) / 5 (0) |
+| 256 | 2 | 135.8 / 158.5 | 38.6 / 50.4 | 0 / 0 of 480 | 0 / 0 | 5 (0) / 5 (0) |
+| 256 | 3 | 132.9 / 171.7 | 44.8 / 55.4 | 2 / 0 of 480 | 0 / 0 | 5 (0) / 5 (0) |
+| 4,096 | 1 | 1068.4 / 1594.2 | 366.3 / 389.3 | 11 / 0 of 240 | 1 / 0 | 2 (1) / 2 (0) |
+| 4,096 | 2 | 1124.0 / 1388.5 | 367.1 / 427.5 | 16 / 7 of 240 | 0 / 6 | 2 (1) / 2 (0) |
+| 4,096 | 3 | 1233.9 / 1767.1 | 421.9 / 430.6 | 15 / 18 of 240 | 0 / 10 | 3 (0) / 2 (0) |
+| 256, one sender, no refresh | 1 | 8.4 / 10.1 | 9.0 / 33.5 | 0 / 0 of 40 | 0 / 0 | none |
+| 256, one sender, no refresh | 2 | 9.0 / 9.8 | 8.9 / 13.2 | 0 / 0 of 40 | 0 / 0 | none |
+| 256, one sender, no refresh | 3 | 7.1 / 8.3 | 7.2 / 8.9 | 0 / 0 of 40 | 0 / 0 | none |
+
+### First version, `759d59de`
+
+Measured by an independent reviewer, in isolated runs:
+
+| Events | Pair | `main` p95 / p99 | This PR p95 / p99 | Refused first, `main` / PR | Failed, `main` / PR | Refreshes ok (failed), `main` / PR |
+| --- | --- | --- | --- | --- | --- | --- |
+| 256 | 1 | 135.8 / 162.3 | 38.8 / 50.5 | 0 / 0 of 480 | 0 / 0 | 5 (0) / 5 (0) |
+| 256 | 2 | 157.3 / 185.4 | 38.6 / 49.9 | 2 / 0 of 480 | 0 / 0 | 5 (0) / 5 (0) |
+| 256 | 3 | 147.0 / 167.8 | 39.5 / 50.1 | 0 / 0 of 480 | 0 / 0 | 5 (0) / 5 (0) |
+| 4,096 | 1 | 1107.6 / 1307.0 | 366.7 / 506.6 | 17 / 5 of 240 | 0 / 0 | 3 (0) / 2 (0) |
+| 4,096 | 2 | 601.9 / 714.6 | 371.2 / 499.7 | 10 / 5 of 240 | 0 / 0 | 1 (1) / 2 (0) |
+| 4,096 | 3 | 614.5 / 718.9 | 428.2 / 574.0 | 12 / 2 of 240 | 0 / 0 | 2 (0) / 2 (0) |
+| 256, one sender, no refresh | 1 | 9.5 / 20.3 | 7.9 / 10.6 | 0 / 0 of 40 | 0 / 0 | none |
+
+The same reviewer excluded two preliminary runs that used the default temporary
+folder: a 256-event `main` run (p95 144.4, p99 179.5, 1 of 480 refused first, 5
+refreshes) and an interrupted run of this change that gave no result.
+
+The author's own single runs:
+
+| Events | Refresh | Code | p95 / p99 | Refused first |
+| --- | --- | --- | --- | --- |
+| 256 | none | This PR | 31.4 / 35.1 | 0 of 480 |
+| 256 | every 2 s | `main` | 146.3 / 168.2 | 0 of 320 |
+| 256 | every 2 s | This PR | 38.2 / 49.8 | 0 of 480 |
+| 4,096 | every 2 s | `main` | 1026.2 / 1394.3 | 20 of 240 |
+| 4,096 | every 2 s | This PR | 359.4 / 478.9 | 4 of 240 |
+
+Short profiling runs used to find causes are not listed.
+
+## Limits of this evidence
+
+- 4,096 events is a stress shape. It still exceeds the C6 limits, because senders wait
+  for the new snapshot to be verified after each refresh.
+- The queue adds a little work for a single sender. The runs are too small to
+  measure that cost, and read-heavy use was not measured.
+- No Mac run, and no Windows service-account run, covers this code.
 
 ## Before it counts
 
-1. Review of this design.
+1. A new review of this version, then approval of the design.
 2. A new native Windows service-account run on the merged tree.
-3. A Mac run, because the shared adapter changes there too. It was not measured.
+3. A Mac run, because the shared adapter changes there too.
