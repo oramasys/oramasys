@@ -270,16 +270,21 @@ still gets the same refusal code each time. The record uses an event id that is
 fixed until the next review. It is always saved to the spool first (below) and
 then imported, so the limit holds across processes, restarts and the spool, and
 repeats write nothing and wait for no writer. Processes that start at the same
-moment can each save the file once, but the event id is unique in `audit`, so one
-row remains. If a new record cannot be saved (a full or unsafe spool), the
+moment can each save one record. A saved file is never overwritten: the later process
+adds a random part to its file name, and the import gives each record its own number
+and review. If a new record cannot be saved (a full or unsafe spool), the
 caller gets `controller.busy`. A repeat whose record is already in `audit` saves
 nothing and gets its normal refusal, also with a full or unsafe spool.
 
 `ControllerStore.unverified_refusals` returns the waiting record, always from
-`audit`, where it can no longer change, and how many repeats this store instance left out; that count is in memory only.
-`ControllerStore.review_unverified_refusals` takes the event id the operator
-looked at, records the review as its own audit row and allows one new record. It
-does nothing for any other event id.
+`audit`, where it can no longer change. Before it says that nothing waits, it imports every
+shared record still in the spool, or refuses `controller.busy`. It also returns how many repeats this store instance left out; that count is in memory only.
+`ControllerStore.review_unverified_refusals` takes the event id and the digest the
+operator looked at, records the review as its own audit row and allows one new record.
+It does nothing for any other record. The digest is a SHA-256 over the store id and
+every field that is shown, and the policy version. Both are compared inside the write transaction. A
+store restored from a backup can use an event id again, so the event id alone does not
+say which record the operator saw.
 
 The fixed event id has two halves: one names the store, the other is a number that
 goes up by one per record. A review has its own audit row, with the same number and the
@@ -288,8 +293,9 @@ review row exists, and a new refusal gets the next number only when no record wa
 Both answers come from one read of `audit`, so a record that another process imports at
 that moment is not stepped over.
 There is no separate counter that a restored backup could turn back, so records from a
-newer spool wait as soon as any write imports them, in any order. If several wait, the
-newest is shown first. A record is shown again only when the backup lacks its review.
+newer spool wait as soon as any write imports them, in any order. A record whose number the store has already given to a different record
+is audited under the next unused number and waits as well. Its `lineage` then holds the
+event id it was saved with (`spooled_as`), so a second copy of it is ignored. If several wait, the newest is shown first. A record is shown again only when the backup lacks its review.
 
 The one record names the first refusal only, and its principal is a claim nobody
 verified. A malformed body can use the allowance before a `transport.unverified`

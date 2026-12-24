@@ -250,14 +250,32 @@ These limit the IC-25 guarantee. They do not change its status or the counts.
   unsafe spool) the caller gets `controller.busy` and no record is kept. A repeat whose record is already in `audit` writes
   nothing and gets its normal refusal, also with a full or unsafe spool. While the record is still only in the spool, a repeat
   gets its normal refusal if the spool is full, and `controller.busy` if the spool is unsafe or its folder cannot be flushed. Processes that start at the same
-  moment can each save the file once; the event id is unique, so `audit` gets one row, and the operator is only ever shown that row. Tests: `test_ports.py::test_ic25_unverified_callers_get_one_audit_record_until_it_is_reviewed`,
+  moment can each save one record: a saved file is never overwritten, the later process saves under
+  `event-<id>.<random>.json`, and the import gives every record its own number and review. The same name keeps a record safe when a
+  cleanup finds that another writer used a deleted name again. A review names the event id and the digest of the
+  record that was shown, because a restored store can use an event id again. Saving without overwriting needs hard links on POSIX;
+  a filesystem without them gives `controller.busy`. Tests: `test_ports.py::test_ic25_unverified_callers_get_one_audit_record_until_it_is_reviewed`,
   `::test_ic25_malformed_and_unverified_requests_share_the_one_record`,
   `::test_ic25_repeats_are_counted_for_the_record_they_repeat`,
   `::test_ic25_a_repeat_counts_only_when_the_saved_name_is_durable`,
   `::test_ic25_a_recovered_record_waits_for_a_review_after_a_restore`,
   `::test_ic25_recovered_records_wait_in_any_import_order`,
   `::test_ic25_a_review_that_imports_another_record_leaves_it_waiting`,
-  `::test_ic25_a_different_record_with_a_used_event_id_is_kept`,
+  `::test_ic25_a_different_record_with_a_used_event_id_gets_its_own_number`,
+  `::test_ic25_a_conflict_without_a_free_number_stays_in_the_spool`,
+  `::test_ic25_a_newer_spool_is_reviewed_once_after_a_real_restore`,
+  `::test_ic25_a_review_counts_only_for_the_record_that_was_shown`,
+  `::test_ic25_the_digest_covers_every_field_of_the_record`,
+  `::test_ic25_cleanup_never_deletes_another_writers_record`,
+  `::test_ic25_two_records_that_differ_only_in_their_number_are_both_kept`,
+  `::test_ic25_a_look_alike_of_a_renumbered_record_is_kept`,
+  `::test_ic25_a_spare_name_needs_no_longer_path_than_a_rejected_one`,
+  `::test_ic25_nothing_waits_only_when_the_spool_holds_no_shared_record`,
+  `::test_ic25_a_lookup_sees_a_record_that_another_process_moves`,
+  `::test_ic25_a_rollback_leaves_a_conflicting_record_in_the_spool`,
+  `::test_ic25_a_lookup_is_busy_while_a_shared_file_cannot_be_read`,
+  `::test_ic25_a_valid_record_is_never_set_aside_for_a_damaged_one`,
+  `::test_ic25_a_slow_spool_does_not_hold_up_another_store`,
   `::test_ic25_the_waiting_record_is_imported_ahead_of_a_backlog`,
   `::test_ic25_the_drain_reports_nothing_until_moved_files_are_durable`,
   `::test_ic25_a_late_copy_of_a_reviewed_record_does_not_reopen_it`,
@@ -272,7 +290,7 @@ These limit the IC-25 guarantee. They do not change its status or the counts.
   `::test_ic25_concurrent_unverified_callers_save_one_file_under_write_contention`,
   `::test_ic25_a_record_on_its_way_from_the_spool_to_audit_is_still_seen`,
   `::test_ic25_two_instances_in_one_process_save_one_file`,
-  `::test_ic25_a_late_process_cannot_change_what_the_operator_reviews`,
+  `::test_ic25_a_late_process_neither_replaces_nor_loses_a_record`,
   `::test_ic25_a_repeat_does_not_wait_for_a_busy_store`,
   `::test_ic25_the_waiting_record_is_never_imported_from_an_unsafe_spool`,
   `::test_ic25_a_review_without_a_record_imports_nothing`,

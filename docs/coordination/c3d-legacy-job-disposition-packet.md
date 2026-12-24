@@ -314,7 +314,7 @@ until an operator reviews it, so a waiting record is a signal to look, not a cou
 
 1. Save the script below as `review.py` outside the repository. Run it with the
    reviewed code revision and only the store path. It prints the waiting record:
-   event id, principal, operation, refusal and time. The principal is unproven.
+   event id, principal, operation, refusal, time and digest. The principal is unproven.
    All `None` means that no record is waiting. The record is read from `audit`,
    where it cannot change. If the script raises `controller.busy`, a writer holds
    the lock, the disk is full or the record cannot be read just now. If it raises
@@ -322,13 +322,14 @@ until an operator reviews it, so a waiting record is a signal to look, not a cou
    another owner. Resolve that first.
 2. Check the transport's own logs for who connected, how often and since when.
    Block or fix the source first.
-3. Then run it again with that exact event id and your own opaque operator id. It
-   prints `True` when the review was recorded and one new record is allowed, and
-   `False`, with no review recorded, when that event id is not the one waiting now.
+3. Then run it again with that exact event id and digest and your own opaque operator
+   id. It prints `True` when the review was recorded and one new record is allowed, and
+   `False`, with no review recorded, when that record is not the one waiting now. After
+   `False`, start again at step 1. Never reuse an event id or digest from before a restore.
 
 ```sh
 python -I review.py "<store-db>"
-python -I review.py "<store-db>" "<event-id>" "<operator-id>"
+python -I review.py "<store-db>" "<event-id>" "<digest>" "<operator-id>"
 ```
 
 ```python
@@ -348,7 +349,7 @@ try:
     if len(sys.argv) == 2:
         print(store.unverified_refusals())
     else:
-        print(store.review_unverified_refusals(sys.argv[3], sys.argv[2]))
+        print(store.review_unverified_refusals(sys.argv[4], sys.argv[2], sys.argv[3]))
 finally:
     store.close()
 ```
@@ -378,7 +379,8 @@ checks the folder and its `rejected` subfolder before it opens the store. If
 either is not private or has another owner, it raises `PermissionError` and
 imports nothing; correct the folder and run it again. After a successful run,
 audit rows must exceed the pre-change report by the number of copied `event-*.json`
-files that are not now in `rejected` and whose event id the backup did not hold. Files under `rejected` are not read. To retry one that names this
+files that are not now in `rejected` and whose event id the backup did not hold,
+plus one for each record that got a new number because its event id was in use. Files under `rejected` are not read. To retry one that names this
 store, move it up into the spool under its `event-*.json` name and run the
 command again; if it is set aside again, keep it as evidence only. A spool
 moved aside with a damaged or replaced store may also hold refusals made after
@@ -389,9 +391,9 @@ shows no waiting record. The shared record of unverified callers can come from a
 time after reviews that the backup does not hold. It waits for a review as soon as
 it is imported, however many reviews are missing, and one that was already reviewed
 can be shown again. So here a new record straight after a review does not mean that
-the source is still active. If a writer ran first, its own record may already use the same event
-id. The copied one then differs from the audited one and moves to `rejected`; keep
-it as evidence.
+the source is still active; check the transport's own logs. If a writer ran first, its own
+record may already use the same event id. The copied one is then audited under the next
+unused number and waits for its own review.
 Never place a spool beside a store its records do not name.
 
 **Reconciling a temporary file** (**OPERATOR-RUN**). A crash just before the

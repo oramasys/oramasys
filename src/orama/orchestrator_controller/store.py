@@ -23,10 +23,12 @@ import sqlite3
 import stat
 import time
 import threading
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -59,12 +61,16 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 # IC-25: refusal audit records that could not be written under lock contention wait here,
 # one file per record, until a write transaction moves them into ``audit``.
 _SPOOL_SUFFIX = ".refusal-audit-spool"
-_UNVERIFIED_GATE = threading.Lock()  # one per process, held briefly; never held with a store lock
+_GATES: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
+_GATES_LOCK = threading.Lock()  # guards ``_GATES`` only; nothing else happens under it
 _SPOOL_REJECTED = "rejected"  # subfolder for bad or foreign files; nothing in it is ever deleted
 SPOOL_MAX_ENTRIES = 10_000  # with this many here and in ``rejected`` together, nothing more is spooled
 SPOOL_DRAIN_LIMIT = 32  # most spooled files one write transaction reads
+_LOOKUP_ROUNDS = 8  # listings after which the operator lookup answers ``controller.busy``
 SPOOL_DRAIN_ROUNDS = 10_000  # default transaction bound of ``drain_refusal_spool``
+_SpooledRow = tuple[str, str, str, str, str, int]  # event id, actor, action, outcome, policy, time
 _SPOOL_EVENT_ID = re.compile(r"event-[0-9a-f]{32}")
+_SPARE_PART = re.compile(r"\.[0-9a-f]{16}\.json\Z")
 _SPOOL_KEYS = frozenset(
     {"store_id", "event_id", "actor", "action", "outcome", "policy_version", "occurred_at"}
 )
@@ -179,7 +185,8 @@ class UnverifiedRefusals:
     """The one audit record that callers without a verified transport share, and its repeats.
 
     ``event_id`` is ``None`` when no record waits for a review; then the other record fields
-    are ``None`` too. ``actor`` is what the caller claimed, not a proven identity.
+    are ``None`` too. ``digest`` covers the whole audit row, and a review must repeat it: a
+    restored store can use an event id again for another record. ``actor`` is what the caller claimed, not a proven identity.
     ``suppressed`` counts later refusals this store instance did not write, in memory only.
     """
 
@@ -188,6 +195,7 @@ class UnverifiedRefusals:
     action: str | None
     outcome: str | None
     occurred_at: datetime | None
+    digest: str | None
     suppressed: int
 
 
@@ -244,7 +252,7 @@ class ControllerStore:
             self._db.execute("PRAGMA synchronous=FULL")
             self._db.execute("PRAGMA foreign_keys=ON")
             apply_migrations(self._db, to_micros(clock()))
-            # In WAL mode a reader never waits for a writer. Guarded by ``_UNVERIFIED_GATE``.
+            # In WAL mode a reader never waits for a writer. Guarded by ``_gate``.
             self._reader = sqlite3.connect(
                 str(prepared), isolation_level=None, check_same_thread=False, timeout=1.0)
             self._reader.execute("PRAGMA query_only=ON")
@@ -256,6 +264,8 @@ class ControllerStore:
                 self._store_id = str(
                     db.execute("SELECT value FROM controller_meta WHERE key = 'store_id'").fetchone()[0]
                 )
+            with _GATES_LOCK:  # instances of one store share it; never held with ``_lock``
+                self._gate = _GATES.setdefault(self._store_id, threading.Lock())
         except BaseException:
             if hasattr(self, "_reader"):
                 self._reader.close()
@@ -276,7 +286,7 @@ class ControllerStore:
 
     def close(self) -> None:
         """Close the connections; uncommitted work is rolled back by SQLite."""
-        with _UNVERIFIED_GATE:  # released before the wait for a running transaction
+        with self._gate:  # released before the wait for a running transaction
             self._reader.close()
         with self._lock:
             self._db.close()
@@ -325,13 +335,13 @@ class ControllerStore:
                 if isinstance(error, sqlite3.OperationalError) and _is_retryable(error):
                     raise ClaimRefused("controller.busy") from error
                 raise
-            for path in drained:
+            for name, finish in drained:
                 try:
-                    path.unlink()  # a leftover is re-drained and ignored by its unique event id
+                    finish()  # a leftover is drained again and ignored by its unique event id
                 except FileNotFoundError:
                     pass
                 except OSError:
-                    self._spool_deferred[path.name] = None
+                    self._spool_deferred[name] = None
 
     def _now(self, db: sqlite3.Connection) -> int:
         """Return the effective controller time and persist the monotonic high-water mark."""
@@ -815,29 +825,27 @@ class ControllerStore:
         """Record the first unverified refusal since the last review; only count the others.
 
         The record goes to the spool first, under an event id that is fixed until the next
-        review, and is then imported like any other. One thread per process decides at a time.
-        Processes that decide at the same moment can each save the file once, but the event id
-        is unique in ``audit``, so one row remains and the others move to ``rejected``. Repeats
-        use their own read connection and wait for no writer. If the record cannot be saved,
-        the caller gets ``controller.busy``.
+        review, and is then imported like any other. One thread per store and process decides
+        at a time. Processes that decide at the same moment can each save one record: a taken
+        name is never overwritten, and the import gives each record its own number and review. Repeats use their own read connection and wait for no writer. If the record
+        cannot be saved, the caller gets ``controller.busy``.
         """
-        with _UNVERIFIED_GATE:
+        with self._gate:
             event_id = self._waiting_event_id()
-            name = f"{event_id}.json"
             if self._unverified_is_recorded(event_id):
                 self._unverified_suppressed = (event_id, self._repeats(event_id) + 1)
                 return
             self._spool_refusal(event_id, actor=actor, action=action, outcome=outcome)
-        with suppress(ClaimRefused, sqlite3.Error), self._tx(name):
+        with suppress(ClaimRefused, sqlite3.Error), self._tx(f"{event_id}.json"):
             pass  # imports the record now if that is possible, otherwise a later write does
 
     def _repeats(self, event_id: str) -> int:
-        """Return the repeats counted for ``event_id``. The caller holds ``_UNVERIFIED_GATE``."""
+        """Return the repeats counted for ``event_id``. The caller holds ``_gate``."""
         counted_id, count = self._unverified_suppressed
         return count if counted_id == event_id else 0
 
     def _waiting_event_id(self) -> str:
-        """Return the current shared event id. The caller holds ``_UNVERIFIED_GATE``."""
+        """Return the current shared event id. The caller holds ``_gate``."""
         try:
             return self._unverified_event_id(self._reader)
         except sqlite3.Error as error:  # also a store that is closed
@@ -851,7 +859,7 @@ class ControllerStore:
         private spool counts; a damaged one is moved to ``rejected``. A file that cannot be
         read just now refuses ``controller.busy``. So does a failed directory flush: the save
         that made the file may have failed there, and a repeat must not count until its name is
-        durable. The caller holds ``_UNVERIFIED_GATE``.
+        durable. The caller holds ``_gate``.
         """
         name = f"{event_id}.json"
         unreadable: OSError | None = None
@@ -861,7 +869,7 @@ class ControllerStore:
                 if _read_spooled_refusal(self._spool / name, self._store_id) is not None:
                     _fsync_directory(self._spool)
                     return True
-                self._set_aside(name)
+                self._set_aside(name, self._store_id)
                 if name in self._spool_stuck:
                     unreadable = PermissionError("a damaged record could not be moved")
             except FileNotFoundError:
@@ -875,11 +883,9 @@ class ControllerStore:
         return False
 
     def _audited_unverified(self, event_id: str) -> tuple[Any, ...] | None:
-        """Return the shared record's ``audit`` row. The caller holds ``_UNVERIFIED_GATE``."""
+        """Return the shared record's ``audit`` row. The caller holds ``_gate``."""
         try:
-            return self._reader.execute(
-                "SELECT event_id, actor, action, outcome, occurred_at FROM audit WHERE event_id = ?",
-                (event_id,)).fetchone()
+            return _audit_row(self._reader, event_id)
         except sqlite3.Error as error:
             raise ClaimRefused("controller.busy") from error
 
@@ -887,7 +893,7 @@ class ControllerStore:
         """Return the event id that all unverified refusals share until the next review.
 
         It is a shared record in ``audit`` that has no review row, or else the next unused id.
-        Only a store restored from a backup can hold several without a review; the newest
+        Several can wait after a restore or when processes saved at the same moment; the newest
         comes first. This follows from ``audit`` alone, so the order of imports cannot hide a
         record or undo a review. Both answers come from one statement, so from one state of the
         database: a record that another process imports in between cannot be stepped over.
@@ -903,45 +909,68 @@ class ControllerStore:
              "reviewed": _shared_prefix(self._store_id, "reviewed")}).fetchone()
         if waiting is not None:
             return str(waiting)
-        return f"{prefix}{0 if last is None else int(last[-16:], 16) + 1:016x}"
+        return prefix + "0" * 16 if last is None else _next_shared_id(last)
 
     def unverified_refusals(self) -> UnverifiedRefusals:
         """Return the record waiting for a review, if any, and how many repeats were not written.
 
-        For the operator. The record always comes from ``audit``, where it can no longer change:
-        one that is still in the spool is imported first, or ``controller.busy`` is refused.
+        For the operator. The record always comes from ``audit``, where it can no longer change.
+        Before the answer is "none", every shared record still in the spool is imported. One
+        that cannot be imported now refuses ``controller.busy``, so none is ever overlooked.
+        One listing can miss a file that ``_take`` renames meanwhile. That happens once per
+        file at most, so two empty listings in a row show that none is left.
         """
-        with _UNVERIFIED_GATE:
-            event_id = self._waiting_event_id()
-            count = self._repeats(event_id)
-            row = self._audited_unverified(event_id)
-            pending = row is None and self._unverified_is_recorded(event_id)
-        if pending:
-            with self._tx(f"{event_id}.json"):
-                pass
-            with _UNVERIFIED_GATE:
-                row = self._audited_unverified(event_id)
-            if row is None:
-                raise ClaimRefused("controller.busy")
+        row, count = self._waiting_record()
+        empty = 0
+        for _ in range(_LOOKUP_ROUNDS):
+            if row is not None or empty == 2:
+                break
+            names = self._shared_spool_names()
+            empty = 0 if names else empty + 1
+            for name in names:
+                if os.path.lexists(self._spool / name):  # else an earlier batch took it
+                    with self._tx(name):
+                        pass
+            row, count = self._waiting_record()  # after the listing: another process may import
+        if row is None and empty < 2:
+            raise ClaimRefused("controller.busy")
         if row is None:
-            return UnverifiedRefusals(None, None, None, None, None, count)
-        return UnverifiedRefusals(*row[:4], from_micros(row[4]), count)
+            return UnverifiedRefusals(None, None, None, None, None, None, count)
+        return UnverifiedRefusals(
+            *row[:4], from_micros(row[5]), _record_digest(self._store_id, row), count)
 
-    def review_unverified_refusals(self, reviewer_id: str, event_id: str) -> bool:
+    def _shared_spool_names(self) -> list[str]:
+        """Return the names of the shared records in the spool."""
+        prefix = _shared_prefix(self._store_id)
+        try:
+            return _list_names(self._spool, lambda name: _is_spool_record(name) and name.startswith(prefix))
+        except OSError as error:
+            raise ClaimRefused("controller.busy") from error
+
+    def _waiting_record(self) -> tuple[_SpooledRow | None, int]:
+        """Return the audited record that waits for a review, if any, and its repeats."""
+        with self._gate:
+            event_id = self._waiting_event_id()
+            return self._audited_unverified(event_id), self._repeats(event_id)
+
+    def review_unverified_refusals(self, reviewer_id: str, event_id: str, digest: str) -> bool:
         """Record that an operator reviewed ``event_id`` and allow one new record.
 
-        Returns ``False``, recording no review, unless ``event_id`` is the shared record that is
-        in ``audit`` now, so an operator approves exactly what ``unverified_refusals`` showed.
+        Returns ``False``, recording no review, unless ``event_id`` is the shared record waiting
+        in ``audit`` now and ``digest`` is that record's. So an operator approves exactly what
+        ``unverified_refusals`` showed, also when a restored store used the event id again.
         The review is itself audited, with the reviewed event id in its outcome. Its own event
         id has the same number, which marks the record as reviewed and is unique in ``audit``.
         """
         reviewer = validate_opaque_id(reviewer_id, "reviewer")
-        with _UNVERIFIED_GATE:
+        with self._gate:
             if event_id != self._waiting_event_id() or self._audited_unverified(event_id) is None:
                 return False
         with self._tx() as db:
-            if self._unverified_event_id(db) != event_id:
-                return False  # another process reviewed it since the check above
+            row = _audit_row(db, event_id)
+            if (self._unverified_event_id(db) != event_id or row is None
+                    or _record_digest(self._store_id, row) != digest):
+                return False  # reviewed since the check above, or not the record that was shown
             self._record(db, self._now(db), actor=reviewer, action="review",
                          outcome=f"reviewed:{event_id}", lineage=None,
                          policy_version=POLICY_VERSION, event=None,
@@ -953,6 +982,8 @@ class ControllerStore:
     def _spool_refusal(self, event_id: str, *, actor: str, action: str, outcome: str) -> None:
         """Durably park one refusal audit record; refuse ``controller.busy`` if that fails.
 
+        A file with that name is another process's record. It stays, and this one is saved
+        under a name with a random part, which the drain reads as well.
         The temporary file has a random name, so one left by a crash never blocks a later save
         under the same event id. Its record holds the event id it must be renamed to. If the save
         fails without a crash the file is removed, so retries cannot fill the spool. Only the
@@ -984,7 +1015,10 @@ class ControllerStore:
                     os.fsync(descriptor)
                 finally:
                     os.close(descriptor)
-                safe_replace(temporary, self._spool / f"{event_id}.json", durable=True)
+                try:
+                    safe_replace(temporary, self._spool / f"{event_id}.json", durable=True, overwrite=False)
+                except FileExistsError:
+                    safe_replace(temporary, self._spare_path(event_id), durable=True, overwrite=False)
             except OSError:
                 with suppress(OSError):
                     temporary.unlink()  # the caller gets controller.busy, not the refusal
@@ -998,6 +1032,13 @@ class ControllerStore:
                 raise
         except OSError as error:
             raise ClaimRefused("controller.busy") from error
+
+    def _spare_path(self, event_id: str) -> Path:
+        """Return an unused spool path for a record of ``event_id`` whose own name is taken.
+
+        It is no longer than the path in ``rejected``, so it needs no shorter store path on Windows.
+        """
+        return self._spool / f"{event_id}.{secrets.token_hex(8)}.json"
 
     def _ensure_spool_directory(self) -> None:
         """Create the private spool directory once; refuse one that is not private."""
@@ -1017,18 +1058,22 @@ class ControllerStore:
         rejected = _list_names(folder, lambda name: True)
         return len(held) + len(rejected) >= SPOOL_MAX_ENTRIES
 
-    def _drain_refusal_spool(self, db: sqlite3.Connection, names: list[str]) -> list[Path]:
+    def _drain_refusal_spool(
+        self, db: sqlite3.Connection, names: list[str],
+    ) -> list[tuple[str, Callable[[], None]]]:
         """Insert the records of the chosen spool files ``names`` into ``audit``.
 
-        Returns the files to delete after the commit. A bad or foreign file is set aside;
-        so is one that differs from the audited record with its event id. One that cannot be
-        read just now stays for a later transaction. A filesystem error
-        never fails or blocks the caller's transaction.
+        Returns what to do with each file after the commit: a rollback undoes the inserts, but
+        not a move or a delete. A bad or foreign file is set aside at once, because that does
+        not depend on ``audit``. A shared record that differs from the audited one gets a
+        number of its own. One that cannot be read just now stays for a later transaction. A
+        filesystem error never fails or blocks the caller's transaction.
         """
         owner = db.execute("SELECT value FROM controller_meta WHERE key = 'store_id'").fetchone()
         if owner is None:
             return []  # a store without an identity yet cannot own any spooled record
-        drained = []
+        shared_ids = _shared_prefix(str(owner[0]))
+        drained: list[tuple[str, Callable[[], None]]] = []
         for name in names:
             self._spool_deferred.pop(name, None)  # only now, so a failed BEGIN keeps the order
             path = self._spool / name
@@ -1040,20 +1085,45 @@ class ControllerStore:
                 self._spool_deferred[name] = None
                 continue
             if row is None:
-                self._set_aside(name)
+                self._set_aside(name, str(owner[0]))
                 continue
             inserted = db.execute(
                 "INSERT OR IGNORE INTO audit (event_id, actor, action, outcome, lineage,"
                 " policy_version, occurred_at) VALUES (?, ?, ?, ?, NULL, ?, ?)",
                 row,
             ).rowcount
-            if not inserted and row != db.execute(
-                    "SELECT event_id, actor, action, outcome, policy_version, occurred_at"
-                    " FROM audit WHERE event_id = ?", (row[0],)).fetchone():
-                self._set_aside(name)  # another record holds this id; never drop this one silently
-                continue
-            drained.append(path)
+            shared = row[0].startswith(shared_ids)
+            if not inserted and not _is_audited(db, shared_ids, row) and not (
+                    shared and _audit_under_next_number(db, shared_ids, row)):
+                if shared:  # no number is left: it stays here, so a lookup never says "none"
+                    self._spool_deferred[name] = None
+                    continue
+                finish = partial(self._set_aside, name, str(owner[0]), row)  # another record has its id
+            elif shared and name == f"{row[0]}.json":
+                finish = partial(self._remove_shared, path, row)  # others can use this name again
+            else:
+                finish = path.unlink
+            drained.append((name, finish))
         return drained
+
+    def _take(self, name: str) -> Path:
+        """Give a spool file a name that nobody else uses, so that it can no longer change.
+
+        Between reading a file and moving or deleting it, another process may have removed it
+        and a writer may have used its name again. So take it first, then judge what was taken.
+        The drain reads the new name too: a file left there, also by a crash, is not lost.
+        """
+        if _SPARE_PART.search(name) is not None:
+            return self._spool / name  # taken before; such a name is never used again
+        taken = self._spare_path(name.removesuffix(".json"))
+        os.rename(self._spool / name, taken)
+        return taken
+
+    def _remove_shared(self, path: Path, imported: _SpooledRow) -> None:
+        """Delete an imported shared file; another record under its name stays for the drain."""
+        taken = self._take(path.name)
+        if _read_spooled_refusal(taken, self._store_id) == imported:
+            taken.unlink()
 
     def _next_spool_names(self, first: str | None = None) -> list[str]:
         """Choose at most ``SPOOL_DRAIN_LIMIT`` files without sorting or reading the backlog.
@@ -1087,23 +1157,30 @@ class ControllerStore:
                 return []  # nothing in an unsafe spool is read, moved or deleted
         return names
 
-    def _set_aside(self, name: str) -> None:
+    def _set_aside(self, name: str, store_id: str, refused: _SpooledRow | None = None) -> None:
         """Move a bad or foreign spool file into ``rejected`` under a new, unused name.
 
-        The random suffix means an earlier file is never overwritten. A file that cannot be
-        moved stays where it is and is skipped by this instance.
+        ``refused`` is the content if the file is valid but cannot be imported. A different
+        valid record under the name is not moved; the drain reads it later. The random suffix
+        means an earlier file is never overwritten. A file that cannot be moved stays where it
+        is and is skipped by this instance.
         """
         folder = self._spool / _SPOOL_REJECTED
+        current = name
         try:
             _ensure_private_directory(folder)
-            os.rename(self._spool / name, folder / f"{name}.{secrets.token_hex(8)}")
+            taken = self._take(name)
+            current = taken.name
+            if _read_spooled_refusal(taken, store_id) not in (None, refused):
+                return
+            os.rename(taken, folder / f"{name}.{secrets.token_hex(8)}")
             with suppress(OSError):  # moved already; ``drain_refusal_spool`` flushes again
                 _fsync_directory(folder)  # the new name first, so a crash cannot lose both
                 _fsync_directory(self._spool)
         except FileNotFoundError:
             pass  # already moved by another process
         except OSError:
-            self._spool_stuck.add(name)
+            self._spool_stuck.add(current)
 
     def drain_refusal_spool(self, *, max_rounds: int = SPOOL_DRAIN_ROUNDS) -> SpoolReport:
         """Drain in repeated bounded transactions until no importable record is left.
@@ -1168,6 +1245,60 @@ def _shared_prefix(store_id: str, kind: str = "unverified") -> str:
     return f"event-{sha256_hex(f'{kind}:{store_id}')[:16]}"
 
 
+def _next_shared_id(event_id: str) -> str:
+    """Return the shared event id with the next number."""
+    return f"{event_id[:-16]}{int(event_id[-16:], 16) + 1:016x}"
+
+
+def _audit_row(db: sqlite3.Connection, event_id: str) -> _SpooledRow | None:
+    """Return the ``audit`` row of ``event_id`` with the fields of a spooled record."""
+    row: _SpooledRow | None = db.execute(
+        "SELECT event_id, actor, action, outcome, policy_version, occurred_at"
+        " FROM audit WHERE event_id = ?", (event_id,)).fetchone()
+    return row
+
+
+def _record_digest(store_id: str, row: _SpooledRow) -> str:
+    """Return the SHA-256 of a record as the spool would save it, every field included."""
+    keys = ("event_id", "actor", "action", "outcome", "policy_version", "occurred_at")
+    return sha256_hex(canonical_json({"store_id": store_id, **dict(zip(keys, row, strict=True))}))
+
+
+def _is_audited(db: sqlite3.Connection, prefix: str, row: _SpooledRow) -> bool:
+    """Return whether ``audit`` holds this record, under its own event id or a later number.
+
+    A renumbered row keeps the event id it was saved with in ``lineage``. It is a copy of only
+    that record, not of one that looks alike and was saved with the number it has now.
+    """
+    return db.execute(
+        "SELECT 1 FROM audit WHERE (event_id = ? AND lineage IS NULL"
+        " OR event_id BETWEEN ? AND ? AND lineage = ?) AND actor = ? AND action = ?"
+        " AND outcome = ? AND policy_version = ? AND occurred_at = ?",
+        (row[0], prefix + "0" * 16, prefix + "f" * 16, _spooled_as(row[0]), *row[1:]),
+    ).fetchone() is not None
+
+
+def _spooled_as(event_id: str) -> str:
+    """Return the ``lineage`` of a renumbered record that was saved as ``event_id``."""
+    return canonical_json({"spooled_as": event_id})
+
+
+def _audit_under_next_number(db: sqlite3.Connection, prefix: str, row: _SpooledRow) -> bool:
+    """Audit a shared record whose number another record has, under the next unused number.
+
+    It then waits for its own review. Returns ``False`` if no number is left.
+    """
+    (last,) = db.execute("SELECT MAX(event_id) FROM audit WHERE event_id BETWEEN ? AND ?",
+                         (prefix + "0" * 16, prefix + "f" * 16)).fetchone()
+    if last.endswith("f" * 16):
+        return False
+    db.execute(
+        "INSERT INTO audit (event_id, actor, action, outcome, lineage, policy_version, occurred_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (_next_shared_id(last), *row[1:4], _spooled_as(row[0]), *row[4:]))
+    return True
+
+
 def _is_action(value: object) -> bool:
     """Return whether an operation name may be stored as an audit action."""
     return isinstance(value, str) and len(value) <= _MAX_ACTION_CHARS and value.isidentifier()
@@ -1198,9 +1329,10 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def _read_spooled_refusal(path: Path, store_id: str) -> tuple[str, str, str, str, str, int] | None:
+def _read_spooled_refusal(path: Path, store_id: str) -> _SpooledRow | None:
     """Return a spooled refusal as an audit row, or ``None`` if malformed or another store's.
 
+    The file is named after the event id, possibly with a random part (``_spare_path``).
     Never raises for file content: ``None`` means the file is bad and is set aside for review.
     ``OSError`` means it could not be read just now (or is gone) and says nothing about the
     content.
@@ -1218,12 +1350,12 @@ def _read_spooled_refusal(path: Path, store_id: str) -> tuple[str, str, str, str
         # RecursionError is not a ValueError: deeply nested JSON must not block writes
         return None
     row = _spooled_row(record, store_id)
-    if row is None or path.name != f"{row[0]}.json":
+    if row is None or _SPARE_PART.sub(".json", path.name) != f"{row[0]}.json":
         return None
     return row
 
 
-def _spooled_row(record: object, store_id: str) -> tuple[str, str, str, str, str, int] | None:
+def _spooled_row(record: object, store_id: str) -> _SpooledRow | None:
     """Return a decoded spool record as an audit row, or ``None`` if ``store_id`` may not import it.
 
     The writer and the reader both apply this rule. ``occurred_at`` is capped at SQLite's
