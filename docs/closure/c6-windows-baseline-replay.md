@@ -415,7 +415,50 @@ digest also agrees for the five Tier 3 cells.
 The successful run used a byte copy of the same Python environment in its own
 source folder. The version, SQLite and launcher hash match the approved input.
 
+### Operator disposition, 2026-12-24
+
+The operator accepted the 152-161 ms p95 results of this run as within the
+200 ms inclusive ceiling, and asked for the latency to be improved as well. The
+150 ms target is unchanged. This acceptance is not a host qualification.
+
 ### What remains open
 
-- The operator's disposition of the p95 values between target and ceiling.
 - Real-host qualification, independent review, promotion and serving authorization.
+
+## 9. 2026-12-24 cause of the Windows latency (diagnostic, not evidence for a budget)
+
+Short profiling runs as the interactive user, at the control A shape (8 senders,
+0.2 s interval, 256 events), 40 to 60 sends per sender, on the section 8 trees'
+adapter and Phylax source. Each variant was patched in from a scratch script. No
+repository code changed, and each variant ran once.
+
+| Variant | Refresh | Scheduled p95 | Scheduled p99 | First-try unavailable |
+| --- | --- | --- | --- | --- |
+| One sender, unchanged | none | 9.78 ms | 11.14 ms | 0 of 60 |
+| Unchanged | none | 139.27 ms | 169.40 ms | 0 of 480 |
+| 1 ms Windows timer resolution only | none | 35.84 ms | 41.64 ms | 0 of 480 |
+| WAL cache only | none | 64.67 ms | 78.14 ms | 0 of 480 |
+| In-process queue, write transaction only | none | 88.83 ms | 125.57 ms | 0 of 480 |
+| In-process queue, prewarm read and write | none | 30.35 ms | 33.21 ms | 0 of 320 |
+| Same queue plus 1 ms timer | none | 31.35 ms | 35.93 ms | 0 of 320 |
+| Unchanged | every 2 s | 124.02 ms | 152.16 ms | 0 of 320 |
+| In-process queue, prewarm read and write | every 2 s | 38.12 ms | 49.53 ms | 0 of 320 |
+
+- **Cause.** The senders share one cache database, and all eight start on the
+  same tick. A sender that finds the cache locked waits in SQLite's busy
+  handler, which sleeps and polls. At the default Windows timer resolution
+  a short sleep lasts far longer than requested, so the lock sits idle between
+  senders. In section 8's control A, sends in a burst finish about 18 ms apart,
+  while one uncontended send takes about 7 ms.
+- **Not the cause.** The durable commit takes about 2 ms uncontended. Lookups
+  already use one clock transaction, so the Tier 1 two-transaction pattern does
+  not describe the current adapter.
+- **Candidate for review.** A bounded, fair, in-process queue per cache file,
+  held for the prewarm read and for the write transaction, never for a replay.
+  `BEGIN IMMEDIATE`, `synchronous=FULL`, the rollback journal and the durable
+  clock would stay as they are. The queue wait would count against the
+  existing 100 ms limit, so a lookup would still fail closed. Separate processes would
+  still poll.
+- **Gate.** The runbook requires review of a measured design before lock
+  ordering changes. If accepted, the change needs its own pull request, tests
+  and a new service-account run; sections 7 and 8 describe the current code only.
