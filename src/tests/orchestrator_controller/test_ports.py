@@ -963,6 +963,7 @@ def test_ic25_records_outside_a_backup_are_imported_once_after_restore(tmp_path,
         if live.exists():
             live.rename(state / f"damaged-{name}")
     shutil.copyfile(tmp_path / "backup.db", state / "c.db")
+    (state / "c.db").chmod(0o600)  # the restore procedure requires a private file
     shutil.copytree(evidence, spool)
     restored = ControllerStore(state / "c.db", clock=clock, busy_timeout=0.05)
     report = restored.drain_refusal_spool()
