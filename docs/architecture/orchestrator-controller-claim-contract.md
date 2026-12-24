@@ -285,6 +285,8 @@ The fixed event id has two halves: one names the store, the other is a number th
 goes up by one per record. A review has its own audit row, with the same number and the
 reviewed event id in its outcome (`reviewed:<event-id>`). A record waits until that
 review row exists, and a new refusal gets the next number only when no record waits.
+Both answers come from one read of `audit`, so a record that another process imports at
+that moment is not stepped over.
 There is no separate counter that a restored backup could turn back, so records from a
 newer spool wait as soon as any write imports them, in any order. If several wait, the
 newest is shown first. A record is shown again only when the backup lacks its review.

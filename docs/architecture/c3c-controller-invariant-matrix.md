@@ -262,6 +262,7 @@ These limit the IC-25 guarantee. They do not change its status or the counts.
   `::test_ic25_the_drain_reports_nothing_until_moved_files_are_durable`,
   `::test_ic25_a_late_copy_of_a_reviewed_record_does_not_reopen_it`,
   `::test_ic25_the_waiting_record_is_found_with_an_index`,
+  `::test_ic25_a_record_imported_during_the_lookup_is_not_stepped_over`,
   `::test_ic25_a_new_spool_folder_is_durable_before_a_refusal_counts`,
   `::test_ic25_a_full_disk_keeps_the_refusal_in_the_spool`,
   `::test_ic25_a_verified_refusal_that_cannot_be_flushed_leaves_no_file`,
