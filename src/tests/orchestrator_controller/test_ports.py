@@ -6,7 +6,7 @@ import os
 import shutil
 import sqlite3
 import stat
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -970,6 +970,138 @@ def test_ic25_records_outside_a_backup_are_imported_once_after_restore(tmp_path,
     imported = [row[1] for row in restored._read_all("audit")]
     assert sorted(imported) == sorted([path.stem for path in waiting] + [leftover.stem])
     restored.close()
+
+
+def _refuse_under_contention(tmp_path, store: ControllerStore, operation: str) -> None:
+    """Record one refusal while another connection holds the write lock."""
+    blocker = _hold_write_lock(tmp_path)
+    try:
+        store.record_refusal(operation, "agent-a", "capability.invalid")
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+
+
+@pytest.mark.parametrize(
+    ("operation", "audited"),
+    [("a" * 5000, "unknown"), ("a" * 65, "unknown"), ("a" * 64, "a" * 64),
+     ("\U00020000" * 64, "\U00020000" * 64), ("\U00020000" * 5000, "unknown")],
+    ids=["very-long", "one-over", "at-limit", "wide-at-limit", "wide-very-long"],
+)
+def test_ic25_every_spooled_record_is_one_the_drain_accepts(tmp_path, clock, operation, audited) -> None:
+    """IC-25: any operation text under lock contention still reaches the audit table."""
+    store = _contended_store(tmp_path, clock)
+    _refuse_under_contention(tmp_path, store, operation)
+    declare(store)
+    assert _audit_outcomes(store) == [("agent-a", audited, "refused:capability.invalid")]
+    assert _rejected(tmp_path) == {}
+    store.close()
+
+
+@pytest.mark.parametrize("moment", [datetime(1969, 12, 31, tzinfo=UTC), datetime(2026, 1, 1)],
+                         ids=["before-epoch", "naive"])
+def test_ic25_refusal_with_an_unusable_clock_is_busy_not_spooled(tmp_path, clock, moment) -> None:
+    """IC-25: a record the drain would never import is not spooled; the caller gets 503."""
+    store = _contended_store(tmp_path, clock)
+    clock.now = moment
+    with pytest.raises(ClaimRefused) as caught:
+        _refuse_under_contention(tmp_path, store, "claim")
+    assert caught.value.code == "controller.busy"
+    assert _spool_files(tmp_path) == []
+    store.close()
+
+
+def test_ic25_no_directory_is_listed_while_the_write_lock_is_held(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: files are chosen before BEGIN, however many cannot be imported."""
+    store = _contended_store(tmp_path, clock)
+    held = _spool_many(store, tmp_path, _BOUND * 2)
+    _spool_many(store, tmp_path, 5, start=10_000)
+    for number in range(50):
+        (held[0].parent / f".event-{number:032x}.tmp").write_text("partial", encoding="utf-8")
+        (held[0].parent / f"note-{number}").write_text("unrelated", encoding="utf-8")
+    _unreadable(monkeypatch, {path.name for path in held})
+    listed: list[bool] = []
+    for name in ("scandir", "listdir"):
+        def watching(*args, _real=getattr(os, name)):
+            """Note whether a transaction is open, then list."""
+            listed.append(store._db.in_transaction)
+            return _real(*args)
+
+        monkeypatch.setattr(os, name, watching)
+    for _ in range(4):
+        declare(store)
+    assert listed and not any(listed)
+    assert len(store._read_all("audit")) == 5
+    store.close()
+
+
+def test_ic25_a_held_write_lock_keeps_the_retry_order(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: a transaction that never starts does not reorder the unreadable records."""
+    store = _contended_store(tmp_path, clock)
+    held = _spool_many(store, tmp_path, _BOUND + 8)
+    _unreadable(monkeypatch, {path.name for path in held})
+    declare(store)
+    declare(store)
+    order = list(store._spool_deferred)
+    blocker = _hold_write_lock(tmp_path)
+    try:
+        with pytest.raises(ClaimRefused):
+            declare(store)
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+    assert order and list(store._spool_deferred) == order
+    store.close()
+
+
+def test_ic25_a_chosen_file_that_is_gone_is_passed_over(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: a file consumed between the listing and the read fails nothing."""
+    store = _contended_store(tmp_path, clock)
+    (gone,) = _spool_many(store, tmp_path, 1)
+    real = store._next_spool_names
+
+    def choose_then_consume() -> list[str]:
+        """Choose, then let another consumer take the file."""
+        names = real()
+        gone.unlink(missing_ok=True)
+        return names
+
+    monkeypatch.setattr(store, "_next_spool_names", choose_then_consume)
+    declare(store)
+    assert store._read_all("audit") == [] and not store._spool_deferred
+    store.close()
+
+
+def _leftover_temporary(store, tmp_path, *, keep: int | None = None) -> Path:
+    """Leave a temporary spool file as a crash before the rename would, cut to ``keep`` bytes."""
+    (record,) = _spool_many(store, tmp_path, 1, start=60_000)
+    temporary = record.with_name(f".{record.stem}.tmp")
+    temporary.write_bytes(record.read_bytes()[:keep])
+    record.unlink()
+    return temporary
+
+
+@pytest.mark.parametrize(("keep", "imported", "set_aside"), [(None, 1, 0), (40, 0, 1)],
+                         ids=["complete", "partial"])
+def test_ic25_drain_method_counts_a_leftover_temporary_file(
+    tmp_path, clock, keep, imported, set_aside,
+) -> None:
+    """IC-25: the spool is not reported empty while a temporary or other file is in it.
+
+    Renaming the temporary file to its record name imports a complete record once and sets
+    a partial one aside.
+    """
+    store = _contended_store(tmp_path, clock)
+    temporary = _leftover_temporary(store, tmp_path, keep=keep)
+    (temporary.parent / "note").write_text("unrelated", encoding="utf-8")
+    report = store.drain_refusal_spool()
+    assert (report.remaining, report.rejected, report.other) == (0, 0, 2)
+    temporary.rename(temporary.with_name(f"{temporary.name[1:-4]}.json"))
+    for _ in range(2):
+        report = store.drain_refusal_spool()
+        assert (report.remaining, report.rejected, report.other) == (0, set_aside, 1)
+        assert len(store._read_all("audit")) == imported
+    store.close()
 
 
 def test_refusal_messages_carry_only_the_code(store, clock, grants) -> None:

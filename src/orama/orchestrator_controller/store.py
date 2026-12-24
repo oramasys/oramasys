@@ -63,6 +63,7 @@ _SPOOL_KEYS = frozenset(
     {"store_id", "event_id", "actor", "action", "outcome", "policy_version", "occurred_at"}
 )
 _SPOOL_MAX_BYTES = 4096
+_MAX_ACTION_CHARS = 64  # a longer operation name is audited as ``unknown``
 _SQLITE_INT_MAX = 2**63 - 1
 _MICRO = timedelta(microseconds=1)
 _READABLE_TABLES = frozenset(
@@ -163,6 +164,7 @@ class SpoolReport:
 
     remaining: int  # spooled records still waiting in the spool
     rejected: int  # files set aside in the spool's ``rejected`` subfolder
+    other: int  # every other entry, such as a temporary file left by a crash
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,8 +272,12 @@ class ControllerStore:
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
-        """Run one ``BEGIN IMMEDIATE`` transaction; a lock timeout refuses ``controller.busy``."""
+        """Run one ``BEGIN IMMEDIATE`` transaction; a lock timeout refuses ``controller.busy``.
+
+        Spooled files are chosen before ``BEGIN`` so no directory is listed under the write lock.
+        """
         with self._lock:
+            names = self._next_spool_names()
             try:
                 self._db.execute("BEGIN IMMEDIATE")
             except sqlite3.OperationalError as error:
@@ -279,7 +285,7 @@ class ControllerStore:
                     raise ClaimRefused("controller.busy") from error
                 raise
             try:
-                drained = self._drain_refusal_spool(self._db)
+                drained = self._drain_refusal_spool(self._db, names)
                 yield self._db
             except BaseException:
                 self._db.execute("ROLLBACK")
@@ -741,17 +747,19 @@ class ControllerStore:
         """Audit a refused request without proof material (IC-25).
 
         ``principal_hint`` is stored only when it is a valid opaque identifier; otherwise the
-        actor is recorded as ``unknown``. When the write lock cannot be obtained, the record is
+        actor is recorded as ``unknown``. So is an ``operation`` that is not an identifier of
+        at most 64 characters. When the write lock cannot be obtained, the record is
         spooled durably next to the store and enters ``audit`` in a later write transaction
         (each takes at most ``SPOOL_DRAIN_LIMIT`` files), so the refusal keeps its own code and
         its audit row is never dropped. If the record can be neither written nor spooled, the
-        caller gets ``controller.busy`` instead of an unaudited refusal.
+        caller gets ``controller.busy`` instead of an unaudited refusal. That includes a record
+        the drain would not accept, such as one stamped by an unusable clock.
         """
         try:
             actor = validate_opaque_id(principal_hint, "principal")
         except ValueError:
             actor = "unknown"
-        action = operation if isinstance(operation, str) and operation.isidentifier() else "unknown"
+        action = operation if _is_action(operation) else "unknown"
         ClaimRefused(code)  # validates the code against the closed vocabulary
         try:
             with self._tx() as db:
@@ -766,10 +774,16 @@ class ControllerStore:
     def _spool_refusal(self, *, actor: str, action: str, outcome: str) -> None:
         """Durably park one refusal audit record; refuse ``controller.busy`` if that fails."""
         event_id = f"event-{secrets.token_hex(16)}"
+        try:
+            occurred = to_micros(self._clock())
+        except ValueError as error:
+            raise ClaimRefused("controller.busy") from error
         record = {"store_id": self._store_id, "event_id": event_id, "actor": actor,
                   "action": action, "outcome": outcome,
-                  "policy_version": POLICY_VERSION, "occurred_at": to_micros(self._clock())}
+                  "policy_version": POLICY_VERSION, "occurred_at": occurred}
         data = canonical_json(record).encode("utf-8")
+        if len(data) > _SPOOL_MAX_BYTES or _spooled_row(record, self._store_id) is None:
+            raise ClaimRefused("controller.busy")  # never park a record that cannot be imported
         try:
             self._ensure_spool_directory()
             temporary = self._spool / f".{event_id}.tmp"
@@ -792,8 +806,8 @@ class ControllerStore:
         """Create the private spool directory once; refuse links and widened permissions."""
         _ensure_private_directory(self._spool)
 
-    def _drain_refusal_spool(self, db: sqlite3.Connection) -> list[Path]:
-        """Insert up to ``SPOOL_DRAIN_LIMIT`` spooled records into ``audit``.
+    def _drain_refusal_spool(self, db: sqlite3.Connection, names: list[str]) -> list[Path]:
+        """Insert the records of the chosen spool files ``names`` into ``audit``.
 
         Returns the files to delete after the commit. A bad or foreign file is set aside;
         one that cannot be read just now stays for a later transaction. A filesystem error
@@ -802,12 +816,9 @@ class ControllerStore:
         owner = db.execute("SELECT value FROM controller_meta WHERE key = 'store_id'").fetchone()
         if owner is None:
             return []  # a store without an identity yet cannot own any spooled record
-        try:
-            names = self._next_spool_names()
-        except OSError:
-            return []  # absent, not a directory or unlistable: nothing to do now
         drained = []
         for name in names:
+            self._spool_deferred.pop(name, None)  # only now, so a failed BEGIN keeps the order
             path = self._spool / name
             try:
                 row = _read_spooled_refusal(path, str(owner[0]))
@@ -828,25 +839,27 @@ class ControllerStore:
         return drained
 
     def _next_spool_names(self) -> list[str]:
-        """Pick this transaction's files without sorting or reading the whole backlog.
+        """Choose at most ``SPOOL_DRAIN_LIMIT`` files without sorting or reading the backlog.
 
-        Files not yet tried come first; spare room retries the oldest unreadable ones, so
-        those can never keep later records out.
+        Runs before ``BEGIN``. Files not yet tried come first; spare room retries the oldest
+        unreadable ones, so those can never keep later records out. An absent or unlistable
+        spool yields nothing and never fails the caller.
         """
         names: list[str] = []
-        if not stat.S_ISDIR(os.lstat(self._spool).st_mode):
-            return names
-        with os.scandir(self._spool) as entries:
-            for entry in entries:
-                name = entry.name
-                if (_is_spool_record(name) and name not in self._spool_deferred
-                        and name not in self._spool_stuck):
-                    names.append(name)
-                    if len(names) == SPOOL_DRAIN_LIMIT:
-                        break
-        for name in list(itertools.islice(self._spool_deferred, SPOOL_DRAIN_LIMIT - len(names))):
-            del self._spool_deferred[name]
-            names.append(name)
+        try:
+            if not stat.S_ISDIR(os.lstat(self._spool).st_mode):
+                return names
+            with os.scandir(self._spool) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if (_is_spool_record(name) and name not in self._spool_deferred
+                            and name not in self._spool_stuck):
+                        names.append(name)
+                        if len(names) == SPOOL_DRAIN_LIMIT:
+                            break
+        except OSError:
+            return []
+        names.extend(itertools.islice(self._spool_deferred, SPOOL_DRAIN_LIMIT - len(names)))
         return names
 
     def _set_aside(self, name: str) -> None:
@@ -891,6 +904,8 @@ class ControllerStore:
         return SpoolReport(
             remaining=len(_list_names(self._spool, _is_spool_record)),
             rejected=len(_list_names(self._spool / _SPOOL_REJECTED, lambda name: True)),
+            other=len(_list_names(
+                self._spool, lambda name: name != _SPOOL_REJECTED and not _is_spool_record(name))),
         )
 
 
@@ -906,6 +921,11 @@ def _ensure_private_directory(path: Path) -> None:
         raise NotADirectoryError(f"{path.name} is not a directory")
     if os.name == "posix" and (stat.S_IMODE(status.st_mode) & 0o077 or status.st_uid != os.geteuid()):
         raise PermissionError(f"{path.name} is not private to the controller")
+
+
+def _is_action(value: object) -> bool:
+    """Return whether an operation name may be stored as an audit action."""
+    return isinstance(value, str) and len(value) <= _MAX_ACTION_CHARS and value.isidentifier()
 
 
 def _is_spool_record(name: str) -> bool:
@@ -938,8 +958,7 @@ def _read_spooled_refusal(path: Path, store_id: str) -> tuple[str, str, str, str
 
     Never raises for file content: ``None`` means the file is bad and is set aside for review.
     ``OSError`` means it could not be read just now (or is gone) and says nothing about the
-    content. ``occurred_at`` is capped at SQLite's signed 64-bit maximum
-    so the later insert cannot overflow.
+    content.
     """
     status = os.lstat(path)
     try:
@@ -953,6 +972,18 @@ def _read_spooled_refusal(path: Path, store_id: str) -> tuple[str, str, str, str
     except (ValueError, RecursionError):
         # RecursionError is not a ValueError: deeply nested JSON must not block writes
         return None
+    row = _spooled_row(record, store_id)
+    if row is None or path.name != f"{row[0]}.json":
+        return None
+    return row
+
+
+def _spooled_row(record: object, store_id: str) -> tuple[str, str, str, str, str, int] | None:
+    """Return a decoded spool record as an audit row, or ``None`` if ``store_id`` may not import it.
+
+    The writer and the reader both apply this rule. ``occurred_at`` is capped at SQLite's
+    signed 64-bit maximum so the later insert cannot overflow.
+    """
     if not isinstance(record, dict) or set(record) != _SPOOL_KEYS:
         return None
     if record["store_id"] != store_id:
@@ -961,14 +992,12 @@ def _read_spooled_refusal(path: Path, store_id: str) -> tuple[str, str, str, str
     outcome, policy, occurred = record["outcome"], record["policy_version"], record["occurred_at"]
     if not isinstance(event_id, str) or _SPOOL_EVENT_ID.fullmatch(event_id) is None:
         return None
-    if path.name != f"{event_id}.json":
-        return None
     if actor != "unknown":
         try:
             validate_opaque_id(actor, "principal")
         except ValueError:
             return None
-    if not isinstance(action, str) or not action.isidentifier():
+    if not _is_action(action):
         return None
     if not isinstance(outcome, str) or not outcome.startswith("refused:"):
         return None
