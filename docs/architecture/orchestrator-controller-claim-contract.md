@@ -279,8 +279,8 @@ opening the store alone does not empty a large spool.
 Known limits: the spool's total size on disk, including `rejected` and temporary
 files left by a crash, is not capped, and the listing made before the write lock
 still grows with files that cannot be imported (unreadable, unmovable, temporary
-or unrelated). It delays the caller, not other writers. The host owner must watch
-the spool.
+or unrelated). It delays the calls of that store instance, not writers in other
+processes. The host owner must watch the spool.
 
 ## 8. Outbox and egress
 
