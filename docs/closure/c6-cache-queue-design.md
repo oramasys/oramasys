@@ -50,6 +50,10 @@ Adapter instances in one process that open the same cache file share one queue.
   its queue time, SQLite's waits at `BEGIN` and `COMMIT` and, if needed, its
   second attempt. A refusal at `COMMIT` can happen where `main` would have
   waited longer and succeeded.
+- The allowance counts the elapsed time of those steps, not only the waiting:
+  opening the connection, reading the row and the disk write at `COMMIT` use it
+  up too. With a slow disk, a later step can have little or no wait left and be
+  refused where `main`, with a separate wait per cache access, would succeed.
 - It is not a hard ceiling. SQLite's busy handler sleeps in steps, and at the
   default Windows timer resolution each step can last longer than requested, so
   the wait that uses up the allowance can run well past it. Later steps of that
