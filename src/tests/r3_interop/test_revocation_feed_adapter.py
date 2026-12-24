@@ -13,6 +13,7 @@ from contextlib import closing
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -1393,6 +1394,13 @@ def test_whole_lookup_waits_at_most_one_limit(
     # A long limit keeps scheduling noise small next to one extra wait.
     monkeypatch.setattr(MODULE, "CACHE_LOCK_WAIT_SECONDS", 1.0, raising=False)
     errors: list[BaseException] = []
+    limits: dict[int, list[float]] = {}
+    turn = reader._gate.turn
+
+    def recorded(limit: float, **kwargs: Any) -> Any:
+        """Note the wait each caller still had when it joined the queue."""
+        limits.setdefault(threading.get_ident(), []).append(limit)
+        return turn(limit, **kwargs)
 
     def hold() -> None:
         """Keep holder failures visible to the test owner."""
@@ -1405,33 +1413,54 @@ def test_whole_lookup_waits_at_most_one_limit(
     thread.start()
     try:
         assert entered.wait(30)
+        monkeypatch.setattr(reader._gate, "turn", recorded)
         answers, elapsed = lookups_together([reader] * callers)
+        monkeypatch.setattr(reader._gate, "turn", turn)
     finally:
         release.set()
         thread.join(60)
     assert not thread.is_alive() and not errors
     assert answers == ["unavailable"] * callers
-    assert max(elapsed) < 1.8
+    assert len(limits) == callers
+    for first, second in limits.values():
+        # A lookup holder blocks the read, which then leaves nothing for the transaction.
+        assert first == 1.0 and second <= (0.0 if holder == "lookup" else first)
+    # Loose on purpose: only catches callers waiting one after another (about 8 seconds).
+    assert max(elapsed) < 4
     assert reader.revoked("safe", ISSUER) is False
 
 
 def test_queue_and_sqlite_waits_share_one_limit(
     world: World, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A real queue wait followed by a real foreign lock still ends at the one limit."""
-    import time as wall
-
+    """What a real queue wait uses up is no longer available to a real foreign lock."""
     _, _, _, _, adapter, signed = world
     lookup = adapter()
     lookup.refresh(*signed())
-    monkeypatch.setattr(MODULE, "CACHE_LOCK_WAIT_SECONDS", 1.0)
-    held = threading.Event()
+    clock = [1000.0]
+    monkeypatch.setattr(MODULE, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    # Long for the queue, so a slow machine cannot time out there; half a second stays.
+    monkeypatch.setattr(MODULE, "CACHE_LOCK_WAIT_SECONDS", 32.0)
+    held, queued = threading.Event(), threading.Event()
+    wait_for, connect = lookup._gate._changed.wait_for, lookup._connect
+    opened: list[float] = []
+
+    def waiting(*args: Any) -> Any:
+        """Report the waiter while it still owns the condition, so no release can slip by."""
+        queued.set()
+        return wait_for(*args)
+
+    def recorded(timeout: float | None = None) -> sqlite3.Connection:
+        """Note the wait SQLite is given."""
+        opened.append(timeout)
+        return connect(timeout)
 
     def hold() -> None:
-        """Use up part of the limit in the queue."""
+        """Release only after the waiter queued and 31.5 seconds passed on its clock."""
         with lookup._gate.turn(30):
             held.set()
-            wall.sleep(0.5)
+            assert queued.wait(30)
+            clock[0] += 31.5
 
     # This connection never joins the queue, exactly like another process.
     with closing(sqlite3.connect(lookup.cache_path, isolation_level=None)) as foreign:
@@ -1439,15 +1468,16 @@ def test_queue_and_sqlite_waits_share_one_limit(
         holder = threading.Thread(target=hold, daemon=True)
         holder.start()
         assert held.wait(30)
-        began = wall.monotonic()
+        monkeypatch.setattr(lookup._gate._changed, "wait_for", waiting)
+        monkeypatch.setattr(lookup, "_connect", recorded)
         with pytest.raises(sqlite3.OperationalError) as caught:
             with lookup._transaction():
                 pytest.fail("entered while another connection held the lock")
-        # Without the shared limit this takes at least 1.4 seconds.
-        assert 0.5 < wall.monotonic() - began < 1.35
+        assert opened == [0.5]
         assert caught.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
         holder.join(30)
         foreign.execute("ROLLBACK")
+    monkeypatch.setattr(lookup, "_connect", connect)
     assert lookup.revoked("safe", ISSUER) is False
 
 
@@ -1671,3 +1701,112 @@ def test_snapshots_that_keep_changing_refuse_the_lookup(
     unavailable(reader)
     assert refreshes == [] and all(lock_free)
     assert reader.revoked("two", ISSUER) is True
+
+
+def recorded_waits(
+    lookup: Any, monkeypatch: pytest.MonkeyPatch, cost: float,
+) -> tuple[list[tuple[str, float]], list[bool]]:
+    """Run the cache on a controlled clock and record the wait each step is allowed.
+
+    Every snapshot read, BEGIN and COMMIT costs ``cost`` seconds while the returned switch
+    is on. An "open" entry is a connection's lock wait, a "commit" entry the one set for COMMIT.
+    """
+    clock, waits, recording = [1000.0], [], [True]
+    connect = sqlite3.connect
+
+    class Timed(sqlite3.Connection):
+        """Advance the controlled clock at every statement that could wait."""
+
+        def execute(self, sql: str, *args: Any) -> sqlite3.Cursor:
+            """Record the COMMIT wait and charge the statement's cost."""
+            if recording[0]:
+                if sql.startswith("PRAGMA busy_timeout="):
+                    waits.append(("commit", int(sql.partition("=")[2]) / 1000))
+                if sql.startswith(("SELECT raw_state", "BEGIN", "COMMIT")):
+                    clock[0] += cost
+            return super().execute(sql, *args)
+
+    def timed(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        """Record the wait this connection opens with."""
+        if recording[0]:
+            waits.append(("open", kwargs["timeout"]))
+        return connect(*args, factory=Timed, **kwargs)
+
+    monkeypatch.setattr(MODULE, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(MODULE, "CACHE_LOCK_WAIT_SECONDS", 1.0)
+    monkeypatch.setattr(MODULE.sqlite3, "connect", timed)
+    return waits, recording
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_one_allowance_spans_every_step_of_a_lookup(
+    world: World, monkeypatch: pytest.MonkeyPatch, changed: bool,
+) -> None:
+    """Read, BEGIN, COMMIT and a second attempt each get only what the earlier ones left."""
+    producer, _, _, _, adapter, signed = world
+    reader, writer = adapter(), adapter()
+    reader.refresh(*signed())
+    producer.append_revocation("grant", "late", signer=Signer())
+    newer = signed()
+    waits, recording = recorded_waits(reader, monkeypatch, 0.125)
+
+    def publish() -> None:
+        """Publish a newer snapshot without counting the writer's own waits."""
+        recording[0] = False
+        writer.refresh(*newer)
+        recording[0] = True
+
+    if changed:
+        refresh_between_prewarm_and_decision(reader, monkeypatch, [publish])
+    assert reader.revoked("late", ISSUER) is changed
+    first = [("open", 1.0), ("open", 0.875), ("commit", 0.75)]
+    second = [("open", 0.625), ("open", 0.5), ("commit", 0.375)]
+    assert waits == (first + second if changed else first)
+    assert reader._lookup_wait.left is None
+
+
+@pytest.mark.parametrize(("cost", "left"), [(0.625, 0.375), (2.0, 0.0)])
+def test_commit_gets_what_begin_left_of_each_transaction(
+    world: World, monkeypatch: pytest.MonkeyPatch, cost: float, left: float,
+) -> None:
+    """Outside a lookup each transaction has one limit for BEGIN and COMMIT together."""
+    lookup = world[4]()
+    waits, _ = recorded_waits(lookup, monkeypatch, cost)
+    for _ in range(2):
+        with lookup._transaction():
+            pass
+    assert waits == [("open", 1.0), ("commit", left)] * 2
+
+
+def test_commit_blocked_by_a_reader_fails_closed_and_frees_the_turn(world: World) -> None:
+    """A COMMIT timeout refuses the lookup, rolls back and leaves the cache usable."""
+    _, _, now, _, adapter, signed = world
+    lookup = adapter()
+    lookup.refresh(*signed())
+    query = "SELECT at FROM observed_clock"
+    with closing(sqlite3.connect(lookup.cache_path, isolation_level=None)) as other:
+        other.execute("BEGIN")
+        before = other.execute(query).fetchone()
+        now[0] += timedelta(seconds=1)
+        unavailable(lookup)
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            with lookup._transaction() as db:
+                db.execute("UPDATE observed_clock SET at=?", (wire.timestamp(now[0]),))
+        assert caught.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        with lookup._gate.turn(0):
+            pass
+        other.execute("ROLLBACK")
+        assert other.execute(query).fetchone() == before
+    assert lookup.revoked("safe", ISSUER) is False
+
+
+def test_a_large_write_takes_no_exclusive_lock_before_commit(world: World) -> None:
+    """A spilling page cache locks out readers, or waits for them, between BEGIN and COMMIT."""
+    lookup = world[4]()
+    query = "SELECT COUNT(*) FROM verified_snapshot"
+    with lookup._transaction() as db:
+        db.execute("INSERT INTO verified_snapshot VALUES ('other', x'', ?)",
+                   (b"x" * (8 * 1024 * 1024),))
+        # Only an exclusive or pending lock refuses a new reader, and both mean waiting.
+        with closing(sqlite3.connect(lookup.cache_path, timeout=0)) as other:
+            assert other.execute(query).fetchone() == (0,)

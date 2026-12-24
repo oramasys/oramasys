@@ -16,7 +16,8 @@ Freshness and the clock high-water mark are still checked per lookup.
 Instances in one process that share a cache file take turns before touching it, because
 SQLite's own lock wait sleeps and polls, which is slow at the default Windows timer
 resolution. The turn is only an optimization: BEGIN IMMEDIATE still serializes processes.
-One lookup has one bounded lock wait, shared by its cache read, its queueing and SQLite.
+One lookup has one lock-wait allowance, shared by its cache read, its queueing, SQLite's
+BEGIN and COMMIT and any second attempt. SQLite sleeps in steps that can run past it.
 """
 from __future__ import annotations
 
@@ -52,6 +53,7 @@ _LOG = logging.getLogger(__name__)
 
 # Lock wait for one whole lookup, or for each separate cache access of a refresh. It covers
 # queueing here plus SQLite's own lock wait, not signature work or a shared snapshot replay.
+# It is what SQLite is asked for; its sleeps can last longer, above all on Windows.
 CACHE_LOCK_WAIT_SECONDS = 0.1
 
 
@@ -296,20 +298,36 @@ class RevocationFeedAdapter:
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
-        """Serialize cache writers and always roll back interrupted work."""
+        """Serialize cache writers and always roll back interrupted work.
+
+        BEGIN and COMMIT share one lock wait; the caller's work between them is not counted.
+        """
         limit, started = self._wait_left(), time.monotonic()
         with self._gate.turn(limit) as left, closing(self._connect(left)) as db:
+            # A large write must not spill: that would wait for readers before COMMIT.
+            # SQLite ignores this setting once a transaction is open.
+            db.execute("PRAGMA cache_spill=OFF")
             try:
                 db.execute("BEGIN IMMEDIATE")
             finally:
                 self._charge_wait(limit, started)
+            commit_wait = max(0.0, limit - (time.monotonic() - started))
             try:
                 yield db
-                db.execute("COMMIT")
+                self._commit(db, commit_wait)
             except BaseException:
                 if db.in_transaction:
                     db.execute("ROLLBACK")
                 raise
+
+    def _commit(self, db: sqlite3.Connection, limit: float) -> None:
+        """Commit, waiting for readers only as long as ``limit``; zero means one attempt."""
+        db.execute(f"PRAGMA busy_timeout={int(limit * 1000)}")
+        started = time.monotonic()
+        try:
+            db.execute("COMMIT")
+        finally:
+            self._charge_wait(limit, started)
 
     def _read_snapshot(self) -> tuple[Any, Any] | None:
         """Read the raw cached snapshot row without verifying it or taking the write lock.
