@@ -1665,10 +1665,12 @@ def refresh_between_prewarm_and_decision(
     original = reader._prewarm
 
     def prewarm(now: datetime) -> None:
-        """Finish the real prewarm, then let another writer publish a newer snapshot."""
-        original(now)
-        if refreshes:
-            refreshes.pop(0)()
+        """Finish the real prewarm, even a failing one, then let another writer publish."""
+        try:
+            original(now)
+        finally:
+            if refreshes:
+                refreshes.pop(0)()
 
     monkeypatch.setattr(reader, "_prewarm", prewarm)
 
@@ -1709,6 +1711,244 @@ def test_snapshots_that_keep_changing_refuse_the_lookup(
     unavailable(reader)
     assert refreshes == [] and all(lock_free)
     assert reader.revoked("two", ISSUER) is True
+
+
+def expired_unmemoized(world: World) -> tuple[Any, Any]:
+    """Return a ready reader, and a writer, whose cached snapshot expired before the reader saw it."""
+    producer, _, time, _, adapter, signed = world
+    producer.append_revocation("grant", "early", signer=Signer())
+    reader, writer = adapter(), adapter()
+    reader.refresh(*signed())
+    time[0] += timedelta(seconds=1)
+    writer.refresh(*signed())
+    time[0] += timedelta(seconds=61)
+    return reader, writer
+
+
+def prewarms(reader: Any, monkeypatch: pytest.MonkeyPatch) -> list[datetime]:
+    """Record one entry per lookup pass."""
+    original = reader._prewarm
+    passes: list[datetime] = []
+
+    def prewarm(now: datetime) -> None:
+        """Count the pass before running the real preparation."""
+        passes.append(now)
+        original(now)
+
+    monkeypatch.setattr(reader, "_prewarm", prewarm)
+    return passes
+
+
+def overwrite(reader: Any, raw: bytes | str, events: list[dict[str, Any]]) -> None:
+    """Replace the cached row directly, as no honest refresh would."""
+    feed = b"[" + b",".join(wire.canonical_bytes(event) for event in events) + b"]"
+    with closing(sqlite3.connect(reader.cache_path, isolation_level=None)) as db:
+        db.execute("UPDATE verified_snapshot SET raw_state=?, feed=?", (raw, feed))
+
+
+@pytest.mark.parametrize(("grant", "revoked"), [("late", True), ("safe", False)])
+def test_replaced_expired_snapshot_is_decided_in_the_same_lookup(
+    world: World, monkeypatch: pytest.MonkeyPatch, grant: str, revoked: bool,
+) -> None:
+    """A fresh snapshot published after an expired one failed preparation is verified unlocked."""
+    producer, _, _, _, _, signed = world
+    reader, writer = expired_unmemoized(world)
+    producer.append_revocation("grant", "late", signer=Signer())
+    newer = signed()
+    passes = prewarms(reader, monkeypatch)
+    refresh_between_prewarm_and_decision(reader, monkeypatch, [lambda: writer.refresh(*newer)])
+    lock_free = lock_probe(reader, monkeypatch)
+    checked = dict(reader._event_crypto)
+    assert checked
+    assert reader.revoked(grant, ISSUER) is revoked
+    assert len(passes) == 2 and lock_free == [True, True]
+    # Neither an expired snapshot nor a newer one is a trust failure.
+    assert dict(reader._event_crypto) == checked
+
+
+def test_unchanged_expired_snapshot_is_refused_in_one_pass(
+    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Without a replacement the preparation error stands and nothing is retried."""
+    reader, _ = expired_unmemoized(world)
+    passes = prewarms(reader, monkeypatch)
+    lock_free = lock_probe(reader, monkeypatch)
+    with caplog.at_level(logging.WARNING), pytest.raises(MODULE.RevocationUnavailable) as caught:
+        reader.revoked("safe", ISSUER)
+    assert type(caught.value) is MODULE.RevocationUnavailable
+    assert str(caught.value) == "revocation feed lookup failed"
+    assert caplog.messages == ["revocation lookup failed closed: PublicationRefused"]
+    assert len(passes) == 1 and lock_free == [True]
+
+
+def test_unchanged_snapshot_raises_the_preparation_error_itself(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A trust refusal for unchanged bytes reaches the caller as the same object."""
+    reader, _ = expired_unmemoized(world)
+    refusal = MODULE.RevocationUnavailable("synthetic trust refusal")
+
+    def refuse(*args: Any) -> None:
+        """Fail preparation with one identifiable error."""
+        raise refusal
+
+    monkeypatch.setattr(reader, "_verify", refuse)
+    passes = prewarms(reader, monkeypatch)
+    with pytest.raises(MODULE.RevocationUnavailable) as caught:
+        reader.revoked("safe", ISSUER)
+    assert caught.value is refusal and len(passes) == 1
+
+
+@pytest.mark.parametrize("replacement", ["expired", "invalid"])
+def test_unverifiable_replacement_of_a_failed_snapshot_is_refused(
+    world: World, monkeypatch: pytest.MonkeyPatch, replacement: str,
+) -> None:
+    """The second pass verifies the replacement fully and refuses a bad one."""
+    producer, _, time, _, _, signed = world
+    reader, _ = expired_unmemoized(world)
+    producer.append_revocation("grant", "late", signer=Signer())
+    if replacement == "expired":
+        raw, events = signed(at=time[0] - timedelta(seconds=61))
+    else:
+        raw, events = signed()
+        raw = resign(raw, head_event_digest="sha256:" + "0" * 64)
+    passes = prewarms(reader, monkeypatch)
+    refresh_between_prewarm_and_decision(reader, monkeypatch, [lambda: overwrite(reader, raw, events)])
+    lock_free = lock_probe(reader, monkeypatch)
+    with pytest.raises(MODULE.RevocationUnavailable) as caught:
+        reader.revoked("safe", ISSUER)
+    assert type(caught.value) is MODULE.RevocationUnavailable
+    assert len(passes) == 2 and lock_free == [True, True]
+
+
+@pytest.mark.parametrize("first", ["fresh", "expired"])
+def test_snapshot_replaced_again_during_the_retry_is_refused(
+    world: World, monkeypatch: pytest.MonkeyPatch, first: str,
+) -> None:
+    """A second change ends the lookup with a retryable refusal after two passes."""
+    producer, _, time, _, _, signed = world
+    reader, writer = expired_unmemoized(world)
+    producer.append_revocation("grant", "one", signer=Signer())
+    one = signed(at=time[0] if first == "fresh" else time[0] - timedelta(seconds=61))
+    producer.append_revocation("grant", "two", signer=Signer())
+    two = signed()
+    passes = prewarms(reader, monkeypatch)
+    refreshes = [lambda: overwrite(reader, *one), lambda: writer.refresh(*two)]
+    refresh_between_prewarm_and_decision(reader, monkeypatch, refreshes)
+    lock_free = lock_probe(reader, monkeypatch)
+    with pytest.raises(MODULE._SnapshotChanged):
+        reader.revoked("two", ISSUER)
+    assert len(passes) == 2 and refreshes == [] and lock_free == [True, True]
+    assert reader.revoked("two", ISSUER) is True
+
+
+@pytest.mark.parametrize(("fault", "at"), [
+    ("outage", 1), ("outage", 2), ("retired", 1), ("retired", 2), ("replaced", 1), ("replaced", 2),
+])
+def test_trust_failure_is_final_even_when_the_snapshot_was_replaced(
+    world: World, monkeypatch: pytest.MonkeyPatch, fault: str, at: int,
+) -> None:
+    """One bad trusted answer, before or during replay, refuses without a second pass."""
+    producer, _, _, _, adapter, signed = world
+    producer.append_revocation("grant", "early", signer=Signer())
+    reader, writer = adapter(), adapter()
+    reader.refresh(*signed())
+    reader._snapshot_memo = None
+    producer.append_revocation("grant", "late", signer=Signer())
+    newer = signed()
+    original = reader._keys._public_key_for
+    calls: list[int] = []
+
+    def once(issuer: str, key: str) -> bytes | None:
+        """Give one bad answer at the chosen read, then recover."""
+        calls.append(1)
+        if len(calls) != at:
+            return original(issuer, key)
+        if fault == "outage":
+            raise ValueError("synthetic-trust-outage")
+        return None if fault == "retired" else crypto_sign_seed_keypair(b"2" * 32)[0]
+
+    monkeypatch.setattr(reader._keys, "_public_key_for", once)
+    passes = prewarms(reader, monkeypatch)
+    refresh_between_prewarm_and_decision(reader, monkeypatch, [lambda: writer.refresh(*newer)])
+    assert reader._event_crypto
+    unavailable(reader)
+    assert len(passes) == 1 and not reader._event_crypto
+    assert reader.revoked("late", ISSUER) is True
+
+
+def test_one_threads_failed_preparation_does_not_leak_into_another(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While one lookup holds a failure, another on the same adapter decides in one pass."""
+    reader, writer = expired_unmemoized(world)
+    newer = world[5]()
+    original = reader._prewarm
+    failed, release = threading.Event(), threading.Event()
+    passes: list[str] = []
+    answers: dict[str, bool] = {}
+
+    def prewarm(now: datetime) -> None:
+        """Pause the first lookup after its preparation failed and before it locks."""
+        passes.append(threading.current_thread().name)
+        try:
+            original(now)
+        except Exception:
+            failed.set()
+            assert release.wait(30)
+            raise
+
+    def lookup() -> None:
+        """Record a decision under this thread's name; a refusal records nothing."""
+        answers[threading.current_thread().name] = reader.revoked("early", ISSUER)
+
+    monkeypatch.setattr(reader, "_prewarm", prewarm)
+    first = threading.Thread(target=lookup, name="first", daemon=True)
+    second = threading.Thread(target=lookup, name="second", daemon=True)
+    first.start()
+    try:
+        assert failed.wait(30)
+        writer.refresh(*newer)
+        second.start()
+        second.join(30)
+        assert answers == {"second": True} and passes == ["first", "second"]
+    finally:
+        release.set()
+        first.join(30)
+    assert answers == {"first": True, "second": True}
+    assert passes == ["first", "second", "first"]
+
+
+@pytest.mark.parametrize("row", ["missing", "text", "unread"])
+def test_no_retry_without_replacement_bytes_tied_to_the_failure(
+    world: World, monkeypatch: pytest.MonkeyPatch, row: str,
+) -> None:
+    """A removed or non-byte row, or a failure before any bytes were read, keeps the refusal."""
+    reader, writer = expired_unmemoized(world)
+    newer = world[5]()
+    passes = prewarms(reader, monkeypatch)
+
+    def change() -> None:
+        """Alter the cached row after preparation failed."""
+        if row == "missing":
+            with closing(sqlite3.connect(reader.cache_path, isolation_level=None)) as db:
+                db.execute("DELETE FROM verified_snapshot")
+        elif row == "text":
+            overwrite(reader, "not bytes", [])
+        else:
+            writer.refresh(*newer)
+
+    refresh_between_prewarm_and_decision(reader, monkeypatch, [change])
+    if row == "unread":
+        def broken() -> None:
+            """Fail before any snapshot bytes exist to bind the error to."""
+            raise ValueError("synthetic-read-failure")
+
+        monkeypatch.setattr(reader, "_read_snapshot", broken)
+    with pytest.raises(MODULE.RevocationUnavailable) as caught:
+        reader.revoked("safe", ISSUER)
+    assert type(caught.value) is MODULE.RevocationUnavailable
+    assert len(passes) == 1
 
 
 def recorded_waits(
