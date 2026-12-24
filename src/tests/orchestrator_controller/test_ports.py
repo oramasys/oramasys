@@ -1377,35 +1377,67 @@ def test_ic25_a_chosen_file_that_is_gone_is_passed_over(tmp_path, clock, monkeyp
     store.close()
 
 
-def _leftover_temporary(store, tmp_path, *, keep: int | None = None) -> Path:
-    """Leave a temporary spool file as a crash before the rename would, cut to ``keep`` bytes."""
-    (record,) = _spool_many(store, tmp_path, 1, start=60_000)
-    temporary = record.with_name(f".{record.stem}.tmp")
-    temporary.write_bytes(record.read_bytes()[:keep])
-    record.unlink()
+class _Crash(BaseException):
+    """Stands in for the process ending; no handler in the store catches it."""
+
+
+def _leftover_temporary(store, tmp_path, monkeypatch, *, keep: int | None = None) -> Path:
+    """Let the real writer crash before its rename, then cut its file to ``keep`` bytes."""
+
+    def crash(*args, **kwargs) -> None:
+        """End the save where the rename would start."""
+        raise _Crash
+
+    with monkeypatch.context() as patch, _hold_write_lock(tmp_path):
+        patch.setattr(store_module, "safe_replace", crash)
+        with pytest.raises(_Crash):
+            store.record_refusal("claim", "agent-0", "capability.invalid")
+    (temporary,) = store._spool.glob(".event-*.tmp")
+    temporary.write_bytes(temporary.read_bytes()[:keep])
     return temporary
 
 
 @pytest.mark.parametrize(("keep", "imported", "set_aside"), [(None, 1, 0), (40, 0, 1)],
                          ids=["complete", "partial"])
 def test_ic25_drain_method_counts_a_leftover_temporary_file(
-    tmp_path, clock, keep, imported, set_aside,
+    tmp_path, clock, monkeypatch, keep, imported, set_aside,
 ) -> None:
     """IC-25: the spool is not reported empty while a temporary or other file is in it.
 
-    Renaming the temporary file to its record name imports a complete record once and sets
-    a partial one aside.
+    Renaming a complete one to its saved event id imports it once. The temporary name itself
+    is random and is not the event id. A partial one is set aside.
     """
     store = _contended_store(tmp_path, clock)
-    temporary = _leftover_temporary(store, tmp_path, keep=keep)
+    temporary = _leftover_temporary(store, tmp_path, monkeypatch, keep=keep)
     (temporary.parent / "note").write_text("unrelated", encoding="utf-8")
     report = store.drain_refusal_spool()
     assert (report.remaining, report.rejected, report.other) == (0, 0, 2)
-    temporary.rename(temporary.with_name(f"{temporary.name[1:-4]}.json"))
+    event_id = "event-" + "0" * 32
+    if keep is None:
+        event_id = json.loads(temporary.read_bytes())["event_id"]
+        assert event_id != temporary.name[1:-4]
+    temporary.rename(temporary.with_name(f"{event_id}.json"))
     for _ in range(2):
         report = store.drain_refusal_spool()
         assert (report.remaining, report.rejected, report.other) == (0, set_aside, 1)
         assert len(store._read_all("audit")) == imported
+    store.close()
+
+
+@pytest.mark.parametrize("step", ["rename", "flush"])
+def test_ic25_a_failed_save_leaves_no_temporary_file(tmp_path, clock, grants, monkeypatch, step) -> None:
+    """IC-25: callers who retry while the save keeps failing do not fill the spool."""
+    store = _contended_store(tmp_path, clock)
+
+    def fail(*args, **kwargs) -> None:
+        """Fail like a full or read-only volume."""
+        raise OSError("no space")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(*((store_module, "safe_replace") if step == "rename" else (store_module.os, "fsync")), fail)
+        for _ in range(3):
+            assert _refused(_service(store, clock, grants), raw(), transport=None).code == "controller.busy"
+    assert list(store._spool.iterdir()) == []
     store.close()
 
 

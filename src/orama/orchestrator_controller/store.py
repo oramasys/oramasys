@@ -932,7 +932,12 @@ class ControllerStore:
     # --- IC-25 refusal audit spool ---------------------------------------------------------
 
     def _spool_refusal(self, event_id: str, *, actor: str, action: str, outcome: str) -> None:
-        """Durably park one refusal audit record; refuse ``controller.busy`` if that fails."""
+        """Durably park one refusal audit record; refuse ``controller.busy`` if that fails.
+
+        The temporary file has a random name, so one left by a crash never blocks a later save
+        under the same event id. Its record holds the event id it must be renamed to. If the save
+        fails without a crash the file is removed, so retries cannot fill the spool.
+        """
         try:
             occurred = to_micros(self._clock())
         except ValueError as error:
@@ -952,13 +957,18 @@ class ControllerStore:
                      | getattr(os, "O_BINARY", 0))
             descriptor = os.open(temporary, flags, 0o600)
             try:
-                view = memoryview(data)
-                while view:
-                    view = view[os.write(descriptor, view):]
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-            safe_replace(temporary, self._spool / f"{event_id}.json", durable=True)
+                try:
+                    view = memoryview(data)
+                    while view:
+                        view = view[os.write(descriptor, view):]
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+                safe_replace(temporary, self._spool / f"{event_id}.json", durable=True)
+            except OSError:
+                with suppress(OSError):
+                    temporary.unlink()  # the caller gets controller.busy, not the refusal
+                raise
             _fsync_directory(self._spool)
         except OSError as error:
             raise ClaimRefused("controller.busy") from error
