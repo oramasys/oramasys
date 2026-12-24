@@ -258,6 +258,63 @@ def test_databases_are_created_in_the_named_work_dir(
     assert list(other.iterdir()) == [] and list(work.iterdir()) == []
 
 
+def test_every_database_of_a_real_cell_is_under_the_work_dir(
+    tmp_path: Path, benchmark: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every SQLite file a real cell opens, per-send stores included, is in work_dir."""
+    import sqlite3
+    from urllib.parse import unquote
+
+    work, other, opened = tmp_path / "work", tmp_path / "other", []
+    work.mkdir()
+    other.mkdir()
+    monkeypatch.setattr(benchmark.tempfile, "tempdir", str(other))
+    real_connect = sqlite3.connect
+
+    def connect(database: object, *args: object, **kwargs: object) -> sqlite3.Connection:
+        """Record the database that is opened, then open it."""
+        opened.append(unquote(str(database)).replace("\\", "/"))
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    result = benchmark.measure(events=1, senders=1, sends=2, send_interval=0, refresh_interval=0,
+                               refresher="separate", retries=2, work_dir=work)
+    assert result["outcomes"] == {"sent": 2}
+    for name in ("adapter-attempts.db", "cache.db", "/attempt-0/", "/attempt-1/"):
+        assert any(name in path for path in opened), name
+    assert [path for path in opened if f"{work.as_posix()}/" not in path] == []
+    assert list(other.iterdir()) == []
+
+
+def test_work_dir_lost_between_cells_stops_without_fallback(
+    tmp_path: Path, benchmark: ModuleType, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A later cell fails when the directory is gone; it does not move elsewhere."""
+    work, other, cells = tmp_path / "work", tmp_path / "other", []
+    work.mkdir()
+    other.mkdir()
+    monkeypatch.setattr(benchmark.tempfile, "tempdir", str(other))
+    real_measure = benchmark.measure
+
+    def measure(**kwargs: object) -> object:
+        """Run the cell for real, then remove the directory after the first one."""
+        cells.append(kwargs["events"])
+        result = real_measure(**kwargs)
+        work.rmdir()
+        return result
+
+    monkeypatch.setattr(benchmark, "measure", measure)
+    monkeypatch.setattr(benchmark.sys, "argv", [
+        "bench.py", "--events", "0", "1", "--senders", "1", "--sends", "1", "--send-interval", "0",
+        "--refresh-interval", "0", "--work-dir", str(work)])
+    with pytest.raises(FileNotFoundError):
+        benchmark.main()
+    assert cells == [0, 1]
+    assert capsys.readouterr().out == ""
+    assert list(other.iterdir()) == []
+
+
 @pytest.mark.parametrize("value", ["", "."])
 def test_work_dir_must_be_absolute(
     benchmark: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], value: str
