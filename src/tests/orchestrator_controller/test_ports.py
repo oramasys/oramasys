@@ -338,6 +338,19 @@ class _FailingAttribute:
         raise RuntimeError("broken record")
 
 
+class _NoRoundId:
+    """A resolver record that has no ``round_id`` at all."""
+
+
+class _MissingAttribute:
+    """A resolver record whose ``round_id`` property raises ``AttributeError``."""
+
+    @property
+    def round_id(self) -> str:
+        """Fail like an adapter object with a bug inside."""
+        raise AttributeError("broken record")
+
+
 class _NoIter:
     """A resolver result that is neither a record nor iterable."""
 
@@ -370,6 +383,8 @@ def _assert_round_refusal(store, grants, refusal, before_state, before_audit, co
     lambda: RaisingRoundResolver(RuntimeError("boom")),
     lambda: RoundResolverDouble(_LazyFailure()),
     lambda: RoundResolverDouble(_FailingAttribute()),
+    lambda: RoundResolverDouble([_NoRoundId()]),
+    lambda: RoundResolverDouble([_MissingAttribute()]),
     lambda: RoundResolverDouble(_NoIter()),
 ])
 def test_ic28_every_resolver_failure_is_round_resolution_failed(store, clock, grants, make) -> None:

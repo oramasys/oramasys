@@ -118,7 +118,7 @@ class ControllerService:
         try:
             records = self._round_resolver.resolve(request.correlation_round_ref)
             candidates = _first_two_records(records)
-            found = getattr(candidates[0], "round_id", None) if len(candidates) == 1 else None
+            found = candidates[0].round_id if len(candidates) == 1 else None
         except Exception as error:  # noqa: BLE001 - the resolver and its result are untrusted
             raise ClaimRefused("round.resolution_failed") from error
         if len(candidates) != 1:
