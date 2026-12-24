@@ -17,7 +17,6 @@ import sys
 import tempfile
 import textwrap
 import threading
-import time
 from datetime import timedelta
 from pathlib import Path
 from types import MappingProxyType

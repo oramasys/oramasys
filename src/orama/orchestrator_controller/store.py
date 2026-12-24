@@ -13,7 +13,6 @@ Job-claim leases here are separate from the execution run leases in
 """
 from __future__ import annotations
 
-import contextlib
 import hmac
 import itertools
 import json
