@@ -214,7 +214,7 @@ def test_receipt_carries_invocation_without_changing_results(
 
     launched = ["py.exe", "-I", "bench.py", "--senders", "1", "--sends", "1"]
     monkeypatch.setattr(benchmark.sys, "argv", launched[2:])
-    monkeypatch.setattr(benchmark.sys, "orig_argv", launched, raising=False)
+    monkeypatch.setattr(benchmark.sys, "orig_argv", launched)
     monkeypatch.setattr(benchmark, "measure", lambda **kwargs: {"stub": True})
     benchmark.main()
     receipt = json.loads(capsys.readouterr().out)
