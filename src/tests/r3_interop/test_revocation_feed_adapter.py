@@ -1396,10 +1396,14 @@ def test_whole_lookup_waits_at_most_one_limit(
     errors: list[BaseException] = []
     limits: dict[int, list[float]] = {}
     turn = reader._gate.turn
+    together = threading.Barrier(callers)
 
     def recorded(limit: float, **kwargs: Any) -> Any:
-        """Note the wait each caller still had when it joined the queue."""
-        limits.setdefault(threading.get_ident(), []).append(limit)
+        """Note each caller's remaining wait; hold its first turn until every caller is here."""
+        waits = limits.setdefault(threading.get_ident(), [])
+        waits.append(limit)
+        if len(waits) == 1:
+            together.wait(30)
         return turn(limit, **kwargs)
 
     def hold() -> None:
@@ -1414,7 +1418,7 @@ def test_whole_lookup_waits_at_most_one_limit(
     try:
         assert entered.wait(30)
         monkeypatch.setattr(reader._gate, "turn", recorded)
-        answers, elapsed = lookups_together([reader] * callers)
+        answers, _ = lookups_together([reader] * callers)
         monkeypatch.setattr(reader._gate, "turn", turn)
     finally:
         release.set()
@@ -1425,8 +1429,8 @@ def test_whole_lookup_waits_at_most_one_limit(
     for first, second in limits.values():
         # A lookup holder blocks the read, which then leaves nothing for the transaction.
         assert first == 1.0 and second <= (0.0 if holder == "lookup" else first)
-    # Loose on purpose: only catches callers waiting one after another (about 8 seconds).
-    assert max(elapsed) < 4
+    # Callers that waited one after another could never all have reached the queue at once.
+    assert not together.broken
     assert reader.revoked("safe", ISSUER) is False
 
 
