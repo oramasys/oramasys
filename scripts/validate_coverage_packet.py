@@ -60,7 +60,7 @@ def discovered_modules(repo: Path) -> list[str]:
     for directory in GATED_DIRECTORIES:
         base = repo / directory
         if base.is_dir():
-            found += [str(p.relative_to(repo)) for p in base.rglob("test_*.py") if p.is_file()]
+            found += [p.relative_to(repo).as_posix() for p in base.rglob("test_*.py") if p.is_file()]
     return sorted(found)
 
 
