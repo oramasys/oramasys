@@ -1877,6 +1877,116 @@ def test_trust_failure_is_final_even_when_the_snapshot_was_replaced(
     assert reader.revoked("late", ISSUER) is True
 
 
+class EventKeySigner(Signer):
+    """Sign events under a second key identifier, so their trust can differ from the state's."""
+
+    def active_key_id(self) -> str:
+        """Return the event key identifier."""
+        return "key-2"
+
+
+@pytest.mark.parametrize("damage", ["signature", "head", "noncanonical"])
+def test_invalid_snapshot_is_refused_even_when_replaced(
+    world: World, monkeypatch: pytest.MonkeyPatch, damage: str,
+) -> None:
+    """Only staleness is retried: any other bad snapshot refuses in one pass."""
+    producer, _, _, _, adapter, signed = world
+    reader = adapter()
+    reader.refresh(*signed())
+    producer.append_revocation("grant", "one", signer=Signer())
+    raw, events = signed()
+    if damage == "signature":
+        document = json.loads(raw)
+        document["signature"] = sign_state_body(b"2" * 32, document["body"])
+        raw = wire.canonical_bytes(document)
+    elif damage == "head":
+        raw = resign(raw, head_event_digest="sha256:" + "0" * 64)
+    overwrite(reader, raw, events)
+    if damage == "noncanonical":
+        with closing(sqlite3.connect(reader.cache_path, isolation_level=None)) as db:
+            feed = db.execute("SELECT feed FROM verified_snapshot").fetchone()[0]
+            db.execute("UPDATE verified_snapshot SET feed=?", (feed + b" ",))
+    producer.append_revocation("grant", "two", signer=Signer())
+    newer = signed()
+    passes = prewarms(reader, monkeypatch)
+    # A direct write: a refresh would itself refuse to read the damaged row.
+    refresh_between_prewarm_and_decision(reader, monkeypatch, [lambda: overwrite(reader, *newer)])
+    unavailable(reader)
+    assert len(passes) == 1
+    assert reader.revoked("two", ISSUER) is True
+
+
+def test_key_replaced_before_preparation_is_refused_even_when_trust_returns(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A consistently wrong key looks like a bad signature and must not be retried."""
+    producer, _, _, _, adapter, signed = world
+    producer.append_revocation("grant", "early", signer=Signer())
+    reader, writer = adapter(), adapter()
+    reader.refresh(*signed())
+    assert reader.revoked("safe", ISSUER) is False
+    producer.append_revocation("grant", "one", signer=Signer())
+    writer.refresh(*signed())
+    producer.append_revocation("grant", "two", signer=Signer())
+    newer = signed()
+    original = reader._keys._public_key_for
+    other = crypto_sign_seed_keypair(b"2" * 32)[0]
+    monkeypatch.setattr(reader._keys, "_public_key_for", lambda issuer, key: other)
+
+    def restore() -> None:
+        """Publish again and bring the right key back before the lookup locks."""
+        writer.refresh(*newer)
+        monkeypatch.setattr(reader._keys, "_public_key_for", original)
+
+    passes = prewarms(reader, monkeypatch)
+    refresh_between_prewarm_and_decision(reader, monkeypatch, [restore])
+    unavailable(reader)
+    assert len(passes) == 1
+    assert reader.revoked("two", ISSUER) is True
+
+
+@pytest.mark.parametrize(("fault", "at"), [
+    ("retired", "event_key"), ("retired", "after"), ("replaced", "after"), ("outage", "after"),
+])
+def test_stale_snapshot_with_doubtful_trust_is_not_retried(
+    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, fault: str, at: str,
+) -> None:
+    """A missing event key, or trust that differs after the stale refusal, is final."""
+    producer, _, time, keys, adapter, signed = world
+    keys[(ISSUER, "key-2")] = PUBLIC
+    producer.append_revocation("grant", "early", signer=EventKeySigner())
+    reader, writer = expired_unmemoized(world)
+    newer = signed()
+    original = reader._keys._public_key_for
+    state_reads: list[str] = []
+
+    def doubtful(issuer: str, key: str) -> bytes | None:
+        """Answer one key badly: the event key, or the state key's third read (the resample)."""
+        if key == "key-1":
+            state_reads.append(key)
+        if not (key == "key-2" if at == "event_key" else key == "key-1" and len(state_reads) == 3):
+            return original(issuer, key)
+        if fault == "outage":
+            raise OSError("synthetic-trust-outage")
+        return None if fault == "retired" else crypto_sign_seed_keypair(b"2" * 32)[0]
+
+    monkeypatch.setattr(reader._keys, "_public_key_for", doubtful)
+
+    def restore() -> None:
+        """Publish a fresh snapshot and restore trust before the lookup locks."""
+        writer.refresh(*newer)
+        monkeypatch.setattr(reader._keys, "_public_key_for", original)
+
+    passes = prewarms(reader, monkeypatch)
+    refresh_between_prewarm_and_decision(reader, monkeypatch, [restore])
+    with caplog.at_level(logging.WARNING):
+        unavailable(reader)
+    assert len(passes) == 1
+    # The caller still sees the stale refusal, even when the resample itself failed.
+    assert caplog.messages == ["revocation lookup failed closed: PublicationRefused"]
+    assert reader.revoked("safe", ISSUER) is False
+
+
 def test_one_threads_failed_preparation_does_not_leak_into_another(
     world: World, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

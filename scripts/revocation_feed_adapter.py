@@ -31,7 +31,7 @@ import time
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -173,28 +173,11 @@ class _IssuerKeys:
     def __init__(self, issuer_id: str, public_key_for: Callable[[str, str], bytes | None]) -> None:
         """Retain only the caller's scoped resolver, never keys from input."""
         self.issuer_id, self._public_key_for = issuer_id, public_key_for
-        self._watched = threading.local()
-
-    def watch(self) -> None:
-        """Start noting, for this thread, whether any trusted answer is missing or changes."""
-        self._watched.answers, self._watched.doubted = {}, False
-
-    def doubted(self) -> bool:
-        """Return True if this thread saw doubtful trust since it last called ``watch``."""
-        return self._watched.doubted
 
     def public_key(self, key_id: str) -> bytes | None:
         """Resolve a correctly sized public key in the configured issuer scope."""
-        try:
-            key = self._public_key_for(self.issuer_id, key_id)
-        except BaseException:
-            self._watched.doubted = True
-            raise
-        key = key if isinstance(key, bytes) and len(key) == 32 else None
-        answers = getattr(self._watched, "answers", None)
-        if key is None or (answers is not None and answers.setdefault(key_id, key) != key):
-            self._watched.doubted = True
-        return key
+        key = self._public_key_for(self.issuer_id, key_id)
+        return key if isinstance(key, bytes) and len(key) == 32 else None
 
     def verify_event(self, key_id: str, digest: str, signature: str) -> bool:
         """Verify the producer event domain for the existing store ingestion API."""
@@ -281,7 +264,6 @@ class RevocationFeedAdapter:
             raise ValueError("cache requires a durable dedicated file")
         self.cache_path = Path(cache_path)
         self._lookup_wait = threading.local()
-        self._preparation = threading.local()
         self._store, self._issuer, self._clock = store, issuer_id, clock
         self._keys = _IssuerKeys(issuer_id, public_key_for)
         self._approval = approval_ref_for
@@ -485,7 +467,16 @@ class RevocationFeedAdapter:
             # Malformed input: let the producer verifier raise its own refusal.
             return self._verify(raw, events, at), None
         before = self._trust(key_ids)
-        state = self._verify(raw, events, at)
+        try:
+            state = self._verify(raw, events, at)
+        except PublicationRefused as error:
+            # "stale" follows a good state signature. With every signing key present and
+            # unchanged, mark this refusal so a lookup may try a replacement of these bytes.
+            if error.code == "publication.stale" and before is not None:
+                with suppress(RevocationUnavailable):
+                    if self._trust(key_ids) == before:
+                        error.stale_bytes = (raw, feed)
+            raise
         after = self._trust(key_ids)
         if before is None or before != after:
             raise RevocationUnavailable("unstable or untrusted key trust during verification")
@@ -530,8 +521,7 @@ class RevocationFeedAdapter:
 
         It installs a reuse record bound to the exact bytes and trust it verified; the locked
         lookup still rechecks bytes, trust, clock and freshness. A snapshot that does not
-        verify raises. Unless trust was in doubt, it first notes for this thread which bytes
-        failed. A failed read does not raise, because the locked path reads again.
+        verify raises. A failed read does not, because the locked path reads again.
         Concurrent lookups of one instance share a single replay (single flight): the others
         wait for it and then find its record. The read happens before joining that line, so
         callers wait for a busy cache together and never one after another.
@@ -551,30 +541,25 @@ class RevocationFeedAdapter:
             if memo is not None and (memo is not seen or memo.matches(raw, feed)):
                 # Someone verified a snapshot since this read; the locked path checks its bytes.
                 return
-            self._keys.watch()
+            if len(raw) > MAX_STATE_BYTES or len(feed) > self._max_bytes:
+                raise ValueError("cache exceeds bounds")
+            events, canonical = self._copy_feed(json.loads(feed))
+            if canonical != feed:
+                raise ValueError("noncanonical cached feed")
             try:
-                if len(raw) > MAX_STATE_BYTES or len(feed) > self._max_bytes:
-                    raise ValueError("cache exceeds bounds")
-                events, canonical = self._copy_feed(json.loads(feed))
-                if canonical != feed:
-                    raise ValueError("noncanonical cached feed")
                 _, self._snapshot_memo = self._verify_and_remember(raw, feed, events, now)
             except RevocationUnavailable:
                 self._snapshot_memo = None
                 raise
-            except Exception:
-                if not self._keys.doubted():
-                    self._preparation.failed = (raw, feed)
-                raise
 
-    def _replaced(self, db: sqlite3.Connection, failed: tuple[bytes, bytes]) -> bool:
-        """Return True only if the cached row now holds byte strings other than ``failed``.
+    def _replaced(self, db: sqlite3.Connection, stale: tuple[bytes, bytes]) -> bool:
+        """Return True only if the cached row now holds byte strings other than ``stale``.
 
         A missing or non-byte row is not a replacement, so the earlier refusal stands.
         """
         row = db.execute("SELECT raw_state, feed FROM verified_snapshot WHERE issuer_id=?",
                          (self._issuer,)).fetchone()
-        return row is not None and all(isinstance(value, bytes) for value in row) and row != failed
+        return row is not None and all(isinstance(value, bytes) for value in row) and row != stale
 
     def _final_time(
         self, db: sqlite3.Connection, started: datetime, state: VerifiedState,
@@ -686,13 +671,10 @@ class RevocationFeedAdapter:
                 raise RevocationUnavailable("revocation feed has not completed a fresh refresh")
             wire.validate_identifier("grant_id", grant_id)
             deferred: Exception | None = None
-            self._preparation.failed = None
             try:
                 self._prewarm(self._clock())
             except Exception as error:  # noqa: BLE001 - retain refusal while time commits
                 deferred = error
-            # The bytes that are themselves at fault for ``deferred``; None if none or trust was.
-            failed, self._preparation.failed = self._preparation.failed, None
             unavailable: str | None = None
             decision: bool | None = None
             with self._transaction() as db:
@@ -703,9 +685,10 @@ class RevocationFeedAdapter:
                            "ON CONFLICT(singleton) DO UPDATE SET at=excluded.at", (stamp,))
                 try:
                     if deferred is not None:
-                        if failed is None or not self._replaced(db, failed):
-                            raise deferred
-                        raise _SnapshotChanged("cached snapshot replaced after it failed") from deferred
+                        stale = getattr(deferred, "stale_bytes", None)
+                        if stale is not None and self._replaced(db, stale):
+                            raise _SnapshotChanged("stale snapshot was replaced") from deferred
+                        raise deferred
                     cached = self._cached(db, now=now)
                     if cached is None or not self._ready:
                         unavailable = "revocation feed is unavailable during refresh"
