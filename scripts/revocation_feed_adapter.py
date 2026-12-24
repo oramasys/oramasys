@@ -12,14 +12,22 @@ key identifier that signed them are unchanged. The reuse record lives only in th
 memory: a restart, a failed refresh or any byte change forces a full signature and chain
 replay. A detected trust change refuses the current operation; later operations reverify.
 Freshness and the clock high-water mark are still checked per lookup.
+
+Instances in one process that share a cache file take turns before touching it, because
+SQLite's own lock wait sleeps and polls, which is slow at the default Windows timer
+resolution. The turn is only an optimization: BEGIN IMMEDIATE still serializes processes,
+and the time spent queueing is charged to the same bounded lock wait.
 """
 from __future__ import annotations
 
 import json
-import logging
-import sqlite3
 import hashlib
+import logging
+import os
+import sqlite3
 import threading
+import time
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
@@ -41,6 +49,90 @@ from phylax.revocation_publication import (
 )
 
 _LOG = logging.getLogger(__name__)
+
+# Total wait for one cache transaction or read: queueing here plus SQLite's own lock wait.
+CACHE_LOCK_WAIT_SECONDS = 0.1
+
+
+class _CacheGate:
+    """Let one thread at a time touch a cache file, waking the next as soon as it is free."""
+
+    def __init__(self) -> None:
+        """Start free, with no refresh in progress."""
+        self._changed = threading.Condition(threading.Lock())
+        self._busy = self._refreshing = False
+
+    @contextmanager
+    def turn(self, limit: float) -> Iterator[float]:
+        """Hold the cache's turn; yield what is left of ``limit`` or raise SQLite's busy error."""
+        deadline = time.monotonic() + limit
+        with self._changed:
+            if not self._changed.wait_for(lambda: not self._busy, limit):
+                raise _busy_error()
+            self._busy = True
+        try:
+            yield max(0.0, deadline - time.monotonic())
+        finally:
+            self._release()
+
+    @contextmanager
+    def read_turn(self, limit: float) -> Iterator[float]:
+        """Hold a turn for a short read, or pass straight through while a refresh holds one.
+
+        A refresh keeps its transaction open while the attempt store ingests events. SQLite
+        allows reads during that time, so queueing them would only make every lookup wait.
+        """
+        deadline = time.monotonic() + limit
+        with self._changed:
+            if not self._changed.wait_for(lambda: self._refreshing or not self._busy, limit):
+                raise _busy_error()
+            passing = self._busy
+            if not passing:
+                self._busy = True
+        try:
+            yield max(0.0, deadline - time.monotonic())
+        finally:
+            if not passing:
+                self._release()
+
+    @contextmanager
+    def refreshing(self) -> Iterator[None]:
+        """Mark the current turn as a refresh so waiting and later reads can pass it."""
+        with self._changed:
+            self._refreshing = True
+            self._changed.notify_all()
+        try:
+            yield
+        finally:
+            with self._changed:
+                self._refreshing = False
+
+    def _release(self) -> None:
+        """Free the turn and wake one waiter."""
+        with self._changed:
+            self._busy = False
+            self._changed.notify()
+
+
+def _busy_error() -> sqlite3.OperationalError:
+    """Build the error SQLite raises for the same condition, including its code."""
+    error = sqlite3.OperationalError("database is locked")
+    error.sqlite_errorcode, error.sqlite_errorname = sqlite3.SQLITE_BUSY, "SQLITE_BUSY"
+    return error
+
+
+_GATES: weakref.WeakValueDictionary[str, _CacheGate] = weakref.WeakValueDictionary()
+_GATES_LOCK = threading.Lock()
+
+
+def _gate_for(cache_path: Path) -> _CacheGate:
+    """Return this process's one gate for a cache file, whatever spelling names it."""
+    key = os.path.normcase(os.path.realpath(cache_path))
+    with _GATES_LOCK:
+        gate = _GATES.get(key)
+        if gate is None:
+            gate = _GATES[key] = _CacheGate()
+        return gate
 
 
 class _IssuerKeys:
@@ -139,6 +231,7 @@ class RevocationFeedAdapter:
         if str(cache_path) == ":memory:" or "mode=memory" in str(cache_path):
             raise ValueError("cache requires a durable dedicated file")
         self.cache_path = Path(cache_path)
+        self._gate = _gate_for(self.cache_path)
         self._store, self._issuer, self._clock = store, issuer_id, clock
         self._keys = _IssuerKeys(issuer_id, public_key_for)
         self._approval = approval_ref_for
@@ -155,18 +248,19 @@ class RevocationFeedAdapter:
             db.execute("CREATE TABLE IF NOT EXISTS observed_clock ("
                        "singleton INTEGER PRIMARY KEY CHECK(singleton=1), at TEXT NOT NULL)")
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, timeout: float | None = None) -> sqlite3.Connection:
         """Open a fully synchronous connection with a bounded lock wait."""
         # A lookup may run with the store lock held. Bound cache lock waits so a
         # simultaneous refresh (cache -> store) fails closed instead of deadlocking.
-        db = sqlite3.connect(self.cache_path, timeout=0.1, isolation_level=None)
+        wait = CACHE_LOCK_WAIT_SECONDS if timeout is None else timeout
+        db = sqlite3.connect(self.cache_path, timeout=wait, isolation_level=None)
         db.execute("PRAGMA synchronous=FULL")
         return db
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
         """Serialize cache writers and always roll back interrupted work."""
-        with closing(self._connect()) as db:
+        with self._gate.turn(CACHE_LOCK_WAIT_SECONDS) as left, closing(self._connect(left)) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 yield db
@@ -175,6 +269,13 @@ class RevocationFeedAdapter:
                 if db.in_transaction:
                     db.execute("ROLLBACK")
                 raise
+
+    def _read_snapshot(self) -> tuple[Any, Any] | None:
+        """Read the raw cached snapshot row without verifying it or taking the write lock."""
+        with (self._gate.read_turn(CACHE_LOCK_WAIT_SECONDS) as left,
+              closing(self._connect(left)) as db):
+            return db.execute("SELECT raw_state, feed FROM verified_snapshot WHERE issuer_id=?",
+                              (self._issuer,)).fetchone()
 
     def _observe_time(self) -> datetime:
         """Durably observe time even when subsequent verification refuses stale input."""
@@ -252,9 +353,7 @@ class RevocationFeedAdapter:
 
     def _prepare_previous_snapshot(self) -> _SnapshotMemo | None:
         """Authenticate old bytes outside locks solely for historical antirollback."""
-        with closing(self._connect()) as db:
-            row = db.execute("SELECT raw_state, feed FROM verified_snapshot WHERE issuer_id=?",
-                             (self._issuer,)).fetchone()
+        row = self._read_snapshot()
         if row is None:
             return None
         raw, feed = row
@@ -356,9 +455,7 @@ class RevocationFeedAdapter:
     def _prewarm_locked(self, now: datetime) -> None:
         """Run one prewarm while holding the per-instance single-flight lock."""
         try:
-            with closing(self._connect()) as db:
-                row = db.execute("SELECT raw_state, feed FROM verified_snapshot WHERE issuer_id=?",
-                                 (self._issuer,)).fetchone()
+            row = self._read_snapshot()
             if row is None or not isinstance(row[0], bytes) or not isinstance(row[1], bytes):
                 return
             raw, feed = row
@@ -427,7 +524,7 @@ class RevocationFeedAdapter:
             raise RevocationUnavailable("unavailable verified feed trust")
         prepared = self._prepare_ingest_verifier(chain, memo.trust)
         self._snapshot_memo = self._prepare_previous_snapshot()
-        with self._transaction() as db:
+        with self._transaction() as db, self._gate.refreshing():
             locked_now = self._clock()
             wire.timestamp(locked_now)
             if locked_now < now:
