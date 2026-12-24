@@ -7,8 +7,14 @@ from pathlib import Path
 
 import pytest
 
+from tests.bash_support import find_bash
+
 SERVE = Path(__file__).resolve().parents[2] / "bin" / "serve"
-SYSTEM_BASH = Path("/bin/bash")
+# POSIX stays on /bin/bash: that is Bash 3.2 on macOS, which these tests guard.
+SYSTEM_BASH = find_bash() if os.name == "nt" else "/bin/bash"
+pytestmark = pytest.mark.skipif(
+    SYSTEM_BASH is None, reason="no Git for Windows bash found (WSL launchers are not used)"
+)
 
 
 def _run_lib(script: str) -> subprocess.CompletedProcess[str]:
@@ -16,7 +22,7 @@ def _run_lib(script: str) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["ORAMA_SERVE_LIB"] = "1"
     return subprocess.run(
-        [str(SYSTEM_BASH), "-c", f'source "{SERVE}"\n{script}'],
+        [SYSTEM_BASH, "-c", f'source "{SERVE.as_posix()}"\n{script}'],
         capture_output=True,
         text=True,
         env=env,
@@ -33,7 +39,8 @@ def _write_fake_python(tmp_path: Path) -> Path:
         "  printf '%s\\n' \"${ORAMA_EXPLICIT_HOST:-127.0.0.1}\"\n"
         "  exit 0\n"
         "fi\n"
-        "printf '<%s>\\n' \"$@\"\n"
+        "printf '<%s>\\n' \"$@\"\n",
+        newline="\n",
     )
     fake_python.chmod(0o755)
     return fake_python
@@ -103,10 +110,10 @@ def test_collect_non_host_args_allows_an_empty_result():
 def test_serve_allows_host_only_with_bash32_nounset(tmp_path: Path) -> None:
     """Host-only launch reaches Uvicorn under set -u when no extra args remain."""
     env = os.environ.copy()
-    env["PYTHON"] = str(_write_fake_python(tmp_path))
+    env["PYTHON"] = _write_fake_python(tmp_path).as_posix()
 
     result = subprocess.run(
-        [str(SYSTEM_BASH), str(SERVE), "--host", "127.0.0.1"],
+        [SYSTEM_BASH, SERVE.as_posix(), "--host", "127.0.0.1"],
         capture_output=True,
         text=True,
         env=env,
@@ -130,12 +137,12 @@ def test_serve_preserves_non_host_argument_boundaries_with_bash32(
 ) -> None:
     """Non-host arguments, including blanks and spaces, reach Uvicorn intact."""
     env = os.environ.copy()
-    env["PYTHON"] = str(_write_fake_python(tmp_path))
+    env["PYTHON"] = _write_fake_python(tmp_path).as_posix()
 
     result = subprocess.run(
         [
-            str(SYSTEM_BASH),
-            str(SERVE),
+            SYSTEM_BASH,
+            SERVE.as_posix(),
             "--host",
             "127.0.0.1",
             "--log-config",
@@ -188,10 +195,10 @@ def test_serve_rejects_malformed_host_flags_before_launch(
 ) -> None:
     """Malformed --host flags exit 64 with a bin/serve diagnostic and do not launch."""
     env = os.environ.copy()
-    env["PYTHON"] = str(_write_fake_python(tmp_path))
+    env["PYTHON"] = _write_fake_python(tmp_path).as_posix()
 
     result = subprocess.run(
-        [str(SYSTEM_BASH), str(SERVE), *args],
+        [SYSTEM_BASH, SERVE.as_posix(), *args],
         capture_output=True,
         text=True,
         env=env,
