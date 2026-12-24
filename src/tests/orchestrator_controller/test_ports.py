@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import threading
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -100,6 +101,291 @@ def test_success_path_through_both_ports(store, clock, grants) -> None:
     assert (query.principal_id, query.operation, query.task_id, query.audience) == (
         "agent-a", "claim", "task-1", AUDIENCE,
     )
+
+
+# --- one audit record for callers without a verified transport ----------------------------------
+
+
+def _unverified(service: ControllerService, count: int) -> None:
+    """Send ``count`` requests without a transport, each naming another principal and operation."""
+    for number in range(count):
+        operation = "claim" if number % 2 else "release"
+        body = raw() if operation == "claim" else dict(raw(), operation=operation)
+        refusal = _refused(service, dict(body, principal=f"agent-{number}"), transport=None)
+        assert refusal.status in (400, 401)
+
+
+def test_ic25_unverified_callers_get_one_audit_record_until_it_is_reviewed(tmp_path, clock, grants) -> None:
+    """Repeats write nothing, also in a second instance and after a reopen; a review allows one more."""
+    store = open_store(tmp_path, clock=clock)
+    declare(store)
+    start = len(store._read_all("audit"))
+    _unverified(_service(store, clock, grants), 5)
+    assert len(store._read_all("audit")) == start + 1
+    waiting = store.unverified_refusals()
+    assert (waiting.actor, waiting.action, waiting.suppressed) == ("agent-0", "release", 4)
+    store.close()
+    reopened = open_store(tmp_path, clock=clock)
+    before = table_snapshot(reopened, *ALL_TABLES)
+    _unverified(_service(reopened, clock, grants), 3)
+    assert table_snapshot(reopened, *ALL_TABLES) == before
+    assert reopened.review_unverified_refusals("operator-1", "event-" + "0" * 32) is False
+    assert reopened.review_unverified_refusals("operator-1", waiting.event_id) is True
+    assert _audit_outcomes(reopened)[-1] == ("operator-1", "review", "reviewed:unverified-refusals")
+    after = reopened.unverified_refusals()
+    assert (after.event_id, after.suppressed) == (None, 0)
+    assert reopened.review_unverified_refusals("operator-1", waiting.event_id) is False
+    _unverified(_service(reopened, clock, grants), 3)
+    assert len(reopened._read_all("audit")) == start + 3
+    reopened.close()
+
+
+def test_ic25_malformed_and_unverified_requests_share_the_one_record(store, clock, grants) -> None:
+    """A malformed body is refused before the transport check, so it uses the same allowance."""
+    start = len(store._read_all("audit"))
+    service = _service(store, clock, grants)
+    assert _refused(service, {"operation": "claim"}).code == "envelope.invalid"
+    assert _refused(service, raw(), transport=None).code == "transport.unverified"
+    assert [row[2] for row in _audit_outcomes(store)[start:]] == ["refused:envelope.invalid"]
+
+
+def test_ic25_a_used_allowance_never_hides_a_verified_callers_refusal(store, clock) -> None:
+    """Refusals after the transport check are audited every time."""
+    service = _service(store, clock, GrantTableVerifier())
+    _unverified(service, 2)
+    start = len(store._read_all("audit"))
+    for _ in range(3):
+        assert _refused(service, raw()).code == "capability.invalid"
+    assert len(store._read_all("audit")) == start + 3
+
+
+def _count_saves(store: ControllerStore, monkeypatch) -> list[str]:
+    """Record every attempt to write a spool file."""
+    saves: list[str] = []
+    real = store._spool_refusal
+    monkeypatch.setattr(store, "_spool_refusal",
+                        lambda event_id, **fields: (saves.append(event_id), real(event_id, **fields))[1])
+    return saves
+
+
+def test_ic25_concurrent_unverified_callers_save_one_file_under_write_contention(
+    tmp_path, clock, grants, monkeypatch,
+) -> None:
+    """With the write lock held, one overlapping request writes and no repeat waits for the lock."""
+    store = _contended_store(tmp_path, clock)
+    start = len(store._read_all("audit"))
+    service = _service(store, clock, grants)
+    saves = _count_saves(store, monkeypatch)
+    statements: list[str] = []
+    store._db.set_trace_callback(statements.append)
+    ready = threading.Barrier(8)
+    codes: list[str] = []
+
+    def call() -> None:
+        """Submit once all threads are ready."""
+        ready.wait(timeout=10)
+        codes.append(_refused(service, raw(), transport=None).code)
+
+    with _hold_write_lock(tmp_path):
+        threads = [threading.Thread(target=call) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert codes == ["transport.unverified"] * 8
+        assert len(saves) == 1 and len(list(store._spool.iterdir())) == 1
+        assert len([text for text in statements if text.startswith("BEGIN")]) == 1
+        with pytest.raises(ClaimRefused, match="controller.busy"):
+            store.unverified_refusals()  # it is only in the spool, where it could still change
+    store._db.set_trace_callback(None)
+    waiting = store.unverified_refusals()
+    assert (waiting.event_id, waiting.suppressed) == (saves[0], 7)
+    assert store.review_unverified_refusals("operator-1", saves[0]) is True
+    assert [row[2] for row in _audit_outcomes(store)[start:]] == [
+        "refused:transport.unverified", "reviewed:unverified-refusals"]
+    store.close()
+
+
+def test_ic25_a_record_on_its_way_from_the_spool_to_audit_is_still_seen(
+    tmp_path, clock, grants, monkeypatch,
+) -> None:
+    """Another instance may import and delete the file between the two lookups."""
+    store = _contended_store(tmp_path, clock)
+    service = _service(store, clock, grants)
+    with _hold_write_lock(tmp_path):
+        _unverified(service, 1)
+    saves = _count_saves(store, monkeypatch)
+    others: list[ControllerStore] = []
+    real = store_module._read_spooled_refusal
+
+    def import_first(path, store_id):
+        """Let a second instance import the record just before this one reads the file."""
+        monkeypatch.setattr(store_module, "_read_spooled_refusal", real)
+        others.append(ControllerStore(tmp_path / "state" / "c.db", clock=clock))
+        return real(path, store_id)
+
+    monkeypatch.setattr(store_module, "_read_spooled_refusal", import_first)
+    _unverified(service, 1)
+    assert saves == [] and store.unverified_refusals().event_id is not None
+    (other,) = others
+    other.close()
+    store.close()
+
+
+def test_ic25_two_instances_in_one_process_save_one_file(tmp_path, clock, grants, monkeypatch) -> None:
+    """The guard covers the process, not one store instance."""
+    first = _contended_store(tmp_path, clock)
+    second = ControllerStore(tmp_path / "state" / "c.db", clock=clock, busy_timeout=0.05)
+    saves = [_count_saves(store, monkeypatch) for store in (first, second)]
+    ready = threading.Barrier(8)
+
+    def call(service) -> None:
+        """Submit once all threads are ready."""
+        ready.wait(timeout=10)
+        _unverified(service, 1)
+
+    services = [_service(store, clock, grants) for store in (first, second)]
+    with _hold_write_lock(tmp_path):
+        threads = [threading.Thread(target=call, args=(services[i % 2],)) for i in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert len(saves[0] + saves[1]) == 1 and len(_spool_files(tmp_path)) == 1
+    second.close()
+    first.close()
+
+
+@pytest.mark.parametrize("imported_first", [False, True])
+def test_ic25_a_late_process_cannot_change_what_the_operator_reviews(
+    tmp_path, clock, grants, monkeypatch, imported_first: bool,
+) -> None:
+    """A process that saw no record may save its own copy; the operator sees the one audit row."""
+    store = _contended_store(tmp_path, clock)
+    start = len(store._read_all("audit"))
+    with _hold_write_lock(tmp_path):
+        _unverified(_service(store, clock, grants), 1)
+    if imported_first:
+        assert store.unverified_refusals().actor == "agent-0"
+    with _hold_write_lock(tmp_path):
+        monkeypatch.setattr(store, "_unverified_is_recorded", lambda event_id: False)
+        store.record_refusal("claim", "late-writer", "transport.unverified", transport_verified=False)
+        monkeypatch.undo()
+    assert len(_spool_files(tmp_path)) == 1
+    shown = store.unverified_refusals()
+    assert shown.actor == ("agent-0" if imported_first else "late-writer")
+    assert store.review_unverified_refusals("operator-1", shown.event_id) is True
+    assert _spool_files(tmp_path) == []
+    assert _audit_outcomes(store)[start:] == [
+        (shown.actor, shown.action, shown.outcome),
+        ("operator-1", "review", "reviewed:unverified-refusals")]
+    store.close()
+
+
+def test_ic25_a_file_that_appears_during_the_check_is_not_set_aside(
+    tmp_path, clock, grants, monkeypatch,
+) -> None:
+    """Only a file that was read and found damaged moves to ``rejected``."""
+    store = _contended_store(tmp_path, clock)
+    with _hold_write_lock(tmp_path):
+        _unverified(_service(store, clock, grants), 1)
+        (shared,) = _spool_files(tmp_path)
+
+        def absent(path, store_id):
+            """Behave as if the other process had not saved its file yet."""
+            raise FileNotFoundError(path)
+
+        monkeypatch.setattr(store_module, "_read_spooled_refusal", absent)
+        _unverified(_service(store, clock, grants), 1)
+        monkeypatch.undo()
+        assert shared.exists() and not (store._spool / "rejected").exists()
+    store.close()
+
+
+def test_ic25_a_repeat_does_not_wait_for_a_busy_store(tmp_path, clock, grants) -> None:
+    """A repeat finishes while another request holds the store's own lock."""
+    store = _contended_store(tmp_path, clock)
+    service = _service(store, clock, grants)
+    _unverified(service, 1)
+    with store._lock:
+        repeat = threading.Thread(target=_unverified, args=(service, 1), daemon=True)
+        repeat.start()
+        repeat.join(timeout=10)
+        assert not repeat.is_alive()
+    assert store.unverified_refusals().suppressed == 1
+    store.close()
+
+
+def test_ic25_the_waiting_record_is_never_imported_from_an_unsafe_spool(tmp_path, clock, grants) -> None:
+    """The file that is imported first gets the same folder check as every other."""
+    store = _contended_store(tmp_path, clock)
+    with _hold_write_lock(tmp_path):
+        _unverified(_service(store, clock, grants), 1)
+    (shared,) = _spool_files(tmp_path)
+    spool, target = shared.parent, shared.parent.with_name("elsewhere")
+    spool.rename(target)
+    _link_folder(spool, target)
+    start = len(store._read_all("audit"))
+    assert store._next_spool_names(shared.name) == []
+    with pytest.raises(ClaimRefused, match="controller.busy"):
+        store.unverified_refusals()
+    assert store.review_unverified_refusals("operator-1", shared.stem) is False
+    assert len(store._read_all("audit")) == start and (target / shared.name).exists()
+    store.close()
+
+
+def test_ic25_a_review_without_a_record_imports_nothing(tmp_path, clock, grants) -> None:
+    """A refused review leaves the backlog where it was."""
+    store = _contended_store(tmp_path, clock)
+    service = _service(store, clock, GrantTableVerifier())
+    with _hold_write_lock(tmp_path):
+        _refused(service, raw())
+    start = len(store._read_all("audit"))
+    current = store._unverified_event_id(store._db)
+    assert store.review_unverified_refusals("operator-1", current) is False
+    assert len(store._read_all("audit")) == start and len(_spool_files(tmp_path)) == 1
+    store.close()
+
+
+@pytest.mark.parametrize("content", [b"", b"{", b'{"store_id": "other"}'])
+def test_ic25_a_damaged_shared_file_does_not_count_as_the_record(tmp_path, clock, grants, content) -> None:
+    """The damaged file is kept in ``rejected`` and the refusal is recorded properly."""
+    store = _contended_store(tmp_path, clock)
+    service = _service(store, clock, grants)
+    with _hold_write_lock(tmp_path):
+        _unverified(service, 1)
+        (shared,) = store._spool.iterdir()
+        shared.write_bytes(content)
+        assert store.unverified_refusals().event_id is None
+        _unverified(service, 1)
+        assert len(list((store._spool / "rejected").iterdir())) == 1
+    assert store.unverified_refusals().event_id == shared.stem
+    store.close()
+
+
+def test_ic25_a_backlog_does_not_delay_the_waiting_record(tmp_path, clock, grants) -> None:
+    """The waiting record is imported ahead of a backlog larger than one batch."""
+    store = _contended_store(tmp_path, clock)
+    service = _service(store, clock, GrantTableVerifier())
+    with _hold_write_lock(tmp_path):
+        for _ in range(_BOUND + 3):
+            _refused(service, raw())
+        _unverified(service, 1)
+    waiting = store.unverified_refusals()
+    assert store.review_unverified_refusals("operator-1", waiting.event_id) is True
+    store.close()
+
+
+def test_ic25_an_unusable_spool_refuses_unverified_callers_without_a_write(
+    tmp_path, clock, grants, monkeypatch,
+) -> None:
+    """If the one record cannot be saved the caller gets ``controller.busy`` and nothing is kept."""
+    store = _contended_store(tmp_path, clock)
+    start = len(store._read_all("audit"))
+    monkeypatch.setattr(store_module, "SPOOL_MAX_ENTRIES", 0)
+    assert _refused(_service(store, clock, grants), raw(), transport=None).code == "controller.busy"
+    assert len(store._read_all("audit")) == start and store.unverified_refusals().event_id is None
+    store.close()
 
 
 # --- transport (Telos) -----------------------------------------------------------------------
@@ -510,7 +796,7 @@ def test_ic24_status_classes(store, clock, grants) -> None:
 
 
 def test_ic25_denials_are_audited_without_proof_material(tmp_path, store, clock, grants) -> None:
-    """IC-25: every refusal is audited; no proof bytes reach any table or database file."""
+    """IC-25: refusals are audited, unverified callers once; no proof bytes reach the database."""
     service = _service(store, clock, grants)
     secret = "forged-proof-material-0123"
     _refused(service, raw(capability_proof=secret))
@@ -522,12 +808,11 @@ def test_ic25_denials_are_audited_without_proof_material(tmp_path, store, clock,
         ("agent-a", "claim", "refused:capability.invalid"),
         ("agent-a", "claim", "refused:capability.revoked"),
         ("unknown", "claim", "refused:envelope.invalid"),
-        ("agent-a", "claim", "refused:transport.unverified"),
     ]
     blob = repr(table_snapshot(store, *ALL_TABLES))
     assert secret not in blob and PROOF not in blob
-    for path in Path(tmp_path / "state").iterdir():
-        data = path.read_bytes()
+    for path in Path(tmp_path / "state").rglob("*"):
+        data = path.read_bytes() if path.is_file() else b""
         assert secret.encode() not in data and PROOF.encode() not in data
 
 
@@ -1080,9 +1365,9 @@ def test_ic25_a_chosen_file_that_is_gone_is_passed_over(tmp_path, clock, monkeyp
     (gone,) = _spool_many(store, tmp_path, 1)
     real = store._next_spool_names
 
-    def choose_then_consume() -> list[str]:
+    def choose_then_consume(first: str | None = None) -> list[str]:
         """Choose, then let another consumer take the file."""
-        names = real()
+        names = real(first)
         gone.unlink(missing_ok=True)
         return names
 
@@ -1213,7 +1498,7 @@ def test_ic25_two_drainers_that_chose_the_same_file_audit_it_once(tmp_path, cloc
     assert chosen == [record.name]
     declare(second)
     assert not record.exists()
-    monkeypatch.setattr(first, "_next_spool_names", lambda: chosen)
+    monkeypatch.setattr(first, "_next_spool_names", lambda name=None: chosen)
     declare(first)
     assert len(first._read_all("audit")) == 1
     record.write_bytes(saved)
