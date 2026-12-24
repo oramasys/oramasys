@@ -261,9 +261,15 @@ code revision installed:
 
 ```sh
 python -I - "<store-db>" <<'PY'
+import os
 import sys
 from datetime import UTC, datetime
+from orama.graph.private_store import validate_private_directory
 from orama.orchestrator_controller.store import ControllerStore
+spool = sys.argv[1] + ".refusal-audit-spool"
+for folder in (spool, os.path.join(spool, "rejected")):
+    if os.path.lexists(folder):
+        validate_private_directory(folder)  # before opening, which already imports
 store = ControllerStore(sys.argv[1], clock=lambda: datetime.now(UTC))
 try:
     print(store.drain_refusal_spool())
@@ -294,10 +300,11 @@ is ignored). First complete the restore checks below. Then, with writers
 stopped and the live spool name absent, copy (do not move) `spool-copy` to
 `<store-db>.refusal-audit-spool`, keep it private (directory 0700 and files
 0600 on POSIX, the operator-only DACL on Windows, both owned by the account
-that runs the controller), verify the hashes and run the command above. If
-the folder or its `rejected` subfolder is not private or has another owner,
-the command raises `PermissionError` and imports nothing. Audit rows now exceed the pre-change report by the number
-imported. Files under `rejected` are not read. To retry one that names this
+that runs the controller), verify the hashes and run the command above. It
+checks the folder and its `rejected` subfolder before it opens the store. If
+either is not private or has another owner, it raises `PermissionError` and
+imports nothing; correct the folder and run it again. After a successful run,
+audit rows exceed the pre-change report by the number imported. Files under `rejected` are not read. To retry one that names this
 store, move it up into the spool under its `event-*.json` name and run the
 command again; if it is set aside again, keep it as evidence only. A spool
 moved aside with a damaged or replaced store may also hold refusals made after
