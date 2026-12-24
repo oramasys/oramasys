@@ -1114,3 +1114,78 @@ def test_service_requires_an_opaque_audience(store, clock) -> None:
     """The controller audience is an opaque identifier."""
     with pytest.raises(ValueError):
         ControllerService(store, audience="/controller", clock=clock)
+
+
+def test_ic25_long_action_spooled_by_earlier_code_is_still_imported(tmp_path, clock) -> None:
+    """IC-25: a record with a longer operation name than the writer now allows is not lost."""
+    store = _contended_store(tmp_path, clock)
+    path = _spool_record(store, tmp_path, "9", action="a" * 65)
+    declare(store)
+    assert not path.exists() and _rejected(tmp_path) == {}
+    assert len(store._read_all("audit")) == 1
+    store.close()
+
+
+def test_ic25_rolled_back_transaction_keeps_the_spooled_record(tmp_path, clock) -> None:
+    """IC-25: a transaction that fails after importing a record leaves its file for the next one."""
+    store = _contended_store(tmp_path, clock)
+    (record,) = _spool_many(store, tmp_path, 1)
+    with pytest.raises(RuntimeError, match="caller failed"):
+        with store._tx():
+            raise RuntimeError("caller failed")
+    assert record.exists() and store._read_all("audit") == []
+    declare(store)
+    assert not record.exists() and len(store._read_all("audit")) == 1
+    store.close()
+
+
+class _CommitFails:
+    """A connection whose COMMIT always finds the database locked."""
+
+    def __init__(self, db: sqlite3.Connection) -> None:
+        """Wrap the real connection."""
+        self._real = db
+
+    def execute(self, sql: str, *args):
+        """Refuse COMMIT and pass every other statement on."""
+        if sql == "COMMIT":
+            raise sqlite3.OperationalError("database is locked")
+        return self._real.execute(sql, *args)
+
+
+def test_ic25_failed_commit_keeps_the_spooled_record(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: when COMMIT fails the file stays, and the record is audited once afterwards."""
+    store = _contended_store(tmp_path, clock)
+    (record,) = _spool_many(store, tmp_path, 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_db", _CommitFails(store._db))
+        with pytest.raises(ClaimRefused, match="controller.busy"):
+            declare(store)
+    assert record.exists() and store._read_all("audit") == []
+    declare(store)
+    assert not record.exists() and len(store._read_all("audit")) == 1
+    store.close()
+
+
+def test_ic25_two_drainers_that_chose_the_same_file_audit_it_once(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: the second drainer passes over a file the first one has already consumed.
+
+    Covers both orders: the file is gone, and the file is back because its removal failed.
+    """
+    first = _contended_store(tmp_path, clock)
+    second = ControllerStore(tmp_path / "state" / "c.db", clock=clock, busy_timeout=0.05)
+    (record,) = _spool_many(first, tmp_path, 1)
+    saved = record.read_bytes()
+    chosen = first._next_spool_names()
+    assert chosen == [record.name]
+    declare(second)
+    assert not record.exists()
+    monkeypatch.setattr(first, "_next_spool_names", lambda: chosen)
+    declare(first)
+    assert len(first._read_all("audit")) == 1
+    record.write_bytes(saved)
+    declare(first)
+    assert not record.exists() and _rejected(tmp_path) == {}
+    assert len(first._read_all("audit")) == 1
+    second.close()
+    first.close()

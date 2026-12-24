@@ -997,7 +997,8 @@ def _spooled_row(record: object, store_id: str) -> tuple[str, str, str, str, str
             validate_opaque_id(actor, "principal")
         except ValueError:
             return None
-    if not _is_action(action):
+    # No length rule here: earlier code spooled longer names, which are still valid records.
+    if not isinstance(action, str) or not action.isidentifier():
         return None
     if not isinstance(outcome, str) or not outcome.startswith("refused:"):
         return None
