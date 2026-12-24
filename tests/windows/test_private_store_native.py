@@ -65,6 +65,43 @@ def test_native_windows_sidecar_deleted_during_validation_is_absent(
     assert not sidecar.exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="requires real NTFS junctions and access rules")
+@pytest.mark.parametrize("fault,message", [("everyone", "DACL"), ("junction", "symlink")])
+def test_native_windows_unsafe_sidecar_that_comes_back_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str, message: str
+) -> None:
+    """A real unsafe object that replaces a deleted sidecar is refused by the native checks."""
+    import orama.graph.private_store as module
+
+    store = prepare_private_store(tmp_path / "private" / "ledger.sqlite3")
+    sidecar = Path(f"{store}-wal")
+    WindowsSecurity().create_file(sidecar)
+    replaced: list[bool] = []
+
+    def replace_then_look_up(path: Path) -> bool:
+        """Swap in the unsafe object during the first lookup, then run the real lookup."""
+        if Path(path) != sidecar or replaced:
+            return _check_windows_ownership(path)
+        # Keep the old file under another name so the new one cannot reuse its identity.
+        sidecar.rename(tmp_path / "old-sidecar")
+        if fault == "junction":
+            target = tmp_path / "target"
+            target.mkdir()
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(sidecar), str(target)],
+                           check=True, capture_output=True)
+        else:
+            WindowsSecurity().create_file(sidecar)
+            subprocess.run(["icacls", str(sidecar), "/grant", "*S-1-1-0:(R)"],
+                           check=True, capture_output=True)
+        replaced.append(True)
+        return False
+
+    monkeypatch.setattr(module, "_check_windows_ownership", replace_then_look_up)
+    with pytest.raises(PermissionError, match=message):
+        prepare_private_store(store)
+    assert replaced
+
+
 @pytest.mark.skipif(os.name != "nt", reason="requires native token default-owner semantics")
 def test_native_windows_refuses_different_default_owner(tmp_path: Path) -> None:
     """Existing default-Administrators-owned sidecars are not silently repaired."""

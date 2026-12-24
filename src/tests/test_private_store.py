@@ -643,6 +643,82 @@ def test_windows_sidecar_pending_deletion_is_waited_for_then_refused(
         assert 0 < sum(waits) <= 1
 
 
+@pytest.mark.parametrize(
+    "fault,message",
+    [
+        ("owner", "owned by the current user"),
+        ("acl", "private Windows DACL"),
+        ("directory", "regular file"),
+        ("junction", "symlink"),
+    ],
+)
+def test_windows_unsafe_sidecar_that_comes_back_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str, message: str
+) -> None:
+    """A file that replaces a deleted sidecar gets every check, with the usual refusal."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    replacement = tmp_path / "replacement"
+    replacement.mkdir() if fault in ("directory", "junction") else replacement.touch()
+    came_back: list[bool] = []
+
+    def ownership(path: Path) -> bool:
+        """Swap the sidecar during the first lookup; judge the replacement afterwards."""
+        if Path(path) != sidecar:
+            return True
+        if not came_back:
+            sidecar.rename(tmp_path / "old-sidecar")
+            replacement.rename(sidecar)
+            came_back.append(True)
+            return False
+        return fault != "owner"
+
+    monkeypatch.setattr(ps_mod, "_check_windows_ownership", ownership)
+    monkeypatch.setattr(
+        ps_mod, "_check_windows_acl", lambda path: Path(path) != sidecar or fault != "acl"
+    )
+    monkeypatch.setattr(
+        os.path, "isjunction",
+        lambda path: fault == "junction" and bool(came_back) and Path(path) == sidecar,
+        raising=False,
+    )
+    with pytest.raises(PermissionError, match=message):
+        prepare_private_store(store)
+    assert came_back
+
+
+@pytest.mark.parametrize("error", [PermissionError, OSError])
+def test_windows_unreadable_sidecar_status_is_never_taken_as_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[OSError]
+) -> None:
+    """Only a proven absence counts: access denied and unknown errors still refuse the open."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    real_lstat = os.lstat
+    looked_up: list[Path] = []
+
+    def ownership(path: Path) -> bool:
+        """Fail the sidecar lookup, after which its status becomes unreadable."""
+        if Path(path) != sidecar:
+            return True
+        looked_up.append(path)
+        return False
+
+    def lstat(path: Any, **kwargs: Any) -> os.stat_result:
+        """Refuse to describe the sidecar once its lookup has failed."""
+        if looked_up and Path(path) == sidecar:
+            raise error("status unavailable")
+        return real_lstat(path, **kwargs)
+
+    monkeypatch.setattr(ps_mod, "_check_windows_ownership", ownership)
+    monkeypatch.setattr(ps_mod.os, "lstat", lstat)
+    with pytest.raises(error, match="status unavailable"):
+        prepare_private_store(store)
+    assert looked_up
+
+
 def test_windows_unsafe_sidecar_that_stays_is_refused_without_a_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
