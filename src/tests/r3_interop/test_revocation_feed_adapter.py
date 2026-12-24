@@ -1708,12 +1708,13 @@ def test_snapshots_that_keep_changing_refuse_the_lookup(
 
 
 def recorded_waits(
-    lookup: Any, monkeypatch: pytest.MonkeyPatch, cost: float,
+    lookup: Any, monkeypatch: pytest.MonkeyPatch, cost: float, setup: float = 0.0,
 ) -> tuple[list[tuple[str, float]], list[bool]]:
     """Run the cache on a controlled clock and record the wait each step is allowed.
 
-    Every snapshot read, BEGIN and COMMIT costs ``cost`` seconds while the returned switch
-    is on. An "open" entry is a connection's lock wait, a "commit" entry the one set for COMMIT.
+    While the returned switch is on, every snapshot read, BEGIN and COMMIT costs ``cost``
+    seconds and every connection's setup costs ``setup``. An "open" entry is a connection's
+    lock wait; "read", "begin" and "commit" are the one set immediately before that statement.
     """
     clock, waits, recording = [1000.0], [], [True]
     connect = sqlite3.connect
@@ -1721,12 +1722,20 @@ def recorded_waits(
     class Timed(sqlite3.Connection):
         """Advance the controlled clock at every statement that could wait."""
 
+        pending: float | None = None
+
         def execute(self, sql: str, *args: Any) -> sqlite3.Cursor:
-            """Record the COMMIT wait and charge the statement's cost."""
+            """Record the wait set for this statement and charge the statement's cost."""
             if recording[0]:
+                wait, self.pending = self.pending, None
                 if sql.startswith("PRAGMA busy_timeout="):
-                    waits.append(("commit", int(sql.partition("=")[2]) / 1000))
-                if sql.startswith(("SELECT raw_state", "BEGIN", "COMMIT")):
+                    self.pending = int(sql.partition("=")[2]) / 1000
+                elif sql.startswith("PRAGMA synchronous"):
+                    clock[0] += setup
+                elif sql.startswith(("SELECT raw_state", "BEGIN", "COMMIT")):
+                    if wait is not None:
+                        step = {"SELECT": "read", "BEGIN": "begin", "COMMIT": "commit"}
+                        waits.append((step[sql.split()[0]], wait))
                     clock[0] += cost
             return super().execute(sql, *args)
 
@@ -1763,8 +1772,8 @@ def test_one_allowance_spans_every_step_of_a_lookup(
     if changed:
         refresh_between_prewarm_and_decision(reader, monkeypatch, [publish])
     assert reader.revoked("late", ISSUER) is changed
-    first = [("open", 1.0), ("open", 0.875), ("commit", 0.75)]
-    second = [("open", 0.625), ("open", 0.5), ("commit", 0.375)]
+    first = [("open", 1.0), ("read", 1.0), ("open", 0.875), ("begin", 0.875), ("commit", 0.75)]
+    second = [("open", 0.625), ("read", 0.625), ("open", 0.5), ("begin", 0.5), ("commit", 0.375)]
     assert waits == (first + second if changed else first)
     assert reader._lookup_wait.left is None
 
@@ -1779,7 +1788,24 @@ def test_commit_gets_what_begin_left_of_each_transaction(
     for _ in range(2):
         with lookup._transaction():
             pass
-    assert waits == [("open", 1.0), ("commit", left)] * 2
+    assert waits == [("open", 1.0), ("begin", 1.0), ("commit", left)] * 2
+
+
+@pytest.mark.parametrize(("setup", "read", "opened", "begin", "commit"), [
+    (0.25, 0.75, 0.625, 0.375, 0.25), (2.0, 0.0, 0.0, 0.0, 0.0),
+])
+def test_connection_setup_leaves_begin_and_read_only_the_remainder(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+    setup: float, read: float, opened: float, begin: float, commit: float,
+) -> None:
+    """Time spent setting a connection up is not offered again to the statement after it."""
+    _, _, _, _, adapter, signed = world
+    reader = adapter()
+    reader.refresh(*signed())
+    waits, _ = recorded_waits(reader, monkeypatch, 0.125, setup)
+    assert reader.revoked("safe", ISSUER) is False
+    assert waits == [("open", 1.0), ("read", read), ("open", opened),
+                     ("begin", begin), ("commit", commit)]
 
 
 def test_commit_blocked_by_a_reader_fails_closed_and_frees_the_turn(world: World) -> None:

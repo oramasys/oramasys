@@ -123,6 +123,11 @@ def _busy_error() -> sqlite3.OperationalError:
     return error
 
 
+def _allow_wait(db: sqlite3.Connection, seconds: float) -> None:
+    """Let the next statement wait at most ``seconds``, rounded down; zero means one attempt."""
+    db.execute(f"PRAGMA busy_timeout={int(max(0.0, seconds) * 1000)}")
+
+
 _GATES: weakref.WeakValueDictionary[tuple[int, int] | str, _CacheGate] = weakref.WeakValueDictionary()
 _GATES_LOCK = threading.Lock()
 
@@ -308,6 +313,8 @@ class RevocationFeedAdapter:
             # SQLite ignores this setting once a transaction is open.
             db.execute("PRAGMA cache_spill=OFF")
             try:
+                # Connection setup can itself wait, so ask for only what is still left.
+                _allow_wait(db, limit - (time.monotonic() - started))
                 db.execute("BEGIN IMMEDIATE")
             finally:
                 self._charge_wait(limit, started)
@@ -322,7 +329,7 @@ class RevocationFeedAdapter:
 
     def _commit(self, db: sqlite3.Connection, limit: float) -> None:
         """Commit, waiting for readers only as long as ``limit``; zero means one attempt."""
-        db.execute(f"PRAGMA busy_timeout={int(limit * 1000)}")
+        _allow_wait(db, limit)
         started = time.monotonic()
         try:
             db.execute("COMMIT")
@@ -337,6 +344,7 @@ class RevocationFeedAdapter:
         limit, started = self._wait_left(), time.monotonic()
         try:
             with self._gate.turn(limit, read=True) as left, closing(self._connect(left)) as db:
+                _allow_wait(db, limit - (time.monotonic() - started))
                 return db.execute("SELECT raw_state, feed FROM verified_snapshot WHERE issuer_id=?",
                                   (self._issuer,)).fetchone()
         finally:
