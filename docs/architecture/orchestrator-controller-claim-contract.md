@@ -219,7 +219,7 @@ The monotonic stamp is in-process admission data, not a persisted or cross-proce
 | `envelope.invalid` | 400 | malformed, missing or unknown field |
 | `envelope.projection_mismatch` | 400 | projected task/principal differs from canonical value |
 | `header.missing_validator` | 400 | a header was supplied without an injected validator |
-| `header.invalid` | 400 | the injected validator rejected the header or returned a mutable value |
+| `header.invalid` | 400 | the injected validator rejected the header or returned a mutable value; Core's profile is stricter about IDs than this contract, so a dotted or credential-like ID (`job.alpha`, `token-rotation`) is refused once a header is attached |
 | `round.resolver_absent` | 400 | a round projection was supplied without a `RoundResolver` |
 | `round.not_unique` | 400 | zero or many canonical round records |
 | `round.resolution_failed` | 400 | the round resolver raised any error, including a `ClaimRefused` carrying another stage's code, or returned a value that is not a record sequence |
@@ -237,7 +237,7 @@ The monotonic stamp is in-process admission data, not a persisted or cross-proce
 | `task.already_claimed` | 409 | task is claimed |
 | `task.not_claimable` | 409 | task is terminal or held for reconciliation |
 | `task.version_conflict` | 409 | stale `expected_task_version` |
-| `task.source_mismatch` | 400 | source line differs from the stored task |
+| `task.source_mismatch` | 400 | source line differs from the stored task; repeating the same request cannot succeed (operator decision, 2026-12-24) |
 | `lease.unknown` | 409 | lease id not found for this task |
 | `lease.not_active` | 409 | lease already ended |
 | `lease.fenced` | 409 | lease fence differs from current task version |
