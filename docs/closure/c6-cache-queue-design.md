@@ -1,11 +1,15 @@
-# C6 revocation cache queue: design for review
+# C6 revocation cache queue: design
 
-**Status: proposed.** The [C6 runbook](c6-qualification-runbook.md) requires review
-of a measured design before lock ordering changes. This change qualifies nothing,
-and earlier Windows receipts describe the code without it.
+**Status: design approved by the operator on 2026-12-24.** The [C6 runbook](c6-qualification-runbook.md) requires review
+of a measured design before lock ordering changes. The approval covers the design
+in this note and its stated limits. It does not qualify a host, enable serving or
+accept the 4,096-event results as within budget. This change qualifies nothing, and
+earlier Windows receipts describe the code without it.
 
 Two independent reviews of the first version (`759d59de`) said "accept with
-changes". This text describes the corrected version, which needs a new review.
+changes". This text describes the corrected version. A later independent AI review by
+reading accepted it with two advisory changes, both made since; it ran no tests or
+benchmarks.
 
 ## Problem
 
@@ -194,7 +198,5 @@ Short profiling runs used to find causes are not listed.
 
 ## Before it counts
 
-1. Approval of the design. An independent AI review by reading accepted this version
-   with two advisory changes, both made since; it ran no tests or benchmarks.
-2. A new native Windows service-account run on the merged tree.
-3. A Mac run, because the shared adapter changes there too.
+1. A new native Windows service-account run on the merged tree.
+2. A Mac run, because the shared adapter changes there too.
