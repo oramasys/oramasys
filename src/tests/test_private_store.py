@@ -1240,6 +1240,20 @@ def test_safe_replace_succeeds_on_first_try(tmp_path: Path) -> None:
     assert not src.exists()
 
 
+@pytest.mark.parametrize("durable", [False, True])
+def test_safe_replace_without_overwrite_keeps_an_existing_file(tmp_path: Path, durable: bool) -> None:
+    """The name is taken only if it is free; otherwise both files stay as they were."""
+    src, dst = tmp_path / "src.txt", tmp_path / "dst.txt"
+    src.write_text("mine", encoding="utf-8")
+    dst.write_text("theirs", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        safe_replace(src, dst, durable=durable, overwrite=False)
+    assert (src.read_text(encoding="utf-8"), dst.read_text(encoding="utf-8")) == ("mine", "theirs")
+    dst.unlink()
+    safe_replace(src, dst, durable=durable, overwrite=False)
+    assert dst.read_text(encoding="utf-8") == "mine" and not src.exists()
+
+
 @pytest.mark.parametrize("windows,error", [
     (True, FileNotFoundError(errno.ENOENT, "missing source")),
     (True, OSError(errno.EXDEV, "cross-device")),

@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import stat
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -204,11 +205,20 @@ def _lstat_at(parent_fd: int, name: str) -> os.stat_result | None:
         return None
 
 
-def _replace_write_through(src: Path, dst: Path) -> None:
-    """Rename on Windows with the write-through flag."""
-    from .windows_private import replace_write_through
+def _rename(src: Path, dst: Path, *, overwrite: bool, durable: bool) -> None:
+    """Rename once; without ``overwrite`` an existing ``dst`` raises ``FileExistsError``."""
+    if durable and _is_windows():
+        from .windows_private import replace_write_through
 
-    replace_write_through(src, dst)
+        replace_write_through(src, dst, overwrite=overwrite)
+    elif overwrite:
+        os.replace(src, dst)
+    elif _is_windows():
+        os.rename(src, dst)  # refuses an existing name, unlike on POSIX
+    else:
+        os.link(src, dst)  # atomic, and refuses an existing name
+        with suppress(OSError):  # ``dst`` is complete; at worst its old name stays as well
+            os.unlink(src)
 
 
 def safe_replace(
@@ -219,6 +229,7 @@ def safe_replace(
     initial_delay: float = 0.002,
     backoff_factor: float = 2.0,
     durable: bool = False,
+    overwrite: bool = True,
     _sleep: Any = time.sleep,
 ) -> None:
     """Atomically replace ``dst`` with ``src`` with bounded exponential backoff on Windows.
@@ -233,8 +244,10 @@ def safe_replace(
     ``durable`` asks Windows to finish the rename on disk before returning (best effort,
     see ``replace_write_through``). On POSIX it changes nothing: the caller flushes the
     directory there.
+
+    With ``overwrite`` false an existing ``dst`` raises ``FileExistsError`` and neither file
+    changes. On POSIX this needs a filesystem with hard links; another one raises ``OSError``.
     """
-    replace = _replace_write_through if durable and _is_windows() else os.replace
     src_path = Path(src)
     dst_path = Path(dst)
     delay = initial_delay
@@ -243,7 +256,7 @@ def safe_replace(
 
     for attempt in range(max_retries + 1):
         try:
-            replace(src_path, dst_path)
+            _rename(src_path, dst_path, overwrite=overwrite, durable=durable)
             return
         except OSError as err:
             is_contention = getattr(err, "winerror", None) in (5, 32)

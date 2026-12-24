@@ -247,7 +247,7 @@ def test_durable_safe_replace_on_windows(tmp_path: Path, monkeypatch: pytest.Mon
 def test_durable_safe_replace_passes_the_write_through_flag(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The native call gets exactly REPLACE_EXISTING and WRITE_THROUGH."""
+    """The native call gets WRITE_THROUGH, and REPLACE_EXISTING only when it may overwrite."""
     from orama.graph import windows_private
 
     flags: list[int] = []
@@ -263,4 +263,5 @@ def test_durable_safe_replace_passes_the_write_through_flag(
 
     monkeypatch.setattr(windows_private.ctypes, "WinDLL", lambda *args, **options: Kernel)
     safe_replace(tmp_path / "src", tmp_path / "dst", durable=True)
-    assert flags == [0x1 | 0x8]
+    safe_replace(tmp_path / "src", tmp_path / "dst", durable=True, overwrite=False)
+    assert flags == [0x1 | 0x8, 0x8]
