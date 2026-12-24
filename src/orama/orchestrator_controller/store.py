@@ -743,9 +743,9 @@ class ControllerStore:
         ``principal_hint`` is stored only when it is a valid opaque identifier; otherwise the
         actor is recorded as ``unknown``. When the write lock cannot be obtained, the record is
         spooled durably next to the store and enters ``audit`` in a later write transaction
-        (each takes at most ``SPOOL_DRAIN_LIMIT`` files), so the refusal keeps its own code and its audit row is never dropped. If the record can
-        be neither written nor spooled, the caller gets ``controller.busy`` instead of an
-        unaudited refusal.
+        (each takes at most ``SPOOL_DRAIN_LIMIT`` files), so the refusal keeps its own code and
+        its audit row is never dropped. If the record can be neither written nor spooled, the
+        caller gets ``controller.busy`` instead of an unaudited refusal.
         """
         try:
             actor = validate_opaque_id(principal_hint, "principal")

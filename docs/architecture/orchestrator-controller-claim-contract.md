@@ -195,7 +195,9 @@ audit row, so the resolver cannot emit a transport, capability or store code.
 An unverified transport is refused first, so it cannot probe which round records
 exist. **Operator decision 2026-12-24:** the distinct round refusal codes are
 accepted. A transport-verified caller without a capability may learn whether a
-round id it names resolves to exactly one record, and nothing else. The resolver
+round id it names resolves to exactly one record, and whether a resolver is
+installed and working. No record content is returned and no authority is granted.
+The resolver
 runs before the capability check, as doc 68 IC-28 requires, so one uniform code
 would still not hide existence.
 
