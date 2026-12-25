@@ -93,7 +93,7 @@ Use a read-only SQLite handle. Do not open the store with the controller code
 and do not run any migration. If the controller process may be running, stop at
 the operator's discretion first, or run the same script against an online
 backup copy (see option 2 step 2; under REFUSE use section 5.1 (b), which
-does not write to the original). A WAL-mode database opened `mode=ro` may
+changes no schema or row content in the original). A WAL-mode database opened `mode=ro` may
 still need its `-wal`/`-shm` files to be readable; if the open fails, use the
 backup copy rather than loosening the mode.
 
@@ -507,12 +507,14 @@ partial copy using fresh no-clobber names before retrying.
 
 ### 5.1 Option REFUSE (supported today)
 
-- Meaning: leave the populated store exactly as it is and keep running the
-  refusal. The controller composed against it cannot open it.
+- Meaning: leave the schema and rows of the populated store as they are and keep
+  running the refusal. The controller composed against it cannot open it. This does
+  not keep the files byte for byte: a read-only SQLite open can create or update
+  the sidecars (section 4).
 - Preconditions: section 4 classification; for evidence form (b) below, a
   private destination (section 5.0).
 - Steps: record the section 4 output, the code revision and the content hashes
-  below in `<evidence-dir>`. Do not write to the store.
+  below in `<evidence-dir>`. Do not change the store's schema or rows.
 - Evidence to keep: section 4 output with UTC time, code SHA
   (`git rev-parse HEAD` of the deployed `oramasys` revision), and SHA-256
   values (`sha256sum`, or `Get-FileHash -Algorithm SHA256` on Windows) taken
