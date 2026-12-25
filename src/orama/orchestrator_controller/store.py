@@ -68,10 +68,13 @@ SPOOL_MAX_ENTRIES = 10_000  # with this many here and in ``rejected`` together, 
 SPOOL_DRAIN_LIMIT = 32  # most spooled files one write transaction reads
 _LOOKUP_ROUNDS = 8  # listings after which the operator lookup answers ``controller.busy``
 SPOOL_DRAIN_ROUNDS = 10_000  # default transaction bound of ``drain_refusal_spool``
-_SpooledRow = tuple[str, str, str, str, str, int]  # event id, actor, action, outcome, policy, time
-_AuditedRow = tuple[str, str, str, str, str, int, str | None]  # the same and the lineage
+# event id, actor, action, outcome, policy, time, and the save id if the record has one
+_SpooledRow = tuple[str, str, str, str, str, int, str | None]
+# the first six, then the lineage and the sequence
+_AuditedRow = tuple[str, str, str, str, str, int, str | None, int]
 _SPOOL_EVENT_ID = re.compile(r"event-[0-9a-f]{32}")
 _SPARE_PART = re.compile(r"\.[0-9a-f]{16}\.json\Z")
+_SAVE_ID = re.compile(r"[0-9a-f]{32}")
 _SPOOL_KEYS = frozenset(
     {"store_id", "event_id", "actor", "action", "outcome", "policy_version", "occurred_at"}
 )
@@ -986,7 +989,9 @@ class ControllerStore:
         A file with that name is another process's record. It stays, and this one is saved
         under a name with a random part, which the drain reads as well.
         The temporary file has a random name, so one left by a crash never blocks a later save
-        under the same event id. Its record holds the event id it must be renamed to. If the save
+        under the same event id. Its record holds the event id it must be renamed to. The shared
+        record also holds a random ``save_id``: two saves of it can be equal in every other field,
+        and a file name does not identify a save, because ``_take`` changes it. If the save
         fails without a crash the file is removed, so retries cannot fill the spool. Only the
         shared unverified record stays when its folder cannot be flushed: retries reuse its name.
         """
@@ -997,6 +1002,8 @@ class ControllerStore:
         record = {"store_id": self._store_id, "event_id": event_id, "actor": actor,
                   "action": action, "outcome": outcome,
                   "policy_version": POLICY_VERSION, "occurred_at": occurred}
+        if event_id.startswith(_shared_prefix(self._store_id)):
+            record["save_id"] = secrets.token_hex(16)  # other event ids are random already
         data = canonical_json(record).encode("utf-8")
         if len(data) > _SPOOL_MAX_BYTES or _spooled_row(record, self._store_id) is None:
             raise ClaimRefused("controller.busy")  # never park a record that cannot be imported
@@ -1090,8 +1097,8 @@ class ControllerStore:
                 continue
             inserted = db.execute(
                 "INSERT OR IGNORE INTO audit (event_id, actor, action, outcome, lineage,"
-                " policy_version, occurred_at) VALUES (?, ?, ?, ?, NULL, ?, ?)",
-                row,
+                " policy_version, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (*row[:4], _lineage(row[6]), *row[4:6]),
             ).rowcount
             shared = row[0].startswith(shared_ids)
             if not inserted and not _is_audited(db, shared_ids, row) and not (
@@ -1252,36 +1259,45 @@ def _next_shared_id(event_id: str) -> str:
 
 
 def _audit_row(db: sqlite3.Connection, event_id: str) -> _AuditedRow | None:
-    """Return the ``audit`` row of ``event_id``: the fields of a spooled record and the lineage."""
+    """Return every column of the ``audit`` row of ``event_id``."""
     row: _AuditedRow | None = db.execute(
-        "SELECT event_id, actor, action, outcome, policy_version, occurred_at, lineage"
+        "SELECT event_id, actor, action, outcome, policy_version, occurred_at, lineage, sequence"
         " FROM audit WHERE event_id = ?", (event_id,)).fetchone()
     return row
 
 
 def _record_digest(store_id: str, row: _AuditedRow) -> str:
     """Return the SHA-256 of the store id and the whole ``audit`` row."""
-    keys = ("event_id", "actor", "action", "outcome", "policy_version", "occurred_at", "lineage")
+    keys = ("event_id", "actor", "action", "outcome", "policy_version", "occurred_at", "lineage",
+            "sequence")
     return sha256_hex(canonical_json({"store_id": store_id, **dict(zip(keys, row, strict=True))}))
 
 
 def _is_audited(db: sqlite3.Connection, prefix: str, row: _SpooledRow) -> bool:
     """Return whether ``audit`` holds this record, under its own event id or a later number.
 
-    A renumbered row keeps the event id it was saved with in ``lineage``. It is a copy of only
-    that record, not of one that looks alike and was saved with the number it has now.
+    ``lineage`` holds the save id of a record that has one, and a renumbered row also the event
+    id it was saved with. Both must be exactly this record's: one with a save id and one without
+    are never taken to be the same save. A renumbered row is a copy of only the record it was
+    saved as, not of one that looks alike and was saved with the number it has now.
     """
     return db.execute(
-        "SELECT 1 FROM audit WHERE (event_id = ? AND lineage IS NULL"
+        "SELECT 1 FROM audit WHERE (event_id = ? AND lineage IS ?"
         " OR event_id BETWEEN ? AND ? AND lineage = ?) AND actor = ? AND action = ?"
         " AND outcome = ? AND policy_version = ? AND occurred_at = ?",
-        (row[0], prefix + "0" * 16, prefix + "f" * 16, _spooled_as(row[0]), *row[1:]),
+        (row[0], _lineage(row[6]), prefix + "0" * 16, prefix + "f" * 16,
+         _lineage(row[6], spooled_as=row[0]), *row[1:6]),
     ).fetchone() is not None
 
 
-def _spooled_as(event_id: str) -> str:
-    """Return the ``lineage`` of a renumbered record that was saved as ``event_id``."""
-    return canonical_json({"spooled_as": event_id})
+def _lineage(save_id: str | None, *, spooled_as: str | None = None) -> str | None:
+    """Return the ``lineage`` of a spooled record, or ``None`` if it has nothing to hold.
+
+    ``spooled_as`` is given for a renumbered record only: the event id it was saved with.
+    """
+    held = {key: value for key, value in (("save_id", save_id), ("spooled_as", spooled_as))
+            if value is not None}
+    return canonical_json(held) if held else None
 
 
 def _audit_under_next_number(db: sqlite3.Connection, prefix: str, row: _SpooledRow) -> bool:
@@ -1296,7 +1312,7 @@ def _audit_under_next_number(db: sqlite3.Connection, prefix: str, row: _SpooledR
     db.execute(
         "INSERT INTO audit (event_id, actor, action, outcome, lineage, policy_version, occurred_at)"
         " VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (_next_shared_id(last), *row[1:4], _spooled_as(row[0]), *row[4:]))
+        (_next_shared_id(last), *row[1:4], _lineage(row[6], spooled_as=row[0]), *row[4:6]))
     return True
 
 
@@ -1362,7 +1378,10 @@ def _spooled_row(record: object, store_id: str) -> _SpooledRow | None:
     The writer and the reader both apply this rule. ``occurred_at`` is capped at SQLite's
     signed 64-bit maximum so the later insert cannot overflow.
     """
-    if not isinstance(record, dict) or set(record) != _SPOOL_KEYS:
+    if not isinstance(record, dict) or set(record) - {"save_id"} != _SPOOL_KEYS:
+        return None
+    save_id = record.get("save_id")  # earlier code saved none
+    if "save_id" in record and (not isinstance(save_id, str) or _SAVE_ID.fullmatch(save_id) is None):
         return None
     if record["store_id"] != store_id:
         return None
@@ -1384,7 +1403,7 @@ def _spooled_row(record: object, store_id: str) -> _SpooledRow | None:
         return None
     if isinstance(occurred, bool) or not isinstance(occurred, int) or not 0 <= occurred <= _SQLITE_INT_MAX:
         return None
-    return event_id, actor, action, outcome, policy, occurred
+    return event_id, actor, action, outcome, policy, occurred, save_id
 
 
 _TASK_SELECT = (

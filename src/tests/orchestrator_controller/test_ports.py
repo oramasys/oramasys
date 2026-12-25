@@ -555,17 +555,27 @@ def test_ic25_a_review_of_a_renumbered_record_does_not_cover_its_look_alike(tmp_
     restored.close()
 
 
-@pytest.mark.parametrize(
-    "field", ["actor", "action", "outcome", "policy_version", "occurred_at", "lineage"])
-def test_ic25_the_digest_covers_every_field_of_the_record(store, field) -> None:
-    """A record that differs in one field, or belongs to another store, has another digest."""
-    row = dict(actor="a", action="claim", outcome="refused:x", policy_version="p", occurred_at=1,
-               lineage=None)
-    digest = store_module._record_digest(store.store_id, ("event-1", *row.values()))
-    changed = dict(row, **{field: 2 if field == "occurred_at" else "other"})
-    assert store_module._record_digest(store.store_id, ("event-1", *changed.values())) != digest
-    assert store_module._record_digest(store.store_id, ("event-2", *row.values())) != digest
-    assert store_module._record_digest("controller-store-other", ("event-1", *row.values())) != digest
+def test_ic25_the_digest_covers_every_field_of_the_record(store) -> None:
+    """Every column of the ``audit`` table counts, so does the store; a new column cannot be missed."""
+    columns = [str(row[1]) for row in store._db.execute("PRAGMA table_info(audit)")]
+    assert {"sequence", "event_id", "lineage"} <= set(columns)
+    store._db.execute(
+        "INSERT INTO audit (event_id, actor, action, outcome, policy_version, occurred_at)"
+        " VALUES ('event-1', 'a', 'claim', 'refused:x', 'p', 1)")
+
+    def digest(event_id: str = "event-1", store_id: str = store.store_id) -> str:
+        """Digest the row as the store reads it."""
+        return store_module._record_digest(store_id, store_module._audit_row(store._db, event_id))
+
+    original = digest()
+    assert digest(store_id="controller-store-other") != original
+    for column in columns:
+        changed = 1000 if column in ("sequence", "occurred_at") else "other"
+        store._db.execute("BEGIN")
+        store._db.execute(f"UPDATE audit SET {column} = ?", (changed,))
+        assert digest("other" if column == "event_id" else "event-1") != original, column
+        store._db.execute("ROLLBACK")
+    assert digest() == original
 
 
 def test_ic25_a_slow_spool_does_not_hold_up_another_store(tmp_path, clock, grants, monkeypatch) -> None:
@@ -1086,6 +1096,193 @@ def test_ic25_an_unusable_spool_refuses_unverified_callers_without_a_write(
 
 
 # --- transport (Telos) -----------------------------------------------------------------------
+
+
+# --- IC-25: what identifies one save of the shared record ----------------------------------------
+
+_SAVE_X, _SAVE_Y = "1" * 32, "2" * 32
+
+
+def _save_twice(store: ControllerStore, tmp_path, monkeypatch, *, imported_first: bool) -> str:
+    """Let two processes that saw no record save one each, equal in every field; return the id.
+
+    The clock does not move, so also the time is equal. With ``imported_first`` the first is
+    audited before the second is saved, which then finds the canonical name free.
+    """
+    def save() -> None:
+        with closing(_hold_write_lock(tmp_path)):
+            store.record_refusal("claim", "agent-a", "transport.unverified", transport_verified=False)
+
+    event_id = store._unverified_event_id(store._db)
+    save()
+    if imported_first:
+        assert store.drain_refusal_spool().remaining == 0
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_unverified_is_recorded", lambda event_id: False)
+        save()
+    assert len(_spool_files(tmp_path)) == (1 if imported_first else 2)
+    return event_id
+
+
+def _review_all(store: ControllerStore) -> list[str]:
+    """Review every record that waits; return their event ids in the order shown."""
+    shown = []
+    while (waiting := store.unverified_refusals()).event_id is not None:
+        shown.append(waiting.event_id)
+        assert _review(store, waiting.event_id)
+    return shown
+
+
+def _lineages(store: ControllerStore, event_id: str) -> list[dict[str, str] | None]:
+    """Return the decoded ``lineage`` of the record ``event_id`` and of the next number."""
+    rows = [store_module._audit_row(store._db, key)
+            for key in (event_id, store_module._next_shared_id(event_id))]
+    return [None if row is None or row[6] is None else json.loads(row[6]) for row in rows]
+
+
+@pytest.mark.parametrize("imported_first", [False, True])
+def test_ic25_two_saves_with_equal_fields_are_two_records_and_two_reviews(
+        tmp_path, clock, monkeypatch, imported_first: bool) -> None:
+    """Each save carries its own identity in the body, and the audit row keeps it in ``lineage``."""
+    store = _contended_store(tmp_path, clock)
+    event_id = _save_twice(store, tmp_path, monkeypatch, imported_first=imported_first)
+    bodies = [json.loads(path.read_bytes()) for path in _spool_files(tmp_path)]
+    assert store.drain_refusal_spool().remaining == 0
+    first, second = _lineages(store, event_id)
+    assert first.keys() == {"save_id"} and second.keys() == {"save_id", "spooled_as"}
+    assert second["spooled_as"] == event_id and first["save_id"] != second["save_id"]
+    for identity in (first["save_id"], second["save_id"]):
+        assert len(identity) == 32 and set(identity) <= set("0123456789abcdef")
+    assert {body["save_id"] for body in bodies} <= {first["save_id"], second["save_id"]}
+    assert _review_all(store) == [store_module._next_shared_id(event_id), event_id]
+    store.close()
+
+
+def test_ic25_a_replay_of_either_save_adds_no_row(tmp_path, clock, monkeypatch) -> None:
+    """A crash between commit and delete, and a copy under another name, stay one record each."""
+    store = _contended_store(tmp_path, clock)
+    event_id = _save_twice(store, tmp_path, monkeypatch, imported_first=False)
+    saved = [path.read_bytes() for path in _spool_files(tmp_path)]
+
+    def crash_after_take(path: Path, imported) -> None:
+        store._take(path.name)
+        raise _Crash
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_remove_shared", crash_after_take)
+        with pytest.raises(_Crash), store._tx(f"{event_id}.json"):
+            pass
+    assert store.drain_refusal_spool().remaining == 0
+    rows = store._read_all("audit")
+    assert len(rows) == 2
+    for names in ((f"{event_id}.json", f"{event_id}.{'a' * 16}.json"),
+                  (f"{event_id}.{'b' * 16}.json", f"{event_id}.json")):  # either name, either save
+        for name, data in zip(names, saved, strict=True):
+            (store._spool / name).write_bytes(data)
+        assert store.drain_refusal_spool().remaining == 0
+        assert store._read_all("audit") == rows
+    assert len(_review_all(store)) == 2
+    for data in saved:  # reviewed records stay reviewed
+        (store._spool / f"{event_id}.json").write_bytes(data)
+        assert store.drain_refusal_spool().remaining == 0
+        assert store.unverified_refusals().event_id is None
+    store.close()
+
+
+def test_ic25_both_saves_are_imported_once_after_a_real_restore(tmp_path, clock, monkeypatch) -> None:
+    """The backup holds neither record and the spool both; each enters once."""
+    store = _contended_store(tmp_path, clock)
+    _back_up(tmp_path)
+    event_id = _save_twice(store, tmp_path, monkeypatch, imported_first=False)
+    saved = {path.name: path.read_bytes() for path in _spool_files(tmp_path)}
+    store.drain_refusal_spool()
+    restored = _restore(store, tmp_path, clock)
+    for _ in range(2):
+        for name, data in saved.items():
+            (restored._spool / name).write_bytes(data)
+        assert restored.drain_refusal_spool().remaining == 0
+        assert len(restored._read_all("audit")) == 2
+    assert _review_all(restored) == [store_module._next_shared_id(event_id), event_id]
+    restored.close()
+
+
+@pytest.mark.parametrize("renumbered", [False, True])
+@pytest.mark.parametrize(
+    ("audited", "copied", "copy"),
+    [(None, None, True), (_SAVE_X, _SAVE_X, True), (_SAVE_X, _SAVE_Y, False),
+     (None, _SAVE_X, False), (_SAVE_X, None, False)],
+    ids=["neither", "same", "different", "only-the-file", "only-the-row"],
+)
+def test_ic25_a_file_is_a_copy_only_when_the_identity_is_the_same(
+        tmp_path, clock, renumbered: bool, audited, copied, copy: bool) -> None:
+    """Equal fields alone prove nothing once one side has an identity; records without one keep on."""
+    store = _contended_store(tmp_path, clock)
+
+    def put(save_id: str | None, **override: object) -> None:
+        event_id = f"{store_module._shared_prefix(store.store_id)}{0:016x}"
+        extra = {} if save_id is None else {"save_id": save_id}
+        path = _spool_record(store, tmp_path, "a", event_id=event_id, **extra, **override)
+        path.replace(path.with_name(f"{event_id}.json"))
+        assert store.drain_refusal_spool().remaining == 0
+
+    if renumbered:
+        put(None, actor="agent-z")  # takes number 0, so the next record is renumbered
+    put(audited)
+    rows = len(store._read_all("audit"))
+    put(copied)
+    assert len(store._read_all("audit")) == rows + (not copy)
+    put(copied)  # once imported, the same file again is a copy
+    assert len(store._read_all("audit")) == rows + (not copy)
+    assert store.drain_refusal_spool().rejected == 0
+    store.close()
+
+
+@pytest.mark.parametrize(
+    "save_id", [None, 1, ["1" * 32], "", "1" * 31, "1" * 33, "A" * 32, "g" * 32, "1" * 32 + "\n"],
+    ids=["null", "number", "list", "empty", "short", "long", "upper", "not-hex", "newline"],
+)
+def test_ic25_a_malformed_save_id_sets_the_file_aside(tmp_path, clock, save_id) -> None:
+    """The identity is checked like every other field."""
+    store = _contended_store(tmp_path, clock)
+    path = _spool_record(store, tmp_path, "a", save_id=save_id)
+    content = path.read_bytes()
+    report = store.drain_refusal_spool()
+    assert (report.remaining, report.rejected) == (0, 1)
+    assert _rejected(tmp_path) == {path.name: content}
+    assert store._read_all("audit") == []
+    store.close()
+
+
+def test_ic25_cleanup_never_deletes_another_save_with_equal_fields(tmp_path, clock, monkeypatch) -> None:
+    """A different save appears under the name between the read and the delete; it is kept."""
+    store = _contended_store(tmp_path, clock)
+    event_id = _shared_spool_file(store, tmp_path, 0)
+    path = store._spool / f"{event_id}.json"
+    record = json.loads(path.read_bytes())
+    path.write_text(json.dumps(record | {"save_id": _SAVE_X}), encoding="utf-8")
+    real = os.rename
+
+    def swap_then_rename(src, dst) -> None:
+        monkeypatch.setattr(store_module.os, "rename", real)
+        path.write_text(json.dumps(record | {"save_id": _SAVE_Y}), encoding="utf-8")
+        real(src, dst)
+
+    monkeypatch.setattr(store_module.os, "rename", swap_then_rename)
+    with store._tx():
+        pass
+    assert len(_spool_files(tmp_path)) == 1
+    assert store.drain_refusal_spool().remaining == 0
+    assert len(_review_all(store)) == 2
+    store.close()
+
+
+def test_ic25_only_the_shared_record_carries_a_save_id(tmp_path, clock) -> None:
+    """Other event ids are random already."""
+    store = _contended_store(tmp_path, clock)
+    _refuse_under_contention(tmp_path, store, "claim")
+    (path,) = _spool_files(tmp_path)
+    assert "save_id" not in json.loads(path.read_bytes())
+    store.close()
 
 
 @pytest.mark.parametrize(

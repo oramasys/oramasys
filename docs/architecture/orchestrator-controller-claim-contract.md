@@ -282,7 +282,7 @@ shared record still in the spool, or refuses `controller.busy`. It also returns 
 `ControllerStore.review_unverified_refusals` takes the event id and the digest the
 operator looked at, records the review as its own audit row and allows one new record.
 It does nothing for any other record. The digest is a SHA-256 over the store id and
-every field of the audit row, `lineage` included. Both are compared inside the write transaction. A
+every column of the audit row, `lineage` and `sequence` included. Both are compared inside the write transaction. A
 store restored from a backup can use an event id again, so the event id alone does not
 say which record the operator saw.
 
@@ -296,6 +296,19 @@ There is no separate counter that a restored backup could turn back, so records 
 newer spool wait as soon as any write imports them, in any order. A record whose number the store has already given to a different record
 is audited under the next unused number and waits as well. Its `lineage` then holds the
 event id it was saved with (`spooled_as`), so a second copy of it is ignored. If several wait, the newest is shown first. A record is shown again only when the backup lacks its review.
+
+Two saves can be equal in every field, the time included. So each save of this record
+puts a random `save_id` (32 lowercase hexadecimal digits) into the file's content. The
+file name does not identify a save, because a file can be renamed. The audit row keeps
+the value in `lineage`: `{"save_id":"<save-id>"}`, or for a record under a later number
+`{"save_id":"<save-id>","spooled_as":"<event-id>"}`. A file is a copy of an audited
+record only if the fields, the `save_id` and the saved event id are all the same. Files
+and rows without `save_id`, from earlier code on this branch, are compared by their
+fields as before; their `lineage` is empty or holds only `spooled_as`. A file with a
+`save_id` and a row without one, or the reverse, are never the same save, so both are
+kept. A `save_id` in another form makes the file bad. Earlier code treats a file with a
+`save_id` as bad and moves it to `rejected`, so all processes that share a store must
+run the same code.
 
 The one record names the first refusal only, and its principal is a claim nobody
 verified. A malformed body can use the allowance before a `transport.unverified`
