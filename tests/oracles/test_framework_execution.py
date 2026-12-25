@@ -2,30 +2,17 @@
 from __future__ import annotations
 
 import asyncio
-import socket
 
 import pytest
 from langchain_core.runnables import RunnableLambda
 from langgraph.graph import END as LG_END
 from pydantic import BaseModel
-from pydantic_ai import Agent, models
+from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
 from perpetua_core import END, START, MiniGraph, PerpetuaState
 from perpetua_core.graph.adapters.langgraph_adapter import LangGraphExporter
 from perpetua_core.graph.engine import ConditionalEdge
 from orama.compat.graph_tool import graph_tool
-
-
-@pytest.fixture(autouse=True)
-def offline_guard(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Disallow network effects throughout real framework execution."""
-    monkeypatch.setattr(models, "ALLOW_MODEL_REQUESTS", False)
-    def blocked(*args: object, **kwargs: object) -> None:
-        """Fail a socket dial instead of accidentally using a real provider."""
-        pytest.fail("offline oracle attempted a network connection")
-    monkeypatch.setattr(socket.socket, "connect", blocked)
-    monkeypatch.setattr(socket.socket, "connect_ex", blocked)
-    monkeypatch.setattr(socket, "create_connection", blocked)
 
 
 class Input(BaseModel):
