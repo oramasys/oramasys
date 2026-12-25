@@ -427,10 +427,22 @@ Never place a spool beside a store its records do not name.
 
 **Before older code opens the store** (**OPERATOR-RUN**). Controller code from
 before `save_id` moves every record that has one to `rejected`, even a valid
-one, and does not show it as waiting. With writers stopped, first run the command
-above with the current code until it prints `remaining=0`, `rejected=0` and
-`other=0`. If it cannot reach that, make a hash-verified `spool-copy` and do not
-start the older controller on this store.
+one, and does not show it as waiting. With writers stopped, first list
+`<store-dir>` (`ls -la "<store-dir>"` on POSIX, `Get-ChildItem -Force` on Windows)
+without opening the store:
+
+- If the listing succeeds and has no `<store-db>.refusal-audit-spool`, there is
+  nothing to empty and this check is met. This is the usual case for a populated
+  schema-1 store, which the current code refuses to open, so the command above
+  cannot report on it. A link with that name, even a broken one, counts as present.
+- If the name is present and the section 4 report shows versions 1 and 2, run the
+  command above with the current code until it prints `remaining=0`, `rejected=0`
+  and `other=0`.
+- In every other case (the listing fails, the spool lies beside a schema-1 store,
+  or the command does not reach those zeros), do not start the older controller on
+  this store. If there is a spool, make a hash-verified `spool-copy`.
+
+This also applies to the schema-1-compatible binary of Option DRAIN (section 5.3).
 
 **Reconciling a temporary file** (**OPERATOR-RUN**). A crash just before the
 final rename leaves `.event-<random>.tmp`, which may hold a complete record. The
@@ -688,7 +700,8 @@ partial copy using fresh no-clobber names before retrying.
   claimed only after that procedure has run to completion and section 4 shows
   zero `active` leases. Because current code refuses to open a populated
   schema-1 store, the procedure must be run by a schema-1-compatible binary
-  reviewed for this purpose; none is shipped here, so without one drain stops
+  reviewed for this purpose, after the check "Before older code opens the store"
+  in section 5.0; none is shipped here, so without one drain stops
   at this step and the operator falls back to REFUSE or QUARANTINE. This also
   means the "expiry worker stopped" precaution above applies to every other
   process, not to the single reviewed recovery run. Do not edit rows
