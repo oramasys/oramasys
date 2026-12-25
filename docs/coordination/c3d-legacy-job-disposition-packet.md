@@ -354,9 +354,13 @@ finally:
     store.close()
 ```
 
-`suppressed` is always 0 here, because each process counts its own repeats. If a
-new record appears soon after a review, the source is still active; do not keep
-reviewing it away. Do not run this on a populated schema-1 store.
+`suppressed` is always 0 here, because each process counts its own repeats. A new
+record soon after a review can mean that the source is still active. It can also
+be an older request: two processes that both saw no waiting record can each save
+one before the review, and the second can be audited, under the next number, only
+after it. Check the transport's own logs; the record alone does not prove a new
+request. Do not keep reviewing records away while the source is active. Do not run
+this on a populated schema-1 store.
 
 **When the spool cannot be emptied** (this code refuses to open the store,
 records are unreadable or rejected, or other entries remain), the sealed backup is **not complete
@@ -368,19 +372,39 @@ emptied, and state with the backup hash that the sealed backup does not contain
 those records.
 
 **Reconciling those records after a restore** (**OPERATOR-RUN**). A restored
-backup keeps the store id, so the copied records still belong to it, and the
-unique event id imports each one once (one already in the backup's audit table
-is ignored). First complete the restore checks below. Then, with writers
+backup keeps the store id, so the copied records still belong to it. Each saved
+record is imported once: a copy of one that the backup's `audit` table already
+holds is dropped. A shared record of unverified callers also holds a random
+`save_id`, so two saves are two records even when all their other fields are equal.
+First complete the restore checks below. Then, with writers
 stopped and the live spool name absent, copy (do not move) `spool-copy` to
 `<store-db>.refusal-audit-spool`, keep it private (directory 0700 and files
 0600 on POSIX, the operator-only DACL on Windows, both owned by the account
 that runs the controller), verify the hashes and run the command above. It
 checks the folder and its `rejected` subfolder before it opens the store. If
 either is not private or has another owner, it raises `PermissionError` and
-imports nothing; correct the folder and run it again. After a successful run,
-audit rows must exceed the pre-change report by the number of copied `event-*.json`
-files that are not now in `rejected` and whose event id the backup did not hold,
-plus one for each record that got a new number because its event id was in use. Files under `rejected` are not read. To retry one that names this
+imports nothing; correct the folder and run it again. The run is successful when
+it prints `remaining=0`. The `audit` count must then exceed the pre-change report
+by the number of copied `event-*.json` files that are neither now in `rejected`
+nor a copy of a record the backup already held. Count only files at the top of
+`spool-copy`, not under its `rejected`, and count copies of one save once. A file
+that this run set aside is in the live `rejected` under its name plus a suffix and
+was not there in `spool-copy`. The command adds no other audit rows.
+
+To see whether the backup already held a file's record, read `audit` in a
+disposable private copy of the backup. It is a copy only if one row has the file's
+`actor`, `action`, `outcome`, `policy_version` and `occurred_at`, and also:
+
+- the file's `event_id`, with an empty `lineage` if the file has no `save_id`,
+  or else `{"save_id":"<save_id>"}`; or
+- the event id of a shared record with a later number, with `lineage`
+  `{"save_id":"<save_id>","spooled_as":"<event_id>"}`, or only the `spooled_as`
+  part if the file has no `save_id`.
+
+A shared record with the same event id that fails this is a different record. It
+is imported under the next unused number and adds a row.
+
+Files under `rejected` are not read. To retry one that names this
 store, move it up into the spool under its `event-*.json` name and run the
 command again; if it is set aside again, keep it as evidence only. A spool
 moved aside with a damaged or replaced store may also hold refusals made after
@@ -390,10 +414,10 @@ second waiting record), then run the review command above until it
 shows no waiting record. The shared record of unverified callers can come from a
 time after reviews that the backup does not hold. It waits for a review as soon as
 it is imported, however many reviews are missing, and one that was already reviewed
-can be shown again. So here a new record straight after a review does not mean that
-the source is still active; check the transport's own logs. If a writer ran first, its own
-record may already use the same event id. The copied one is then audited under the next
-unused number and waits for its own review.
+can be shown again. So here too a new record straight after a review does not prove
+that the source is still active; check the transport's own logs. If a writer ran
+first, its own record may already use the same event id. The copied one is then
+audited under the next unused number and waits for its own review.
 Never place a spool beside a store its records do not name.
 
 **Reconciling a temporary file** (**OPERATOR-RUN**). A crash just before the
