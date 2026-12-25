@@ -14,8 +14,18 @@ on:
     paths:
       - "requirements/effect-qualification/**"
       - ".github/workflows/final-producers-effect.yml"
+      - "scripts/build_provenance.py"
+      - "scripts/check_harness_consumer_drift.py"
+      - "scripts/collection_gate.py"
       - "scripts/final_set_install_plan.py"
+      - "scripts/install_with_retry.py"
+      - "scripts/qualification_approval.py"
+      - "scripts/qualification_freeze.py"
+      - "scripts/run_installed_qualification_suite.py"
+      - "scripts/run_qualification_scenarios.py"
+      - "scripts/stamp_evidence_status.py"
       - "scripts/validate_coverage_packet.py"
+      - "scripts/verify_installed_identity.py"
       - "src/tests/test_effect_qualification_packet.py"
 permissions:
   contents: read

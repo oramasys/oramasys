@@ -5,6 +5,7 @@ import copy
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -158,6 +159,16 @@ def effect_workflow() -> dict:
     import yaml
 
     return yaml.safe_load(EFFECT_WORKFLOW.read_text(encoding="utf-8"))
+
+
+def test_a_change_to_any_script_the_workflow_runs_starts_it() -> None:
+    """A changed gate must meet the pull request check that it decides."""
+    workflow = effect_workflow()
+    steps = [step for job in workflow["jobs"].values() for step in job["steps"]]
+    used = {name for step in steps
+            for name in re.findall(r"scripts/\w+\.py", step.get("run", ""))}
+    assert "scripts/check_harness_consumer_drift.py" in used
+    assert used <= set(workflow.get("on", workflow.get(True))["pull_request"]["paths"])
 
 
 def gate_step(step_id: str) -> dict:
