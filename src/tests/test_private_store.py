@@ -760,15 +760,17 @@ def test_windows_sidecar_that_never_settles_is_refused(
 
     store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
     lookups: list[Path] = []
+    # All exist beforehand: a file created later could be given the number of a replaced one.
+    replacements = [tmp_path / f"replacement-{number}" for number in range(ps_mod._SIDECAR_TRIES)]
+    for replacement in replacements:
+        replacement.touch()
 
     def lookup(path: Path) -> bool:
         """Replace the sidecar with another unsafe file on every lookup."""
         if Path(path) != sidecar:
             return True
+        os.replace(replacements[len(lookups)], sidecar)
         lookups.append(path)
-        replacement = tmp_path / f"replacement-{len(lookups)}"
-        replacement.touch()
-        os.replace(replacement, sidecar)
         return False
 
     waits: list[float] = []
