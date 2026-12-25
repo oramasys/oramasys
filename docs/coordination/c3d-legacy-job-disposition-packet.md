@@ -383,13 +383,18 @@ stopped and the live spool name absent, copy (do not move) `spool-copy` to
 that runs the controller), verify the hashes and run the command above. It
 checks the folder and its `rejected` subfolder before it opens the store. If
 either is not private or has another owner, it raises `PermissionError` and
-imports nothing; correct the folder and run it again. The run is successful when
+imports nothing; correct the folder and run it again. The import is done when
 it prints `remaining=0`. The `audit` count must then exceed the pre-change report
 by the number of copied `event-*.json` files that are neither now in `rejected`
 nor a copy of a record the backup already held. Count only files at the top of
 `spool-copy`, not under its `rejected`, and count copies of one save once. A file
 that this run set aside is in the live `rejected` under its name plus a suffix and
 was not there in `spool-copy`. The command adds no other audit rows.
+
+`remaining=0` does not cover the copied temporary files: they are counted in
+`other` and may hold complete records. After the `audit` check, handle every
+`.event-*.tmp` file as described under "Reconciling a temporary file". Do not
+accept the restore or restart writers until the command also prints `other=0`.
 
 To see whether the backup already held a file's record, read `audit` in a
 disposable private copy of the backup. It is a copy only if one row has the file's
@@ -419,6 +424,13 @@ that the source is still active; check the transport's own logs. If a writer ran
 first, its own record may already use the same event id. The copied one is then
 audited under the next unused number and waits for its own review.
 Never place a spool beside a store its records do not name.
+
+**Before older code opens the store** (**OPERATOR-RUN**). Controller code from
+before `save_id` moves every record that has one to `rejected`, even a valid
+one, and does not show it as waiting. With writers stopped, first run the command
+above with the current code until it prints `remaining=0`, `rejected=0` and
+`other=0`. If it cannot reach that, make a hash-verified `spool-copy` and do not
+start the older controller on this store.
 
 **Reconciling a temporary file** (**OPERATOR-RUN**). A crash just before the
 final rename leaves `.event-<random>.tmp`, which may hold a complete record. The
