@@ -25,21 +25,20 @@ jobs:
   freeze-gate:
     runs-on: ubuntu-latest
     outputs:
-      mode: ${{ steps.freeze.outputs.mode }}
-      approval_binding: ${{ steps.freeze.outputs.approval_binding }}
+      mode: ${{ steps.approval.outputs.mode || steps.freeze.outputs.mode }}
+      approval_binding: ${{ steps.approval.outputs.approval_binding }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      # This step runs code from the checkout, on pull_request the pull request's own, so
+      # it gets no token. Evidence is only proposed here; the approval step publishes it.
       - id: freeze
         name: Select evidence, rehearsal or skip
         env:
           DISPATCH_FREEZE_RECORD: ${{ inputs.freeze_record }}
           REHEARSAL: ${{ inputs.rehearsal }}
-          GITHUB_TOKEN: ${{ github.token }}
-          QUALIFICATION_REPOSITORY: ${{ github.repository }}
-          QUALIFICATION_PULL_REQUEST: "81"
         run: |
           set -eu
           mode=skip
@@ -73,17 +72,52 @@ jobs:
             else
               record="$GITHUB_WORKSPACE/requirements/effect-qualification/approval.json"
             fi
-            if python scripts/qualification_freeze.py verify requirements/effect-qualification/manifest.v3.json requirements/effect-qualification/coverage.v2.json --consumer 02e4f6d7b0b24a50fa3f50f11977cbccf2915bcb --harness "$GITHUB_SHA" --record "$record" && \
-               python scripts/qualification_approval.py verify requirements/effect-qualification/manifest.v3.json requirements/effect-qualification/coverage.v2.json --consumer 02e4f6d7b0b24a50fa3f50f11977cbccf2915bcb --harness "$GITHUB_SHA" --repository "$QUALIFICATION_REPOSITORY" --pull-request "$QUALIFICATION_PULL_REQUEST" --record "$record"; then
-              mode=evidence
+            if python scripts/qualification_freeze.py verify requirements/effect-qualification/manifest.v3.json requirements/effect-qualification/coverage.v2.json --consumer 02e4f6d7b0b24a50fa3f50f11977cbccf2915bcb --harness "$GITHUB_SHA" --record "$record"; then
               binding="$(python scripts/qualification_freeze.py binding requirements/effect-qualification/manifest.v3.json requirements/effect-qualification/coverage.v2.json --consumer 02e4f6d7b0b24a50fa3f50f11977cbccf2915bcb --harness "$GITHUB_SHA" --record "$record")"
-              printf 'approval_binding=%s\n' "$binding" >> "$GITHUB_OUTPUT"
+              test -n "$binding"
+              printf 'candidate_binding=%s\nrecord=%s\nevidence_wanted=true\n' "$binding" "$record" >> "$GITHUB_OUTPUT"
+              exit 0
             else
               echo 'No approved matching candidate record; refusing evidence mode.'
               exit 1
             fi
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
+      # The only step with the token, and never reachable on pull_request.
+      - id: approval
+        name: Verify the remote approval
+        if: github.event_name != 'pull_request' && steps.freeze.outputs.evidence_wanted == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          QUALIFICATION_REPOSITORY: ${{ github.repository }}
+          QUALIFICATION_PULL_REQUEST: "81"
+          RECORD: ${{ steps.freeze.outputs.record }}
+          CANDIDATE_BINDING: ${{ steps.freeze.outputs.candidate_binding }}
+        run: |
+          set -eu
+          if python scripts/qualification_approval.py verify requirements/effect-qualification/manifest.v3.json requirements/effect-qualification/coverage.v2.json --consumer 02e4f6d7b0b24a50fa3f50f11977cbccf2915bcb --harness "$GITHUB_SHA" --repository "$QUALIFICATION_REPOSITORY" --pull-request "$QUALIFICATION_PULL_REQUEST" --record "$RECORD"; then
+            test -n "$CANDIDATE_BINDING"
+            printf 'approval_binding=%s\n' "$CANDIDATE_BINDING" >> "$GITHUB_OUTPUT"
+            echo 'mode=evidence' >> "$GITHUB_OUTPUT"
+          else
+            echo 'No approved matching candidate record; refusing evidence mode.'
+            exit 1
+          fi
+      # A skipped step has empty outputs, and an empty mode would still start final-producers.
+      - name: Require a selected mode
+        env:
+          MODE: ${{ steps.approval.outputs.mode || steps.freeze.outputs.mode }}
+          APPROVAL_BINDING: ${{ steps.approval.outputs.approval_binding }}
+        run: |
+          set -eu
+          case "$MODE" in
+            skip|rehearsal) ;;
+            evidence) test -n "$APPROVAL_BINDING" ;;
+            *)
+              echo '::error::No mode was selected; refusing to continue.'
+              exit 1
+              ;;
+          esac
   final-producers:
     needs: freeze-gate
     if: needs.freeze-gate.outputs.mode != 'skip'
