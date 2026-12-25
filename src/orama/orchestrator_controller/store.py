@@ -814,14 +814,19 @@ class ControllerStore:
         if not transport_verified:
             self._record_unverified(actor=actor, action=action, outcome=f"refused:{code}")
             return
+        event_id = f"event-{secrets.token_hex(16)}"
+        now: int | None = None
         try:
             with self._tx() as db:
                 now = self._now(db)
                 self._record(db, now, actor=actor, action=action, outcome=f"refused:{code}",
-                             lineage=None, policy_version=POLICY_VERSION, event=None)
+                             lineage=None, policy_version=POLICY_VERSION, event=None,
+                             event_id=event_id)
         except (ClaimRefused, sqlite3.Error, ValueError):  # ValueError: an unusable clock
-            self._spool_refusal(f"event-{secrets.token_hex(16)}", actor=actor, action=action,
-                                outcome=f"refused:{code}")
+            # A failed COMMIT may have been durable. With the same id and time the drain sees
+            # one record, not a second refusal.
+            self._spool_refusal(event_id, actor=actor, action=action, outcome=f"refused:{code}",
+                                occurred=now)
 
     # --- the one record for callers without a verified transport ---------------------------
 
@@ -983,8 +988,12 @@ class ControllerStore:
 
     # --- IC-25 refusal audit spool ---------------------------------------------------------
 
-    def _spool_refusal(self, event_id: str, *, actor: str, action: str, outcome: str) -> None:
+    def _spool_refusal(
+        self, event_id: str, *, actor: str, action: str, outcome: str, occurred: int | None = None
+    ) -> None:
         """Durably park one refusal audit record; refuse ``controller.busy`` if that fails.
+
+        ``occurred`` is the time the record already has, if it may be in ``audit`` too.
 
         A file with that name is another process's record. It stays, and this one is saved
         under a name with a random part, which the drain reads as well.
@@ -996,7 +1005,7 @@ class ControllerStore:
         shared unverified record stays when its folder cannot be flushed: retries reuse its name.
         """
         try:
-            occurred = to_micros(self._clock())
+            occurred = to_micros(self._clock()) if occurred is None else occurred
         except ValueError as error:
             raise ClaimRefused("controller.busy") from error
         record = {"store_id": self._store_id, "event_id": event_id, "actor": actor,

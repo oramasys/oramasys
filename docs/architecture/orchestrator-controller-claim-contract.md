@@ -319,7 +319,9 @@ A refusal that cannot get the write lock is kept as one file in a private spool,
 the directory `<store-db>.refusal-audit-spool`. An operation name that is not an
 identifier of at most 64 characters is audited as `unknown`. Only a record the
 drain will accept is spooled; otherwise (for example a clock before 1970) the
-caller gets `controller.busy`. The files are chosen before the write transaction
+caller gets `controller.busy`. A commit that reports an error may still be durable, so
+the file keeps the event id and time of the failed write and is not audited twice. The
+files are chosen before the write transaction
 begins, so no directory is listed under the write lock. Each write transaction
 reads at most 32 spooled files and moves their records into `audit`. The writer
 saves at most 4 KiB per file; the reader accepts up to 64 KiB, because earlier code

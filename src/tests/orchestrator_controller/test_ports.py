@@ -2397,6 +2397,39 @@ class _CommitFails:
         return self._real.execute(sql, *args)
 
 
+class _CommitReportsAnError(_CommitFails):
+    """A connection whose COMMIT is durable, or is undone, and reports an I/O error either way."""
+
+    def __init__(self, db: sqlite3.Connection, *, durable: bool) -> None:
+        """Wrap the real connection; ``durable`` says whether the commit really happened."""
+        super().__init__(db)
+        self._durable = durable
+
+    def execute(self, sql: str, *args):
+        """Finish COMMIT one way or the other, then raise; pass other statements on."""
+        if sql != "COMMIT":
+            return self._real.execute(sql, *args)
+        self._real.execute("COMMIT" if self._durable else "ROLLBACK")
+        raise sqlite3.OperationalError("disk I/O error")
+
+
+@pytest.mark.parametrize("durable", [True, False], ids=["durable", "undone"])
+def test_ic25_refusal_with_an_uncertain_commit_is_audited_once(
+    tmp_path, clock, monkeypatch, durable: bool
+) -> None:
+    """IC-25: the spooled copy is the same record as the row that may have been committed."""
+    store = _contended_store(tmp_path, clock)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_db", _CommitReportsAnError(store._db, durable=durable))
+        store.record_refusal("claim", "agent-a", "capability.invalid")
+    assert len(store._read_all("audit")) == (1 if durable else 0)
+    clock.advance(seconds=5)
+    declare(store)
+    assert len(store._read_all("audit")) == 1
+    assert _rejected(tmp_path) == {} and store._next_spool_names() == []
+    store.close()
+
+
 def test_ic25_failed_commit_keeps_the_spooled_record(tmp_path, clock, monkeypatch) -> None:
     """IC-25: when COMMIT fails the file stays, and the record is audited once afterwards."""
     store = _contended_store(tmp_path, clock)
