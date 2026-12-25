@@ -82,8 +82,8 @@ incomplete-synthetic`.
 ### Windows host inputs decided by the operator (2026-12-24)
 
 Decisions only. Nothing here is wired, observed or qualified, and the host row
-in section 2 stays `Pending` until the macOS decisions are in and C8 observes
-both hosts.
+in section 2 stays `Pending` until C8 observes both hosts. The macOS decisions
+follow this table.
 
 | Input | Windows decision |
 | --- | --- |
@@ -93,6 +93,26 @@ both hosts.
 | Evidence location, access, integrity, retention | Private folder outside any user profile, limited to the service account, SYSTEM and Administrators; SHA-256 lists; kept one year after the host is qualified or replaced; operator-owned |
 | Filesystem identity proof | Not required yet. Stays `unsupported` until a separate tested design exists |
 | Capture failure at startup | Start, but hold all work until it is fixed. No work is served while held |
+
+### macOS host inputs decided by the operator (2026-12-25)
+
+Decisions only, as for Windows: nothing here is wired, observed or qualified.
+They were collected separately and not copied from the Windows answers.
+
+| Input | macOS decision | macOS facts when decided |
+| --- | --- | --- |
+| Service identity | A dedicated hidden, non-admin macOS service account (UID below 500), created by the operator | No such account exists yet; existing launchd jobs run as the operator's login user |
+| Service manager | A launchd system daemon (`LaunchDaemon`) with `UserName` set to that account | launchd is the host service manager; no controller daemon exists |
+| Loader chain | Open. No production entrypoint exists to choose | CPython 3.13.18 with SQLite 3.53.1 on the host |
+| Installed artifacts outside the checkout | Open. Depends on the loader chain | None installed |
+| Environment overrides, reload | Open. Depends on the loader chain | No overrides set; no reload API; APFS volume, not case-sensitive |
+| Evidence location, access, integrity, retention | Private folder outside any user home, owned by the service account and readable only by it and administrators (0700); SHA-256 lists; kept one year after the host is qualified or replaced; operator-owned | FileVault is off, so evidence is not encrypted at rest, the same as Windows today |
+| Filesystem identity proof | Not required yet. Stays `unsupported` until a separate tested macOS design exists | The code records `unsupported` for every OS |
+| Capture failure at startup | Start, but hold all work until it is fixed. No work is served while held | Real startup is not wired yet |
+
+Both hosts now have an answer for every input. Three inputs stay open on both
+hosts until a production entrypoint exists: the loader chain, installed
+artifacts, and environment overrides and reload.
 
 The synthetic harness is unchanged: it still refuses consumption on a capture
 failure.
