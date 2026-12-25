@@ -1,6 +1,7 @@
 """C3a: Telos/Phylax ports, admission order and fail-closed deny paths (IC-3..IC-6, IC-10, IC-24, IC-25)."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import shutil
@@ -537,10 +538,29 @@ def test_ic25_a_review_counts_only_for_the_record_that_was_shown(tmp_path, clock
     restored.close()
 
 
-@pytest.mark.parametrize("field", ["actor", "action", "outcome", "policy_version", "occurred_at"])
+def test_ic25_a_review_of_a_renumbered_record_does_not_cover_its_look_alike(tmp_path, clock, grants) -> None:
+    """After a restore the same number can belong to a record that differs only in ``lineage``."""
+    store = _contended_store(tmp_path, clock)
+    _unverified(_service(store, clock, grants), 1)
+    _back_up(tmp_path)
+    _shared_spool_file(store, tmp_path, 0)  # its number is taken, so it gets the next one
+    shown = store.unverified_refusals() if store.drain_refusal_spool().remaining == 0 else None
+    restored = _restore(store, tmp_path, clock)
+    assert _shared_spool_file(restored, tmp_path, 1) == shown.event_id  # saved with that number
+    assert restored.drain_refusal_spool().remaining == 0
+    current = restored.unverified_refusals()
+    assert dataclasses.replace(current, digest=shown.digest) == shown and current.digest != shown.digest
+    assert restored.review_unverified_refusals("operator-1", shown.event_id, shown.digest) is False
+    assert restored.review_unverified_refusals("operator-1", current.event_id, current.digest) is True
+    restored.close()
+
+
+@pytest.mark.parametrize(
+    "field", ["actor", "action", "outcome", "policy_version", "occurred_at", "lineage"])
 def test_ic25_the_digest_covers_every_field_of_the_record(store, field) -> None:
     """A record that differs in one field, or belongs to another store, has another digest."""
-    row = dict(actor="a", action="claim", outcome="refused:x", policy_version="p", occurred_at=1)
+    row = dict(actor="a", action="claim", outcome="refused:x", policy_version="p", occurred_at=1,
+               lineage=None)
     digest = store_module._record_digest(store.store_id, ("event-1", *row.values()))
     changed = dict(row, **{field: 2 if field == "occurred_at" else "other"})
     assert store_module._record_digest(store.store_id, ("event-1", *changed.values())) != digest

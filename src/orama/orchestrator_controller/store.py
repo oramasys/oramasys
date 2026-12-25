@@ -69,6 +69,7 @@ SPOOL_DRAIN_LIMIT = 32  # most spooled files one write transaction reads
 _LOOKUP_ROUNDS = 8  # listings after which the operator lookup answers ``controller.busy``
 SPOOL_DRAIN_ROUNDS = 10_000  # default transaction bound of ``drain_refusal_spool``
 _SpooledRow = tuple[str, str, str, str, str, int]  # event id, actor, action, outcome, policy, time
+_AuditedRow = tuple[str, str, str, str, str, int, str | None]  # the same and the lineage
 _SPOOL_EVENT_ID = re.compile(r"event-[0-9a-f]{32}")
 _SPARE_PART = re.compile(r"\.[0-9a-f]{16}\.json\Z")
 _SPOOL_KEYS = frozenset(
@@ -947,7 +948,7 @@ class ControllerStore:
         except OSError as error:
             raise ClaimRefused("controller.busy") from error
 
-    def _waiting_record(self) -> tuple[_SpooledRow | None, int]:
+    def _waiting_record(self) -> tuple[_AuditedRow | None, int]:
         """Return the audited record that waits for a review, if any, and its repeats."""
         with self._gate:
             event_id = self._waiting_event_id()
@@ -1250,17 +1251,17 @@ def _next_shared_id(event_id: str) -> str:
     return f"{event_id[:-16]}{int(event_id[-16:], 16) + 1:016x}"
 
 
-def _audit_row(db: sqlite3.Connection, event_id: str) -> _SpooledRow | None:
-    """Return the ``audit`` row of ``event_id`` with the fields of a spooled record."""
-    row: _SpooledRow | None = db.execute(
-        "SELECT event_id, actor, action, outcome, policy_version, occurred_at"
+def _audit_row(db: sqlite3.Connection, event_id: str) -> _AuditedRow | None:
+    """Return the ``audit`` row of ``event_id``: the fields of a spooled record and the lineage."""
+    row: _AuditedRow | None = db.execute(
+        "SELECT event_id, actor, action, outcome, policy_version, occurred_at, lineage"
         " FROM audit WHERE event_id = ?", (event_id,)).fetchone()
     return row
 
 
-def _record_digest(store_id: str, row: _SpooledRow) -> str:
-    """Return the SHA-256 of a record as the spool would save it, every field included."""
-    keys = ("event_id", "actor", "action", "outcome", "policy_version", "occurred_at")
+def _record_digest(store_id: str, row: _AuditedRow) -> str:
+    """Return the SHA-256 of the store id and the whole ``audit`` row."""
+    keys = ("event_id", "actor", "action", "outcome", "policy_version", "occurred_at", "lineage")
     return sha256_hex(canonical_json({"store_id": store_id, **dict(zip(keys, row, strict=True))}))
 
 

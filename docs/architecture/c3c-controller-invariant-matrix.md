@@ -266,6 +266,7 @@ These limit the IC-25 guarantee. They do not change its status or the counts.
   `::test_ic25_a_newer_spool_is_reviewed_once_after_a_real_restore`,
   `::test_ic25_a_review_counts_only_for_the_record_that_was_shown`,
   `::test_ic25_the_digest_covers_every_field_of_the_record`,
+  `::test_ic25_a_review_of_a_renumbered_record_does_not_cover_its_look_alike`,
   `::test_ic25_cleanup_never_deletes_another_writers_record`,
   `::test_ic25_two_records_that_differ_only_in_their_number_are_both_kept`,
   `::test_ic25_a_look_alike_of_a_renumbered_record_is_kept`,

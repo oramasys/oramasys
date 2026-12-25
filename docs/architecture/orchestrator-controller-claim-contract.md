@@ -282,7 +282,7 @@ shared record still in the spool, or refuses `controller.busy`. It also returns 
 `ControllerStore.review_unverified_refusals` takes the event id and the digest the
 operator looked at, records the review as its own audit row and allows one new record.
 It does nothing for any other record. The digest is a SHA-256 over the store id and
-every field that is shown, and the policy version. Both are compared inside the write transaction. A
+every field of the audit row, `lineage` included. Both are compared inside the write transaction. A
 store restored from a backup can use an event id again, so the event id alone does not
 say which record the operator saw.
 
