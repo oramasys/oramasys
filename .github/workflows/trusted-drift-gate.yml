@@ -81,5 +81,18 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: |
           set -eu
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/approvals" > "$RUNNER_TEMP/approvals.json"
-          python -I scripts/trusted_drift_gate.py decide --approvals "$RUNNER_TEMP/approvals.json" --environment trusted-gate-change
+          approvals="$RUNNER_TEMP/approvals.json"
+          rm -f "$approvals"
+          # Ask only about a protected change, so an API outage cannot block an ordinary merge.
+          # A failed call may print an error body, so its file is removed; without the file the
+          # script refuses.
+          if [ "$CLASSIFY_RESULT" = success ] && [ "$GATE_CHANGED" = true ]; then
+            for delay in 2 4 0; do
+              if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/approvals" > "$approvals"; then
+                break
+              fi
+              rm -f "$approvals"
+              if [ "$delay" != 0 ]; then sleep "$delay"; fi
+            done
+          fi
+          python -I scripts/trusted_drift_gate.py decide --approvals "$approvals" --environment trusted-gate-change

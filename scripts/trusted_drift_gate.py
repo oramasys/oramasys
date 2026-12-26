@@ -9,8 +9,10 @@ request only as git objects: it never checks out, imports or runs any of it.
 
 ``classify`` reports whether the deciding code changed, and the verdict of this checkout's drift
 checker on the merge. ``decide`` reads the job results from ``CLASSIFY_RESULT``, ``GATE_CHANGED``
-and ``APPROVAL_RESULT``. Exit 0 means the step succeeded, 1 refused, 2 an error. Every value that a
-pull request can influence is printed only through ``safe``.
+and ``APPROVAL_RESULT``; it opens the approvals file only for a changed gate whose approval job
+succeeded, and a file it needs but cannot read is an error. Exit 0 means the step succeeded, 1
+refused, 2 an error. Every value that a pull request can influence is printed only through
+``safe``.
 """
 from __future__ import annotations
 
@@ -178,6 +180,14 @@ def approved(history: object, environment: str) -> bool:
     return "approved" in states and "rejected" not in states
 
 
+def review_history(path: str) -> object:
+    """Return the parsed review history; a missing or malformed file is no approval."""
+    try:
+        return json.loads(Path(path).read_bytes())
+    except (OSError, ValueError) as error:
+        raise GateError("the review history of this run is missing or unreadable") from error
+
+
 def decide(classify_result: str, gate_changed: str, approval_result: str,
            history: object, environment: str) -> bool:
     """Pass only an unchanged gate, or a changed one with a recorded approval.
@@ -208,10 +218,12 @@ def main(argv: Sequence[str]) -> int:
     try:
         if args.command == "classify":
             return classify(args.repo, args.base, args.head, args.consumer)
-        history = json.loads(Path(args.approvals).read_bytes())
-        passed = decide(*(os.environ.get(name, "") for name in
-                          ("CLASSIFY_RESULT", "GATE_CHANGED", "APPROVAL_RESULT")),
-                        history, args.environment)
+        results = tuple(os.environ.get(name, "") for name in
+                        ("CLASSIFY_RESULT", "GATE_CHANGED", "APPROVAL_RESULT"))
+        # Only this row of the table can turn on the history; every other is decided without it.
+        needed = results == ("success", "true", "success")
+        history = review_history(args.approvals) if needed else None
+        passed = decide(*results, history, args.environment)
     except (GateError, OSError, ValueError) as error:
         reason = str(error) if isinstance(error, GateError) else type(error).__name__
         print(f"::error::Trusted drift gate: {reason}.")

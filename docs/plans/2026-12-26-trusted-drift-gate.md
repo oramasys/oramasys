@@ -70,6 +70,15 @@ If a pull request leaves the deciding code as it is on its base, its own skip de
    changed, the approval job succeeded and the run's review history shows an approval (F5, F8,
    F11). An approval therefore counts only for its own run, with its own base and head.
 
+   It asks for the review history only when `classify` succeeded and `gate_changed` is `true`, at
+   most 3 times with 2 s and 4 s waits. A failed call leaves no file, and the script decides:
+
+   | `classify` | `gate_changed` | `operator-approval` | History | Result |
+   | --- | --- | --- | --- | --- |
+   | success | `false` | skipped | not asked | green |
+   | success | `true` | success | read; missing or unreadable is an error | green only if approved |
+   | anything else | any | any | not read | red |
+
 ### 3.3 Protected paths
 
 `.github/`, `scripts/`, and any `.gitattributes` file. The effect workflow also runs every Python
@@ -99,7 +108,8 @@ They never reach a shell, a step output or an expression. Git's own error text i
   newline, `::` and `##[`; the base checker is used even when the head replaces it.
 - Workflow: event, types and base branch; permissions; no secret; no step that checks out or runs
   the pull request; every combination of job results; a green approval job without a recorded
-  approval; an unreadable history; the classify step's own shell script against a local remote;
+  approval; a missing or unreadable history; the classify and decide steps' own shell scripts,
+  against a local remote and a fake `gh`;
   the frozen consumer id equals the one in the effect workflow.
 - These cannot prove what GitHub's merge box does. Section 5, step 4 does that.
 - Effect workflow: a root `json.py` and `scripts/json.py` no longer change the decision.
@@ -141,6 +151,9 @@ open pull requests stay blocked.
   does not depend on it.
 - After a rejected approval the same run can no longer pass. Close and reopen the pull request.
 - Every change under `scripts/` or `.github/` needs an approval, also an unrelated one.
+- An outage of the review history API longer than the retries turns a protected pull request red.
+  Rerun the job later. An ordinary pull request does not call that API, but every run still needs
+  GitHub Actions and the checkout.
 
 ## Revision 1 (2026-12-26 UTC)
 

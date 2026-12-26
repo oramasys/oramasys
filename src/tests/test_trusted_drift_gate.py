@@ -255,19 +255,109 @@ def test_a_green_job_without_a_recorded_approval_is_refused(history: list) -> No
     assert not gate.decide("success", "true", "success", history, ENVIRONMENT)
 
 
-@pytest.mark.parametrize("text", ["", "{}", "[1]", '[{"state": "approved"}]', '{"message": "x"}'])
-def test_an_unreadable_history_is_an_error(tmp_path: Path, text: str) -> None:
-    """An API error page is not an approval."""
-    history = tmp_path / "approvals.json"
-    history.write_text(text, encoding="utf-8")
-    done = subprocess.run(
+def decide_command(
+    approvals: Path, classified: str = "success", changed: str = "true", approval: str = "success",
+) -> subprocess.CompletedProcess[str]:
+    """Run ``decide`` as the workflow does, with the job results in the environment."""
+    return subprocess.run(
         [sys.executable, "-I", str(ROOT / "scripts/trusted_drift_gate.py"), "decide",
-         "--approvals", str(history), "--environment", ENVIRONMENT],
+         "--approvals", str(approvals), "--environment", ENVIRONMENT],
         capture_output=True, text=True, check=False,
-        env={**os.environ, "CLASSIFY_RESULT": "success", "GATE_CHANGED": "true",
-             "APPROVAL_RESULT": "success"},
+        env={**os.environ, "CLASSIFY_RESULT": classified, "GATE_CHANGED": changed,
+             "APPROVAL_RESULT": approval},
     )
+
+
+@pytest.mark.parametrize("text", [None, "", "{}", "[1]", '[{"state": "approved"}]', '{"message": "x"}'])
+def test_an_unreadable_history_is_an_error(tmp_path: Path, text: str | None) -> None:
+    """A missing file (``None``) and an API error page are not an approval."""
+    history = tmp_path / "approvals.json"
+    if text is not None:
+        history.write_text(text, encoding="utf-8")
+    done = decide_command(history)
     assert done.returncode == 2 and done.stdout.startswith("::error::") and done.stderr == ""
+    assert "review history" in done.stdout
+
+
+@pytest.mark.parametrize(("classified", "changed", "approval", "code"), [
+    ("success", "false", "skipped", 0),
+    ("success", "false", "success", 1),
+    ("success", "false", "failure", 1),
+    ("success", "true", "skipped", 1),
+    ("success", "true", "failure", 1),
+    ("success", "true", "cancelled", 1),
+    ("success", "", "skipped", 1),
+    ("success", "maybe", "success", 1),
+    ("failure", "false", "skipped", 1),
+    ("failure", "true", "success", 1),
+    ("cancelled", "", "skipped", 1),
+    ("", "false", "skipped", 1),
+])
+def test_the_history_is_opened_only_when_it_can_matter(
+    tmp_path: Path, classified: str, changed: str, approval: str, code: int,
+) -> None:
+    """An ordinary pull request passes without it, and no other row turns into an error."""
+    done = decide_command(tmp_path / "absent.json", classified, changed, approval)
+    assert (done.returncode, done.stderr) == (code, ""), done.stdout
+    assert ("::error::" in done.stdout) is bool(code)
+
+
+@pytest.mark.parametrize(("state", "code"), [("approved", 0), ("rejected", 1)])
+def test_a_protected_change_follows_the_recorded_review(tmp_path: Path, state: str, code: int) -> None:
+    """The command reads the file when the gate changed and the approval job succeeded."""
+    history = tmp_path / "approvals.json"
+    history.write_text(json.dumps([review(state)]), encoding="utf-8")
+    assert decide_command(history).returncode == code
+
+
+# Fails the first $GH_FAILURES calls, and prints a plausible approval while failing.
+FAKE_GH = """#!/bin/sh
+echo "$*" >> "$FAKE_LOG/gh"
+printf '%s' "$GH_BODY"
+[ "$(wc -l < "$FAKE_LOG/gh")" -gt "$GH_FAILURES" ]
+"""
+FAKE_SLEEP = """#!/bin/sh
+echo "$1" >> "$FAKE_LOG/sleep"
+"""
+
+
+@needs_bash
+@pytest.mark.parametrize(("changed", "approval", "failures", "code", "calls", "waits"), [
+    ("false", "skipped", 9, 0, 0, []),
+    ("true", "success", 0, 0, 1, []),
+    ("true", "success", 2, 0, 3, ["2", "4"]),
+    ("true", "success", 9, 2, 3, ["2", "4"]),
+])
+def test_the_decide_step_asks_github_only_for_a_protected_change(
+    tmp_path: Path, changed: str, approval: str, failures: int, code: int, calls: int,
+    waits: list[str],
+) -> None:
+    """The step's own shell script, with a fake ``gh`` and ``sleep`` first on the path."""
+    for name, body in (("gh", FAKE_GH), ("sleep", FAKE_SLEEP)):
+        fake = tmp_path / "bin" / name
+        fake.parent.mkdir(exist_ok=True)
+        fake.write_text(body, encoding="utf-8", newline="\n")
+        fake.chmod(0o755)
+    step = workflow()["jobs"]["trusted-drift-gate"]["steps"][-1]
+    script = tmp_path / "step.sh"
+    # The path is set inside bash: Git Bash puts its own tools before an inherited PATH.
+    script.write_text(
+        'PATH="$(cd "$FAKE_LOG/bin" && pwd):$PATH"\npython() { "$TEST_PYTHON" "$@"; }\n'
+        + step["run"], encoding="utf-8", newline="\n")
+    done = subprocess.run(
+        [BASH, "-e", script.as_posix()], cwd=ROOT, capture_output=True, text=True, check=False,
+        env={**os.environ, "TEST_PYTHON": Path(sys.executable).as_posix(),
+             "FAKE_LOG": tmp_path.as_posix(), "RUNNER_TEMP": tmp_path.as_posix(),
+             "GH_BODY": json.dumps([review("approved")]), "GH_FAILURES": str(failures),
+             "GITHUB_REPOSITORY": "owner/name", "RUN_ID": "7", "CLASSIFY_RESULT": "success",
+             "GATE_CHANGED": changed, "APPROVAL_RESULT": approval},
+    )
+    assert done.returncode == code, done.stdout + done.stderr
+    logs = {name: (tmp_path / name).read_text(encoding="utf-8").splitlines()
+            if (tmp_path / name).exists() else [] for name in ("gh", "sleep")}
+    assert logs["gh"] == ["api repos/owner/name/actions/runs/7/approvals"] * calls
+    assert logs["sleep"] == waits
+    assert ("::error::" in done.stdout) is bool(code)
 
 
 def test_the_workflow_runs_from_main_with_read_access_only() -> None:
