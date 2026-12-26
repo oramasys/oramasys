@@ -56,11 +56,12 @@ jobs:
             # Rehearse only while the frozen consumer still covers this harness. Exit 1 alone
             # is not a refusal (an uncaught exception also exits 1), so the verdict must agree.
             # The checker and this workflow both come from the pull request, so a skip is its
-            # own claim. A check added here could be edited the same way; the warning says so.
+            # own claim. A check added here could be edited the same way; the warning says so, and
+            # trusted-drift-gate.yml checks it from main. With -I no other file replaces a module.
             drift_status=0
-            verdict="$(python scripts/check_harness_consumer_drift.py 02e4f6d7b0b24a50fa3f50f11977cbccf2915bcb "$GITHUB_SHA")" || drift_status=$?
+            verdict="$(python -I scripts/check_harness_consumer_drift.py 02e4f6d7b0b24a50fa3f50f11977cbccf2915bcb "$GITHUB_SHA")" || drift_status=$?
             printf '%s\n' "$verdict"
-            permitted="$(printf '%s' "$verdict" | python -c 'import json, sys; value = json.load(sys.stdin)["permitted"]; sys.stdout.write({True: "true", False: "false"}[value] if type(value) is bool else "unreadable")')" || permitted=unreadable
+            permitted="$(printf '%s' "$verdict" | python -I -c 'import json, sys; value = json.load(sys.stdin)["permitted"]; sys.stdout.write({True: "true", False: "false"}[value] if type(value) is bool else "unreadable")')" || permitted=unreadable
             case "$drift_status:$permitted" in
               0:true)
                 mode=rehearsal

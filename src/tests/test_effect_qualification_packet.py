@@ -261,6 +261,16 @@ def test_pr_gate_skips_with_a_warning_when_the_drift_script_refuses(tmp_path: Pa
 
 
 @needs_bash
+@pytest.mark.parametrize("shadow", ["json.py", "scripts/json.py"])
+def test_pr_gate_ignores_a_file_that_would_replace_a_standard_module(tmp_path: Path, shadow: str) -> None:
+    """A pull request cannot choose the mode by adding its own ``json``."""
+    repo, consumer, harness = harness_repo(tmp_path, "scripts/tool.py")
+    (repo / shadow).write_text("raise SystemExit(1)\n", encoding="utf-8")
+    done, output = run_gate(repo, consumer=consumer, harness=harness)
+    assert (done.returncode, output) == (0, "mode=rehearsal\n"), done.stdout
+
+
+@needs_bash
 def test_pr_gate_fails_when_the_consumer_commit_is_missing(tmp_path: Path) -> None:
     """A git error from the real drift script is not a refusal."""
     repo, _, harness = harness_repo(tmp_path, "src/orama/runtime.py")
