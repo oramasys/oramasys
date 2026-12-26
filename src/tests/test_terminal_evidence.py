@@ -15,10 +15,11 @@ from __future__ import annotations
 
 import json
 import os
-import select
+import queue
 import subprocess
 from collections.abc import Mapping
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -99,10 +100,15 @@ def _read_child_message(
 ) -> dict[str, Any]:
     """Read one JSON line without permitting an unbounded child wait."""
     assert process.stdout is not None
-    readable, _, _ = select.select([process.stdout], [], [], timeout)
-    if not readable:
-        raise AssertionError("terminal writer timed out")
-    line = process.stdout.readline()
+    # A reader thread bounds the wait; select() does not accept pipes on Windows.
+    # On timeout the caller kills the child, which ends the pending readline().
+    lines: queue.Queue[str] = queue.Queue()
+    stdout = process.stdout
+    threading.Thread(target=lambda: lines.put(stdout.readline()), daemon=True).start()
+    try:
+        line = lines.get(timeout=timeout)
+    except queue.Empty:
+        raise AssertionError("terminal writer timed out") from None
     if not line:
         stderr = ""
         if process.poll() is not None and process.stderr is not None:
@@ -643,11 +649,11 @@ def test_source_checkout_children_get_the_source_tree_and_the_callers_paths() ->
     env, flags = _child_launch(False, {"PYTHONPATH": "/core/src"}, source_root=root)
 
     assert flags == []
-    assert env["PYTHONPATH"].split(os.pathsep) == ["/repo/src", "/core/src"]
+    assert env["PYTHONPATH"].split(os.pathsep) == [str(root), "/core/src"]
 
 
 def test_source_checkout_children_work_when_no_pythonpath_was_set() -> None:
     """An empty or absent PYTHONPATH yields exactly the source root, no blank entry."""
     env, _ = _child_launch(False, {}, source_root=Path("/repo/src"))
 
-    assert env["PYTHONPATH"] == "/repo/src"
+    assert env["PYTHONPATH"] == str(Path("/repo/src"))

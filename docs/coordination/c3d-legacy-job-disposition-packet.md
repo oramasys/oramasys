@@ -93,7 +93,7 @@ Use a read-only SQLite handle. Do not open the store with the controller code
 and do not run any migration. If the controller process may be running, stop at
 the operator's discretion first, or run the same script against an online
 backup copy (see option 2 step 2; under REFUSE use section 5.1 (b), which
-does not write to the original). A WAL-mode database opened `mode=ro` may
+changes no schema or row content in the original). A WAL-mode database opened `mode=ro` may
 still need its `-wal`/`-shm` files to be readable; if the open fails, use the
 backup copy rather than loosening the mode.
 
@@ -266,23 +266,101 @@ import sys
 from datetime import UTC, datetime
 from orama.graph.private_store import validate_private_directory
 from orama.orchestrator_controller.store import ControllerStore
+if not os.path.isfile(sys.argv[1]):
+    sys.exit("no store at this path; nothing was opened or created")
 spool = sys.argv[1] + ".refusal-audit-spool"
 for folder in (spool, os.path.join(spool, "rejected")):
     if os.path.lexists(folder):
         validate_private_directory(folder)  # before opening, which already imports
 store = ControllerStore(sys.argv[1], clock=lambda: datetime.now(UTC))
 try:
+    print("store_id=" + store.store_id)
     print(store.drain_refusal_spool())
 finally:
     store.close()
 PY
 ```
 
-The spool is empty only when this prints `remaining=0`, `rejected=0` and
+It first prints the store id, a random name that is not secret. The spool is
+empty only when it then prints `remaining=0`, `rejected=0` and
 `other=0`. `other` counts every entry that is neither an event record nor the
 `rejected` folder, such as a temporary file left by a crash. Then run the
 section 4 report again (the drain adds audit rows), use that as the pre-change
 report, and take the backup.
+
+**Restoring room in a full spool** (**OPERATOR-RUN**). The spool holds about
+10,000 entries, and files in `rejected` count. At the limit every refusal that
+needs the spool returns `controller.busy`. The command above makes room by
+importing good records, but it never empties `rejected`. If files accumulate
+there, only archiving or removing them restores room:
+
+1. Stop writers, run the command above and note `rejected` and `other`.
+2. Review the files in `rejected`. Compare the `store_id` in each with the id that
+   the command printed. Move one that names another store back to that store. One that names this store can be tried again, as described under
+   "Reconciling those records after a restore".
+3. Copy the rest to a new private `<evidence-dir>/<run-id>/rejected-archive`,
+   outside the spool, and compare per-file SHA-256. Do not archive inside the
+   spool: files left there still count.
+4. Only then remove the files you archived from `rejected`. Keep the folder.
+5. Run the command again and add up `remaining + rejected + other`. The total
+   must be below 10,000 before writers restart; a lower `rejected` alone does not
+   show that there is room. If temporary files (`other`) hold the space, handle
+   them first as described under "Reconciling a temporary file".
+6. Find out why the files were bad before restarting writers.
+
+**Reviewing refusals from unverified callers** (**OPERATOR-RUN**). Callers
+without a verified transport share one audit record. Later ones are not written
+until an operator reviews it, so a waiting record is a signal to look, not a count:
+
+1. Save the script below as `review.py` outside the repository. Run it with the
+   reviewed code revision and only the store path. It prints the waiting record:
+   event id, principal, operation, refusal, time and digest. The principal is unproven.
+   All `None` means that no record is waiting. The record is read from `audit`,
+   where it cannot change. If the script raises `controller.busy`, a writer holds
+   the lock, the disk is full or the record cannot be read just now. If it raises
+   `PermissionError`, the spool or its `rejected` folder is not private or has
+   another owner. Resolve that first.
+2. Check the transport's own logs for who connected, how often and since when.
+   Block or fix the source first.
+3. Then run it again with that exact event id and digest and your own opaque operator
+   id. It prints `True` when the review was recorded and one new record is allowed, and
+   `False`, with no review recorded, when that record is not the one waiting now. After
+   `False`, start again at step 1. Never reuse an event id or digest from before a restore.
+
+```sh
+python -I review.py "<store-db>"
+python -I review.py "<store-db>" "<event-id>" "<digest>" "<operator-id>"
+```
+
+```python
+import os
+import sys
+from datetime import UTC, datetime
+from orama.graph.private_store import validate_private_directory
+from orama.orchestrator_controller.store import ControllerStore
+if not os.path.isfile(sys.argv[1]):
+    sys.exit("no store at this path; nothing was opened or created")
+spool = sys.argv[1] + ".refusal-audit-spool"
+for folder in (spool, os.path.join(spool, "rejected")):
+    if os.path.lexists(folder):
+        validate_private_directory(folder)  # before opening, which already imports
+store = ControllerStore(sys.argv[1], clock=lambda: datetime.now(UTC))
+try:
+    if len(sys.argv) == 2:
+        print(store.unverified_refusals())
+    else:
+        print(store.review_unverified_refusals(sys.argv[4], sys.argv[2], sys.argv[3]))
+finally:
+    store.close()
+```
+
+`suppressed` is always 0 here, because each process counts its own repeats. A new
+record soon after a review can mean that the source is still active. It can also
+be an older request: two processes that both saw no waiting record can each save
+one before the review, and the second can be audited, under the next number, only
+after it. Check the transport's own logs; the record alone does not prove a new
+request. Do not keep reviewing records away while the source is active. Do not run
+this on a populated schema-1 store.
 
 **When the spool cannot be emptied** (this code refuses to open the store,
 records are unreadable or rejected, or other entries remain), the sealed backup is **not complete
@@ -294,35 +372,120 @@ emptied, and state with the backup hash that the sealed backup does not contain
 those records.
 
 **Reconciling those records after a restore** (**OPERATOR-RUN**). A restored
-backup keeps the store id, so the copied records still belong to it, and the
-unique event id imports each one once (one already in the backup's audit table
-is ignored). First complete the restore checks below. Then, with writers
+backup keeps the store id, so the copied records still belong to it. Each saved
+record is imported once: a copy of one that the backup's `audit` table already
+holds is dropped. A shared record of unverified callers also holds a random
+`save_id`, so two saves are two records even when all their other fields are equal.
+First complete the restore checks below. Then, with writers
 stopped and the live spool name absent, copy (do not move) `spool-copy` to
 `<store-db>.refusal-audit-spool`, keep it private (directory 0700 and files
 0600 on POSIX, the operator-only DACL on Windows, both owned by the account
 that runs the controller), verify the hashes and run the command above. It
 checks the folder and its `rejected` subfolder before it opens the store. If
 either is not private or has another owner, it raises `PermissionError` and
-imports nothing; correct the folder and run it again. After a successful run,
-audit rows exceed the pre-change report by the number imported. Files under `rejected` are not read. To retry one that names this
+imports nothing; correct the folder and run it again. The import is done when
+it prints `remaining=0`. The `audit` count must then exceed the pre-change report
+by the number of copied `event-*.json` files that are neither now in `rejected`
+nor a copy of a record the backup already held. Count only files at the top of
+`spool-copy`, not under its `rejected`, and count copies of one save once. A file
+that this run set aside is in the live `rejected` under its name plus a suffix and
+was not there in `spool-copy`. The command adds no other audit rows.
+
+`remaining=0` does not cover the copied temporary files: they are counted in
+`other` and may hold complete records. After the `audit` check, handle every
+`.event-*.tmp` file as described under "Reconciling a temporary file". Do not
+accept the restore or restart writers until the command also prints `other=0`.
+
+To see whether the backup already held a file's record, read `audit` in a
+disposable private copy of the backup. It is a copy only if one row has the file's
+`actor`, `action`, `outcome`, `policy_version` and `occurred_at`, and also:
+
+- the file's `event_id`, with an empty `lineage` if the file has no `save_id`,
+  or else `{"save_id":"<save_id>"}`; or
+- the event id of a shared record with a later number, with `lineage`
+  `{"save_id":"<save_id>","spooled_as":"<event_id>"}`, or only the `spooled_as`
+  part if the file has no `save_id`.
+
+A shared record with the same event id that fails this is a different record. It
+is imported under the next unused number and adds a row.
+
+Files under `rejected` are not read. To retry one that names this
 store, move it up into the spool under its `event-*.json` name and run the
 command again; if it is set aside again, keep it as evidence only. A spool
 moved aside with a damaged or replaced store may also hold refusals made after
 the backup; they can be added from a copy the same way. Record that choice.
+Import before starting any writer (one that runs during the import can add a
+second waiting record), then run the review command above until it
+shows no waiting record. The shared record of unverified callers can come from a
+time after reviews that the backup does not hold. It waits for a review as soon as
+it is imported, however many reviews are missing, and one that was already reviewed
+can be shown again. So here too a new record straight after a review does not prove
+that the source is still active; check the transport's own logs. If a writer ran
+first, its own record may already use the same event id. The copied one is then
+audited under the next unused number and waits for its own review.
 Never place a spool beside a store its records do not name.
 
+**Before older code opens the store** (**OPERATOR-RUN**). Controller code from
+before `save_id` moves every record that has one to `rejected`, even a valid
+one, and does not show it as waiting. With writers stopped, first list
+`<store-dir>` (`ls -la "<store-dir>"` on POSIX, `Get-ChildItem -Force` on Windows)
+without opening the store:
+
+- If the listing succeeds and has no `<store-db>.refusal-audit-spool`, there is
+  nothing to empty and this check is met. This is the usual case for a populated
+  schema-1 store, which the current code refuses to open, so the command above
+  cannot report on it. A link with that name, even a broken one, counts as present.
+- If the name is present and the section 4 report shows versions 1 and 2, run the
+  command above with the current code until it prints `remaining=0`, `rejected=0`
+  and `other=0`.
+- In every other case (the listing fails, the spool lies beside a schema-1 store,
+  or the command does not reach those zeros), do not start the older controller on
+  this store. If there is a spool, make a hash-verified `spool-copy`.
+
+This also applies to the schema-1-compatible binary of Option DRAIN (section 5.3).
+
 **Reconciling a temporary file** (**OPERATOR-RUN**). A crash just before the
-final rename leaves `.event-<id>.tmp`, which may hold a complete record. The
-drain does not read it. With writers stopped, and only after a hash-verified
-`spool-copy` of it exists (never rename inside `spool-copy`), rename the file
-in the live spool to `event-<id>.json` (`<id>` unchanged, no overwrite) and run
-the command above. A complete record is imported once; a partial one moves to
-`rejected` and stays as evidence. This applies before a backup and to a spool
-put back after a restore.
+final rename leaves `.event-<random>.tmp`, which may hold a complete record. The
+drain does not read it. The random part is not the event id; that is inside the
+file. This applies before a backup and to a spool put back after a restore:
+
+1. Stop writers, make a hash-verified `spool-copy` of the file (never rename
+   inside `spool-copy`) and run the drain command above, so that no saved record
+   already uses the name.
+2. Save these lines as `eventid.py` outside the repository and the store folder:
+
+   ```python
+   import json
+   import re
+   import sys
+   with open(sys.argv[1], "rb") as file:
+       print(re.fullmatch("event-[0-9a-f]{32}", json.load(file)["event_id"]).group())
+   ```
+
+   Then print the event id saved in the file, in any shell:
+
+   ```sh
+   python -I eventid.py "<temporary-file>"
+   ```
+
+3. If it prints an event id, rename the file in the live spool to
+   `<event-id>.json`, without overwriting, and run the drain command again. The
+   record is imported once; one that `audit` already holds is dropped. If the
+   drain moves it to `rejected`, it was not imported; keep it as evidence.
+4. If it raises `json.decoder.JSONDecodeError`, `UnicodeDecodeError`,
+   `KeyError`, `TypeError`, `AttributeError` or `RecursionError`, the file was read but has no
+   usable event id. It is incomplete or foreign and cannot be imported. Archive
+   it and then remove it, as for `rejected` files under "Restoring room in a full
+   spool".
+5. Any other failure says nothing about the file. Touch no file: fix the cause
+   and run step 2 again. Examples are `python` not found, a `SyntaxError`
+   (`eventid.py` was not saved as shown), `FileNotFoundError` (wrong path) and
+   `PermissionError` (no access).
 
 For a backup restore, verify that the sealed backup is standalone (no WAL
 or SHM) and matches its recorded SHA-256. Quiesce all processes, preserve
-the current files as above and confirm all three live names are absent.
+the current files as above and confirm that all three live names and the live spool
+name are absent.
 Use an exclusive byte copy in the private store directory, with the backup
 and destination as arguments to this Python script:
 
@@ -344,24 +507,30 @@ partial copy using fresh no-clobber names before retrying.
 
 ### 5.1 Option REFUSE (supported today)
 
-- Meaning: leave the populated store exactly as it is and keep running the
-  refusal. The controller composed against it cannot open it.
+- Meaning: leave the schema and rows of the populated store as they are and keep
+  running the refusal. The controller composed against it cannot open it. This does
+  not keep the files byte for byte: a read-only SQLite open can create or update
+  the sidecars (section 4).
 - Preconditions: section 4 classification; for evidence form (b) below, a
   private destination (section 5.0).
 - Steps: record the section 4 output, the code revision and the content hashes
-  below in `<evidence-dir>`. Do not write to the store.
+  below in `<evidence-dir>`. Do not change the store's schema or rows.
 - Evidence to keep: section 4 output with UTC time, code SHA
   (`git rev-parse HEAD` of the deployed `oramasys` revision), and SHA-256
   values (`sha256sum`, or `Get-FileHash -Algorithm SHA256` on Windows) taken
   one of two ways. A hash of `<store-db>` alone is not enough: committed rows
   can be only in its WAL.
-  - (a) Writers stopped. With every writer stopped, run section 4, then hash
-    each of `<store-db>`, `<store-db>-wal` and `<store-db>-shm` that is
-    present and record any absent one as `absent`. Hash after the report,
+  - (a) Every connection closed. A connection that only reads can still
+    checkpoint the WAL into the main file when it closes, so stop every process
+    that has `<store-db>` open, readers as well as writers, and confirm it with
+    the host's own handle tooling. Run section 4, let it exit, then keep the
+    store closed to everything until the last hash is recorded. If you cannot
+    guarantee that, use (b). Hash each of `<store-db>`, `<store-db>-wal` and
+    `<store-db>-shm` that is present and record any absent one as `absent`. Hash after the report,
     because the `mode=ro` open can create sidecars (section 4). Main plus WAL
     identify the content; `-shm` is an index that any open can change.
-  - (b) A writer cannot be stopped. Take one online backup through a
-    read-only source. Do not use the section 5.2 step 2 `sqlite3 ".backup"`
+  - (b) A connection cannot be closed or kept closed. Take one online backup
+    through a read-only source. Do not use the section 5.2 step 2 `sqlite3 ".backup"`
     here: it opens the original read-write and can fold its WAL into the main
     file (section 5.5). The backup holds receipt bodies and lease tokens, so
     first prepare and verify a private destination as in section 5.0 and
@@ -369,18 +538,37 @@ partial copy using fresh no-clobber names before retrying.
     `python -I "<file>.py" "<store-db>" "<evidence-dir>/<run-id>/controller-refuse.db"`:
 
     ```python
-    import pathlib, sqlite3, sys
+    import pathlib, sqlite3, sys, time
+
+    DEADLINE_SECONDS = 30
+    SQLITE_DONE = 101  # a named constant only from Python 3.11
+
+    def give_up_when_late(status, remaining, total):
+        if status != SQLITE_DONE and time.monotonic() > deadline:
+            raise TimeoutError
 
     uri = pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
-    source = sqlite3.connect(uri, uri=True)
+    source = sqlite3.connect(uri, uri=True, timeout=1)
     open(sys.argv[2], "xb").close()  # fails rather than overwrite
-    target = sqlite3.connect(sys.argv[2])
-    source.backup(target)
-    target.close()
-    source.close()
+    target = sqlite3.connect(sys.argv[2], timeout=1)
+    deadline = time.monotonic() + DEADLINE_SECONDS
+    try:
+        source.backup(target, progress=give_up_when_late)
+    except TimeoutError:
+        sys.exit("backup not finished: the store stayed locked; keep the partial file and escalate")
+    finally:
+        target.close()
+        source.close()
+    print("backup finished")
     ```
 
-    If it fails, do not use any file it left; choose a new name. If the
+    The deadline limits the wait for a lock, not the copy itself: the copy is
+    one step, so a writer that keeps committing cannot restart it. The script
+    succeeded only if it exits 0 and prints `backup finished`. If it reports that
+    the store stayed locked, keep the partial file in the private directory,
+    never use it as evidence or for a restore, record the message and escalate.
+    After any other failure, keep and do not use whatever file it left, and
+    choose a new name before trying again. If the
     read-only open itself fails, as it can when the sidecars are not readable,
     this backup cannot work either: stop, record the error and escalate. Do not
     loosen the mode or the permissions. After a successful run, confirm the
@@ -433,8 +621,19 @@ partial copy using fresh no-clobber names before retrying.
      account before the backup is written. Verify privacy under section 5.0
      and use a fresh evidence directory with the backup and both sidecar
      names absent. Then take an SQLite online backup (not a file copy while WAL is active; claim
-     contract section 11):
-     `sqlite3 "<store-db>" ".backup '<evidence-dir>/<run-id>/controller-pre-quarantine.db'"`
+     contract section 11) in one of two ways:
+     - With the `sqlite3` command-line tool. It is a separate install that
+       Python does not include; check with `sqlite3 --version` first. The timeout
+       limits the wait for a lock to 5 seconds:
+       `sqlite3 "<store-db>" ".timeout 5000" ".backup '<evidence-dir>/<run-id>/controller-pre-quarantine.db'"`
+     - Without that tool, on Windows or POSIX: save the section 5.1 (b) script
+       in the private directory and run
+       `python -I "<file>.py" "<store-db>" "<evidence-dir>/<run-id>/controller-pre-quarantine.db"`.
+       It opens the original read-only, so an un-checkpointed WAL stays beside
+       the original; step 4 then hashes and moves it with the main file.
+
+     If either form fails or times out, stop before step 3. Keep the partial
+     file private and unused, and escalate.
   3. Verify the closed backup is standalone with no WAL or SHM and record
      its SHA-256 before opening it. Compare the section 4 report on a private
      disposable copy with the pre-change report. Keep the original backup
@@ -443,20 +642,20 @@ partial copy using fresh no-clobber names before retrying.
      hashes immediately before the move: `sha256sum` of `<store-db>` and of
      `<store-db>-wal` and `<store-db>-shm` if present, one hash per file that
      will be moved. Take them here, not before the backup: if the original
-     had an un-checkpointed WAL, the step 2 backup folds it into the main file
-     and removes the sidecars, so an earlier hash would not match a correct
+     had an un-checkpointed WAL, the step 2 command-line backup folds it into the
+     main file and removes the sidecars, so an earlier hash would not match a correct
      rollback (rehearsed, section 5.5).
      Apply section 5.0, then move the original aside **with its sidecar files**
      on the same filesystem:
      use `<store-dir>/quarantine-<run-id>.db` and corresponding names for
-     any WAL and SHM files. Keep owner-only
+     any WAL and SHM files, and for the spool folder. Keep owner-only
      permissions (directory 0700, file 0600 on POSIX).
   5. Start the composition named in the preconditions against `<store-db>`
      (now absent). The store creates itself empty at version 2. If no
      composition can run now, do not go on to step 6; use Rollback below. With
      no new store there is nothing to move to `rejected-*` (if a failed start
-     left any file at the three `<store-db>` names, move it there as Rollback
-     says), but the check that all three names are absent and the hash
+     left anything at the live names, the spool included, move it there as Rollback
+     says), but the check that all live names are absent and the hash
      comparison still apply.
   6. Verify read-only: section 4 script on the new file shows versions 1 and 2
      with matching pins and zero rows in the six legacy tables.
@@ -474,16 +673,19 @@ partial copy using fresh no-clobber names before retrying.
   process/handle tooling. Apply section 5.0, then move the new store's main file **and** any
   `<store-db>-wal` and `<store-db>-shm` sidecars together to matching
   `<store-dir>/rejected-<run-id>.db`, `rejected-<run-id>.db-wal` and
-  `rejected-<run-id>.db-shm` names (do not delete them). Remember that the
+  `rejected-<run-id>.db-shm` names (do not delete them). Move the new store's
+  `<store-db>.refusal-audit-spool`, if present, to
+  `rejected-<run-id>.db.refusal-audit-spool` as section 5.0 says. Remember that the
   step 6 check may have left sidecars on the new store even after a clean
   shutdown (section 4). List `<store-dir>` (`ls -la "<store-dir>"` on POSIX,
   `Get-ChildItem -Force` on Windows) and confirm that no `<store-db>`,
-  `<store-db>-wal` or `<store-db>-shm` exists. Do not go on until the listing
+  `<store-db>-wal`, `<store-db>-shm` or live spool folder exists. Do not go on until the listing
   shows none: a stray new-store WAL left beside the restored original is
   replayed into it on the first open, gives a mix of new-store and legacy
   pages that `PRAGMA integrity_check` still reports as ok, and is written into
   the main file permanently (rehearsed, section 5.5). Then move
-  `quarantine-<run-id>.db` and its sidecars back to the `<store-db>` names.
+  `quarantine-<run-id>.db`, its sidecars and its spool folder back to the
+  `<store-db>` names.
   **Before opening the restored store with anything**, compare `sha256sum`
   of each restored file with the step 4 rollback reference hash for that file
   (never with the backup hash). Only then run the section 4 script and
@@ -497,8 +699,9 @@ partial copy using fresh no-clobber names before retrying.
   is still stopped). Apply section 5.0. First move the damaged `<store-db>` **and** any
   `<store-db>-wal` and `<store-db>-shm` together, on the same filesystem, to
   matching `<store-dir>/damaged-<run-id>.db`, `damaged-<run-id>.db-wal` and
-  `damaged-<run-id>.db-shm` names (keep them, do not delete them). Then list
-  `<store-dir>` as above and confirm that none of the three `<store-db>` names
+  `damaged-<run-id>.db-shm` names (keep them, do not delete them), and the spool
+  folder to `damaged-<run-id>.db.refusal-audit-spool`. Then list
+  `<store-dir>` as above and confirm that none of the four live names
   exists; do not restore while any is left, because a stray sidecar is
   replayed into the restored file on the first open (rehearsed, section 5.5).
   Complete the exclusive restore under section 5.0 and compare the section 4
@@ -533,7 +736,8 @@ partial copy using fresh no-clobber names before retrying.
   claimed only after that procedure has run to completion and section 4 shows
   zero `active` leases. Because current code refuses to open a populated
   schema-1 store, the procedure must be run by a schema-1-compatible binary
-  reviewed for this purpose; none is shipped here, so without one drain stops
+  reviewed for this purpose, after the check "Before older code opens the store"
+  in section 5.0; none is shipped here, so without one drain stops
   at this step and the operator falls back to REFUSE or QUARANTINE. This also
   means the "expiry worker stopped" precaution above applies to every other
   process, not to the single reviewed recovery run. Do not edit rows
@@ -554,8 +758,9 @@ partial copy using fresh no-clobber names before retrying.
   `<store-db>` open). Apply section 5.0. First move the changed `<store-db>` **and** any
   `<store-db>-wal` and `<store-db>-shm` together to matching
   `<store-dir>/damaged-<run-id>.db`, `damaged-<run-id>.db-wal` and
-  `damaged-<run-id>.db-shm` names (keep them, do not delete them), then list
-  `<store-dir>` and confirm that none of the three `<store-db>` names exists
+  `damaged-<run-id>.db-shm` names (keep them, do not delete them), and the spool
+  folder to `damaged-<run-id>.db.refusal-audit-spool`. Then list
+  `<store-dir>` and confirm that none of the four live names exists
   (as in section 5.2). Restore under section 5.0 using the sealed pre-DRAIN
   backup and compare with the pre-DRAIN report. Before choosing the next
   disposition or resuming a writer, reconcile the effects of reconciliation
@@ -724,6 +929,19 @@ PowerShell 5.1) and as the heredoc (Git Bash), and the section 5.1 (b) script
 (Python 3.11.15 and 3.13.14, SQLite 3.53.1) left the main and WAL hashes of an
 un-checkpointed original unchanged while the backup held the WAL-only rows.
 The `sqlite3` CLI and POSIX were not tried.
+
+The deadline in the section 5.1 (b) script was added later and checked on
+2026-12-26 on throwaway stores (Windows 11, Python 3.11.15, SQLite 3.53.1).
+Against a store held under an exclusive lock, in WAL and in rollback mode, the
+earlier script was still waiting when it was killed after 50 seconds; this one
+exited 1 after about 30 seconds. It finished beside a writer that kept
+committing, kept the WAL-only row while leaving the original's main and WAL
+hashes unchanged, refused an existing destination, and opened the right file
+in a directory named with a space, `#` and `%20`. Section 5.2 steps 2 and 4
+and the rollback were also run with it on an original that had an un-checkpointed WAL: the sidecars moved with the main file,
+and every restored hash matched its step 4 reference before any open. The
+`.timeout` form of the CLI command was not run, because the CLI is not
+installed there.
 
 Still not rehearsed (Windows and elsewhere): a real host, a real store, a
 schema-1 writer still running during the move, antivirus or backup agents that

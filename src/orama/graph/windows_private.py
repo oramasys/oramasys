@@ -13,6 +13,20 @@ from pathlib import Path
 from typing import Any, Iterator
 
 
+def replace_write_through(src: Path, dst: Path, *, overwrite: bool = True) -> None:
+    """Rename like ``os.replace``, with the write-through flag.
+
+    With ``overwrite`` false an existing ``dst`` raises ``FileExistsError`` and stays.
+
+    Microsoft documents that the call then returns only after the file is moved on the disk,
+    but promises a flush only for moves made by copying. Treat it as best effort.
+    """
+    move = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+    move.restype, move.argtypes = wintypes.BOOL, [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+    if not move(str(src), str(dst), (0x1 if overwrite else 0) | 0x8):  # REPLACE_EXISTING | WRITE_THROUGH
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def acl_is_private(aces: list[tuple[int, int, str]], user: str) -> bool:
     """Reject unknown ACE forms and nonzero grants to unrelated principals.
 

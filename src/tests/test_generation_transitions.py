@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.symlink_support import symlink_or_skip
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "check_generation_transitions.py"
 RECEIPTS = Path("requirements/generations/transitions")
@@ -223,13 +224,63 @@ def test_a_duplicate_key_in_a_receipt_is_refused(tmp_path: Path) -> None:
     assert codes(run(root)[1]) == ["json.invalid"]
 
 
+def test_refusal_subjects_use_repository_paths_on_every_os(tmp_path: Path) -> None:
+    """Every fixed-path refusal names the slash form of its file, never the host's separator."""
+    subjects: list[tuple[str, str]] = []
+
+    def fresh(name: str) -> Path:
+        """Return an untouched copy of the requirements tree for one case."""
+        folder = tmp_path / name
+        folder.mkdir()
+        return make_root(folder)
+
+    def collect(root: Path) -> None:
+        """Record the single refusal the validator reports for ``root``."""
+        (problem,) = run(root)[1]["problems"]
+        subjects.append((problem["code"], problem["subject"]))
+
+    root = fresh("empty-registry")
+    (root / CONSUMERS).write_text('{"schema": 1, "consumers": []}\n')
+    rebind(root, receipt=False)
+    collect(root)
+
+    root = fresh("unreviewed-registry")
+    (root / CONSUMERS).write_text('{"schema": 1, "consumers": []}\n')
+    collect(root)
+
+    root = fresh("no-receipts")
+    for receipt in receipts(root):
+        receipt.unlink()
+    collect(root)
+
+    root = fresh("unrecorded-registry")
+    (root / CONSUMERS).write_bytes((root / CONSUMERS).read_bytes() + b"\n")
+    rebind(root, receipt=False)
+    collect(root)
+
+    for key, value in (("generation", "m1-gen1"), ("transition_receipt", "other.json")):
+        root = fresh(f"pointer-{key}")
+        pointer = json.loads((root / POINTER).read_text())
+        (root / POINTER).write_text(json.dumps({**pointer, key: value}) + "\n")
+        collect(root)
+
+    assert subjects == [
+        ("declaration.invalid", CONSUMERS.as_posix()),
+        ("registry.mismatch", CONSUMERS.as_posix()),
+        ("receipt.missing", RECEIPTS.as_posix()),
+        ("registry.mismatch", CONSUMERS.as_posix()),
+        ("pointer.mismatch", POINTER.as_posix()),
+        ("pointer.mismatch", POINTER.as_posix()),
+    ]
+
+
 def test_a_symlinked_receipt_is_refused(tmp_path: Path) -> None:
     """Receipt paths must resolve to retained regular files, not symlinks."""
     root = make_root(tmp_path)
     last = receipts(root)[-1]
     target = tmp_path / "real.json"
     shutil.move(last, target)
-    last.symlink_to(target)
+    symlink_or_skip(last, target)
     assert "receipt.invalid" in codes(run(root)[1])
 
 

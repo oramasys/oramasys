@@ -249,7 +249,7 @@ The monotonic stamp is in-process admission data, not a persisted or cross-proce
 | `lease.fenced` | 409 | lease fence differs from current task version |
 | `lease.expired` | 409 | controller clock passed the lease expiry |
 | `idempotency.key_reused` | 409 | same claim-scope key, different request digest |
-| `controller.busy` | 503 | write lock not obtained; no state changed |
+| `controller.busy` | 503 | write lock not obtained, disk full, or a refusal record could not be saved; no claim state changed |
 | `task.declaration_conflict` | 409 | `declare_task` content differs for an existing id |
 | `worker.owner_conflict` | 409 | another live expiry-worker owner |
 | `worker.fenced` | 409 | expiry worker's owner epoch is superseded |
@@ -258,15 +258,70 @@ IC-24 names 400/401/403/409. `404 task.unknown` and `503 controller.busy` are
 additions recorded here: both are determinate refusals that change no state.
 No path returns a generic success for an indeterminate outcome.
 
-Refusals at stages 2–5 are audited with the opaque principal (or `unknown`), the
+Refusals after a transport is verified are audited one by one with the opaque principal (or `unknown`), the
 operation and the code; proof material and lease tokens never enter the audit
 row (IC-25).
+
+Refusals before a transport is verified are different, because an unknown caller
+could repeat them at will and fill the audit table or the spool. This covers
+`transport.unverified` and every malformed body (stage 1). **Operator decision
+2026-12-24:** they get one audit record per store, not one per request. The caller
+still gets the same refusal code each time. The record uses an event id that is
+fixed until the next review. It is always saved to the spool first (below) and
+then imported, so the limit holds across processes, restarts and the spool, and
+repeats write nothing and wait for no writer. Processes that start at the same
+moment can each save one record. A saved file is never overwritten: the later process
+adds a random part to its file name, and the import gives each record its own number
+and review. If a new record cannot be saved (a full or unsafe spool), the
+caller gets `controller.busy`. A repeat whose record is already in `audit` saves
+nothing and gets its normal refusal, also with a full or unsafe spool.
+
+`ControllerStore.unverified_refusals` returns the waiting record, always from
+`audit`, where it can no longer change. Before it says that nothing waits, it imports every
+shared record still in the spool, or refuses `controller.busy`. It also returns how many repeats this store instance left out; that count is in memory only.
+`ControllerStore.review_unverified_refusals` takes the event id and the digest the
+operator looked at, records the review as its own audit row and allows one new record.
+It does nothing for any other record. The digest is a SHA-256 over the store id and
+every column of the audit row, `lineage` and `sequence` included. Both are compared inside the write transaction. A
+store restored from a backup can use an event id again, so the event id alone does not
+say which record the operator saw.
+
+The fixed event id has two halves: one names the store, the other is a number that
+goes up by one per record. A review has its own audit row, with the same number and the
+reviewed event id in its outcome (`reviewed:<event-id>`). A record waits until that
+review row exists, and a new refusal gets the next number only when no record waits.
+Both answers come from one read of `audit`, so a record that another process imports at
+that moment is not stepped over.
+There is no separate counter that a restored backup could turn back, so records from a
+newer spool wait as soon as any write imports them, in any order. A record whose number the store has already given to a different record
+is audited under the next unused number and waits as well. Its `lineage` then holds the
+event id it was saved with (`spooled_as`), so a second copy of it is ignored. If several wait, the newest is shown first. A record is shown again only when the backup lacks its review.
+
+Two saves can be equal in every field, the time included. So each save of this record
+puts a random `save_id` (32 lowercase hexadecimal digits) into the file's content. The
+file name does not identify a save, because a file can be renamed. The audit row keeps
+the value in `lineage`: `{"save_id":"<save-id>"}`, or for a record under a later number
+`{"save_id":"<save-id>","spooled_as":"<event-id>"}`. A file is a copy of an audited
+record only if the fields, the `save_id` and the saved event id are all the same. Files
+and rows without `save_id`, from earlier code on this branch, are compared by their
+fields as before; their `lineage` is empty or holds only `spooled_as`. A file with a
+`save_id` and a row without one, or the reverse, are never the same save, so both are
+kept. A `save_id` in another form makes the file bad. Earlier code treats a file with a
+`save_id` as bad and moves it to `rejected`, so all processes that share a store must
+run the same code.
+
+The one record names the first refusal only, and its principal is a claim nobody
+verified. A malformed body can use the allowance before a `transport.unverified`
+does. Who sent the repeats must come from the transport's own logs. Callers with a
+verified transport are not limited here: each of their later refusals is audited.
 
 A refusal that cannot get the write lock is kept as one file in a private spool,
 the directory `<store-db>.refusal-audit-spool`. An operation name that is not an
 identifier of at most 64 characters is audited as `unknown`. Only a record the
 drain will accept is spooled; otherwise (for example a clock before 1970) the
-caller gets `controller.busy`. The files are chosen before the write transaction
+caller gets `controller.busy`. A commit that reports an error may still be durable, so
+the file keeps the event id and time of the failed write and is not audited twice. The
+files are chosen before the write transaction
 begins, so no directory is listed under the write lock. Each write transaction
 reads at most 32 spooled files and moves their records into `audit`. The writer
 saves at most 4 KiB per file; the reader accepts up to 64 KiB, because earlier code
@@ -279,10 +334,21 @@ importable record is left and reports how many remain, how many are in
 `rejected` and how many other entries (such as temporary files) the spool holds;
 opening the store alone does not empty a large spool.
 
-Known limits: the spool's total size on disk, including `rejected` and temporary
-files left by a crash, is not capped, and the listing made before the write lock
-still grows with files that cannot be imported (unreadable, unmovable, temporary
-or unrelated). It delays the calls of that store instance, not writers in other
+The spool holds about 10,000 entries, including temporary files left by a
+crash and the files in `rejected`. The limit is approximate: writers that check at
+the same moment can each go over it by one record. A `rejected` folder that is linked
+or not private is not counted; the refusal returns `controller.busy` instead. At that limit a refusal that needs the spool returns
+`controller.busy`; no audit record is deleted to make room. **Operator decision
+2026-12-24:** both the limit and this answer are confirmed.
+
+Draining never empties `rejected`. If bad files accumulate there, room returns only
+when the operator has reviewed them and moved them to an archive outside the spool,
+or removed them. The disposition packet gives the steps ("Restoring room in a full
+spool").
+
+Known limits: files that cannot be imported (unreadable, unmovable, temporary or
+unrelated) count towards the limit and lengthen the listing made before the write
+lock. It delays the calls of that store instance, not writers in other
 processes. The host owner must watch the spool.
 
 ## 8. Outbox and egress
@@ -334,7 +400,7 @@ Tests live under `src/tests/orchestrator_controller/`.
 | IC-22 | Partial (GAP): paths, drive letters, IP literals, host-and-port pairs, the loopback name and local-domain suffixes are refused at intake and by the egress scan, and published controller and C3d documents are scanned. A bare hostname without a local suffix is not detected, so it can reach receipts and events as a `task_id`; an input contract or another control must close this. | `test_outbox.py::test_ic22_*` |
 | IC-23 | Covered with Core: payload and allowlist digests on outbox rows; the Core header carries a digest over every panel, `redaction.allowlist_digest` and frozen values. | `test_outbox.py`; Core `test_agent_envelope.py::test_tamper_*` |
 | IC-24 | Covered: vocabulary in §7; no generic success. | `test_ports.py`, `test_store.py` |
-| IC-25 | Covered: denials audited without proof material. Under write contention the refusal keeps its code and its audit record is spooled privately and written by a later write transaction (at most 32 spooled files each, chosen before the write lock, also after reopen; `drain_refusal_spool` empties a backlog and reports what is left, including temporary files); bad or foreign files are set aside in `rejected`; if it cannot be spooled in a form the drain accepts the caller gets `controller.busy`. Neither the spool's size on disk nor the listing before the lock is capped. | `test_ports.py::test_ic25_*` |
+| IC-25 | Covered: denials audited without proof material; callers without a verified transport share one record until an operator reviews it (operator decision 2026-12-24). Under write contention the refusal keeps its code and its audit record is spooled privately and written by a later write transaction (at most 32 spooled files each, chosen before the write lock, also after reopen; `drain_refusal_spool` empties a backlog and reports what is left, including temporary files); bad or foreign files are set aside in `rejected`; if it cannot be spooled in a form the drain accepts the caller gets `controller.busy`. The spool holds about 10,000 entries; at the limit the caller also gets `controller.busy`. | `test_ports.py::test_ic25_*` |
 | IC-26 | Covered: import scan allows stdlib, this package and `orama.graph.private_store` only; no PT, Phylax, Telos or Core imports (the header validator is injected). Doc 68 wording accepted by the contract owner on 2026-12-22 (orama-system#546). | `test_conformance.py::test_ic26_*`, `test_ic29.py::test_controller_package_does_not_import_core` |
 | IC-27 | Covered: the sanctioned application adapter composes through ControllerService and renders read-only views; no other module touches the store; the adapter imports no store/SQLite/outbox/expiry and issues no writes. | `test_conformance.py::test_ic27_*` |
 | IC-28 | Covered: task and principal projections reject before capability lookup; after transport verification, a round projection requires a resolver, exactly one canonical record and an exact id match before capability or state lookup. | `test_ports.py::test_ic28_*`, `test_conformance.py::test_ic27_*` |

@@ -1,0 +1,85 @@
+name: trusted drift gate
+
+# Runs from the default branch, so a pull request cannot edit the copy that judges it. It needs
+# an Actions event policy that allows pull_request_target for this file, and the environment
+# trusted-gate-change with a required reviewer. See docs/plans/2026-12-26-trusted-drift-gate.md.
+#
+# NEVER check out, install, import or run anything from the pull request here. It is read as git
+# objects only. Do not add secrets, caches or write permissions.
+on:
+  pull_request_target:
+    branches: [main]
+    # Not "edited": each edit of the description would cancel a pending approval. A pull request
+    # retargeted to main has no result, which blocks it; close and reopen it to start the gate.
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trusted-drift-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  classify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      gate_changed: ${{ steps.classify.outputs.gate_changed }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: classify
+        name: Compare the pull request with main's deciding code
+        env:
+          CONSUMER: 02e4f6d7b0b24a50fa3f50f11977cbccf2915bcb
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -eu
+          git fetch --quiet --no-tags --no-recurse-submodules origin "+refs/pull/$NUMBER/head:refs/trusted-gate/head"
+          if [ "$(git rev-parse refs/trusted-gate/head)" != "$HEAD_SHA" ]; then
+            echo '::error::The pull request moved; the run for its newer head decides.'
+            exit 1
+          fi
+          python -I scripts/trusted_drift_gate.py classify --base "$GITHUB_SHA" --head "$HEAD_SHA" --consumer "$CONSUMER"
+
+  # Waits for the operator. It does nothing itself; the last job checks that somebody approved.
+  operator-approval:
+    needs: classify
+    if: needs.classify.outputs.gate_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: trusted-gate-change
+    permissions: {}
+    steps:
+      - run: echo 'Approval recorded for this run only.'
+
+  # The required check. A skipped job counts as success, so this one always runs and decides.
+  trusted-drift-gate:
+    needs: [classify, operator-approval]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require unchanged deciding code or a recorded approval
+        env:
+          APPROVAL_RESULT: ${{ needs.operator-approval.result }}
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          GATE_CHANGED: ${{ needs.classify.outputs.gate_changed }}
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -eu
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/approvals" > "$RUNNER_TEMP/approvals.json"
+          python -I scripts/trusted_drift_gate.py decide --approvals "$RUNNER_TEMP/approvals.json" --environment trusted-gate-change

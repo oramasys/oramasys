@@ -31,7 +31,7 @@ import time
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -467,7 +467,16 @@ class RevocationFeedAdapter:
             # Malformed input: let the producer verifier raise its own refusal.
             return self._verify(raw, events, at), None
         before = self._trust(key_ids)
-        state = self._verify(raw, events, at)
+        try:
+            state = self._verify(raw, events, at)
+        except PublicationRefused as error:
+            # "stale" follows a good state signature. With every signing key present and
+            # unchanged, mark this refusal so a lookup may try a replacement of these bytes.
+            if error.code == "publication.stale" and before is not None:
+                with suppress(RevocationUnavailable):
+                    if self._trust(key_ids) == before:
+                        error.stale_bytes = (raw, feed)
+            raise
         after = self._trust(key_ids)
         if before is None or before != after:
             raise RevocationUnavailable("unstable or untrusted key trust during verification")
@@ -542,6 +551,15 @@ class RevocationFeedAdapter:
             except RevocationUnavailable:
                 self._snapshot_memo = None
                 raise
+
+    def _replaced(self, db: sqlite3.Connection, stale: tuple[bytes, bytes]) -> bool:
+        """Return True only if the cached row now holds byte strings other than ``stale``.
+
+        A missing or non-byte row is not a replacement, so the earlier refusal stands.
+        """
+        row = db.execute("SELECT raw_state, feed FROM verified_snapshot WHERE issuer_id=?",
+                         (self._issuer,)).fetchone()
+        return row is not None and all(isinstance(value, bytes) for value in row) and row != stale
 
     def _final_time(
         self, db: sqlite3.Connection, started: datetime, state: VerifiedState,
@@ -639,7 +657,7 @@ class RevocationFeedAdapter:
             try:
                 return self._revoked(grant_id, issuer_id)
             except _SnapshotChanged:
-                # A refresh landed after the prewarm. Replay its snapshot unlocked, once.
+                # A refresh landed after the prewarm read. Replay its snapshot unlocked, once.
                 return self._revoked(grant_id, issuer_id)
         finally:
             self._lookup_wait.left = outer
@@ -667,6 +685,9 @@ class RevocationFeedAdapter:
                            "ON CONFLICT(singleton) DO UPDATE SET at=excluded.at", (stamp,))
                 try:
                     if deferred is not None:
+                        stale = getattr(deferred, "stale_bytes", None)
+                        if stale is not None and self._replaced(db, stale):
+                            raise _SnapshotChanged("stale snapshot was replaced") from deferred
                         raise deferred
                     cached = self._cached(db, now=now)
                     if cached is None or not self._ready:

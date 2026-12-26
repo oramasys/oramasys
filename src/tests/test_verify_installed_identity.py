@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.symlink_support import symlink_or_skip
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -126,7 +127,7 @@ def test_import_and_execution_isolation(helper, installed, tmp_path, mutation):
         file.unlink()
         target = tmp_path / "source.py"
         target.write_text("")
-        file.symlink_to(target)
+        symlink_or_skip(file, target)
     elif mutation == "package-path":
         module.__path__.append(str(tmp_path / "checkout"))
     elif mutation == "isolated":

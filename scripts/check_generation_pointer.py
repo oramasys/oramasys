@@ -66,7 +66,7 @@ def load_json(root: Path, relative: Path | str, code: str = "file.unreadable") -
     """Read strict JSON under ``root``: no duplicate keys, no NaN, no symlink, object root."""
     path = root / relative
     if path.is_symlink() or not path.is_file():
-        raise Refusal(code, str(relative), "missing or not a regular file")
+        raise Refusal(code, Path(relative).as_posix(), "missing or not a regular file")
     try:
         value = json.loads(
             path.read_text(encoding="utf-8"),
@@ -74,9 +74,9 @@ def load_json(root: Path, relative: Path | str, code: str = "file.unreadable") -
             parse_constant=_reject_constant,
         )
     except (OSError, ValueError) as error:
-        raise Refusal("json.invalid", str(relative), str(error)) from error
+        raise Refusal("json.invalid", Path(relative).as_posix(), str(error)) from error
     if not isinstance(value, dict):
-        raise Refusal("json.invalid", str(relative), "root must be an object")
+        raise Refusal("json.invalid", Path(relative).as_posix(), "root must be an object")
     return value
 
 
@@ -156,12 +156,12 @@ def verify_generation(root: Path, generation: str, reviewed_sha: str) -> dict[st
         relative = safe_relative(entry.get("path"), generation)
         target = folder / relative
         if target.is_symlink() or not target.is_file():
-            raise Refusal("generation.integrity", generation, f"{relative} is missing")
+            raise Refusal("generation.integrity", generation, f"{relative.as_posix()} is missing")
         data = target.read_bytes()
         if hashlib.sha256(data).hexdigest() != entry.get("sha256") or len(
             data
         ) != entry.get("bytes"):
-            raise Refusal("generation.integrity", generation, f"{relative} differs")
+            raise Refusal("generation.integrity", generation, f"{relative.as_posix()} differs")
     present = {
         p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()
     }
@@ -184,7 +184,7 @@ def load_reviewed_index(root: Path) -> dict[str, Any]:
         or not isinstance(registry, str)
         or not SHA256_PATTERN.match(registry)
     ):
-        raise Refusal("generation.index_invalid", str(REVIEWED), "wrong shape")
+        raise Refusal("generation.index_invalid", REVIEWED.as_posix(), "wrong shape")
     for key, digest in entries.items():
         if (
             not ID_PATTERN.match(key)
@@ -192,7 +192,7 @@ def load_reviewed_index(root: Path) -> dict[str, Any]:
             or not SHA256_PATTERN.match(digest)
         ):
             raise Refusal(
-                "generation.index_invalid", str(REVIEWED), f"bad entry {key!r}"
+                "generation.index_invalid", REVIEWED.as_posix(), f"bad entry {key!r}"
             )
     return {"generations": dict(entries), "consumers_registry_sha256": registry}
 
@@ -206,7 +206,7 @@ def registry_digest(root: Path) -> str:
     """Raw sha256 of the consumer registry file; the registry is a reviewed input, not just data."""
     path = root / CONSUMERS
     if path.is_symlink() or not path.is_file():
-        raise Refusal("declaration.missing", str(CONSUMERS), "missing or not a regular file")
+        raise Refusal("declaration.missing", CONSUMERS.as_posix(), "missing or not a regular file")
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
@@ -217,27 +217,27 @@ def resolve_pointer(root: Path, reviewed: dict[str, str]) -> dict[str, Any]:
     except Refusal as error:
         raise Refusal(
             "pointer.invalid" if error.code == "json.invalid" else error.code,
-            str(POINTER),
+            POINTER.as_posix(),
             error.detail,
         ) from error
     if set(pointer) != POINTER_KEYS or pointer["schema"] != 1:
-        raise Refusal("pointer.invalid", str(POINTER), "wrong shape or schema")
+        raise Refusal("pointer.invalid", POINTER.as_posix(), "wrong shape or schema")
     generation = pointer["generation"]
     if not isinstance(generation, str) or not ID_PATTERN.match(generation):
-        raise Refusal("pointer.invalid", str(POINTER), "generation id is invalid")
+        raise Refusal("pointer.invalid", POINTER.as_posix(), "generation id is invalid")
     if generation not in reviewed:
         raise Refusal(
             "generation.unknown", generation, "pointer names an unreviewed generation"
         )
     if pointer["record_sha256"] != reviewed[generation]:
         raise Refusal(
-            "pointer.invalid", str(POINTER), "record digest differs from the review"
+            "pointer.invalid", POINTER.as_posix(), "record digest differs from the review"
         )
     receipt = safe_relative(pointer["transition_receipt"], "transition_receipt")
     if receipt.parent != RECEIPTS or receipt.suffix != ".json":
         raise Refusal(
             "pointer.invalid",
-            str(POINTER),
+            POINTER.as_posix(),
             "receipt must sit in the transitions folder",
         )
     try:
@@ -247,12 +247,12 @@ def resolve_pointer(root: Path, reviewed: dict[str, str]) -> dict[str, Any]:
             "pointer.receipt_missing"
             if error.code == "pointer.receipt_missing"
             else "pointer.invalid",
-            str(receipt),
+            receipt.as_posix(),
             error.detail,
         ) from error
     if body.get("generation") != generation:
         raise Refusal(
-            "pointer.invalid", str(receipt), "receipt names another generation"
+            "pointer.invalid", receipt.as_posix(), "receipt names another generation"
         )
     return pointer
 
@@ -283,12 +283,12 @@ def run_check(
     if kind == "file-sha256":
         target = root / file
         if target.is_symlink() or not target.is_file():
-            raise Refusal("file.unreadable", f"{subject}:{file}", "missing")
+            raise Refusal("file.unreadable", f"{subject}:{file.as_posix()}", "missing")
         want = dotted(record, str(check.get("expect")), subject)
         if hashlib.sha256(target.read_bytes()).hexdigest() != want:
             raise Refusal(
                 "identity.mismatch",
-                f"{subject}:{file}",
+                f"{subject}:{file.as_posix()}",
                 "file digest differs from the generation",
             )
         return
@@ -296,12 +296,12 @@ def run_check(
         value = dotted(load_json(root, file), str(check.get("path")), subject)
         if value != dotted(record, str(check.get("expect")), subject):
             raise Refusal(
-                "identity.mismatch", f"{subject}:{file}", f"{check['path']} differs"
+                "identity.mismatch", f"{subject}:{file.as_posix()}", f"{check['path']} differs"
             )
         return
     target = root / file
     if target.is_symlink() or not target.is_file():
-        raise Refusal("file.unreadable", f"{subject}:{file}", "missing")
+        raise Refusal("file.unreadable", f"{subject}:{file.as_posix()}", "missing")
     try:
         pattern = re.compile(str(check.get("pattern")), re.MULTILINE)
     except re.error as error:
@@ -331,13 +331,13 @@ def run_check(
     ]
     if len(found) != count:
         raise Refusal(
-            "pin.count", f"{subject}:{file}", f"{len(found)} matches, expected {count}"
+            "pin.count", f"{subject}:{file.as_posix()}", f"{len(found)} matches, expected {count}"
         )
     drifted = sorted({sha for sha in found if sha != expected})
     if drifted:
         raise Refusal(
             "pin.drift",
-            f"{subject}:{file}",
+            f"{subject}:{file.as_posix()}",
             "a pinned value differs from the generation",
         )
 
@@ -387,13 +387,13 @@ def check_repository(root: Path) -> dict[str, Any]:
         note(error)
         return _finish(report, problems)
     if not reviewed_registry:
-        note(Refusal("declaration.digest_mismatch", str(CONSUMERS), "no reviewed registry digest"))
+        note(Refusal("declaration.digest_mismatch", CONSUMERS.as_posix(), "no reviewed registry digest"))
         return _finish(report, problems)
     if actual_registry != reviewed_registry:
         note(
             Refusal(
                 "declaration.digest_mismatch",
-                str(CONSUMERS),
+                CONSUMERS.as_posix(),
                 "the consumer registry differs from its reviewed digest",
             )
         )
@@ -417,10 +417,10 @@ def check_repository(root: Path) -> dict[str, Any]:
         or set(declarations) != {"schema", "consumers"}
         or not isinstance(entries, list)
     ):
-        note(Refusal("declaration.invalid", str(CONSUMERS), "wrong shape or schema"))
+        note(Refusal("declaration.invalid", CONSUMERS.as_posix(), "wrong shape or schema"))
         return _finish(report, problems)
     if not entries:
-        note(Refusal("declaration.invalid", str(CONSUMERS), "the registry declares no consumers"))
+        note(Refusal("declaration.invalid", CONSUMERS.as_posix(), "the registry declares no consumers"))
         return _finish(report, problems)
     seen: set[str] = set()
     pointer_cache: list[dict[str, Any] | Refusal] = []

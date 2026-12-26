@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import time
 
 import pytest
@@ -80,7 +81,8 @@ def test_fleet_binding_ceremony(tmp_path, monkeypatch):
     assert loaded.subject == "a" * 64
     assert loaded.cp_token_fp == fingerprint_secret("test-control-plane-token-32b")
     assert loaded.verify_mode_default == "attest"
-    assert path.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":  # chmod cannot restrict access there; the file inherits its folder ACL
+        assert path.stat().st_mode & 0o777 == 0o600
     store.clear()
     assert store.load() is None
     assert binding.nonce_id == "ceremony-1"

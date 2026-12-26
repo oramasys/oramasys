@@ -115,7 +115,7 @@ def declared_generations(root: Path) -> set[str]:
     declarations = load_json(root, CONSUMERS, "declaration.missing")
     entries = declarations.get("consumers")
     if not isinstance(entries, list) or not entries:
-        raise Refusal("declaration.invalid", str(CONSUMERS), "the registry declares no consumers")
+        raise Refusal("declaration.invalid", CONSUMERS.as_posix(), "the registry declares no consumers")
     found: set[str] = set()
     for entry in entries:
         value = entry.get("generation") if isinstance(entry, dict) else None
@@ -133,13 +133,13 @@ def replay(root: Path) -> dict[str, Any]:
     if actual_registry != index["consumers_registry_sha256"]:
         raise Refusal(
             "registry.mismatch",
-            str(CONSUMERS),
+            CONSUMERS.as_posix(),
             "the consumer registry differs from the reviewed index digest",
         )
     declared = declared_generations(root)
     names = sorted(p.name for p in folder.glob("*.json")) if folder.is_dir() else []
     if not names:
-        raise Refusal("receipt.missing", str(RECEIPTS), "there are no transition receipts")
+        raise Refusal("receipt.missing", RECEIPTS.as_posix(), "there are no transition receipts")
     active: str | None = None
     ever_active: set[str] = set()
     retired: set[str] = set()
@@ -212,7 +212,7 @@ def replay(root: Path) -> dict[str, Any]:
     if tracked != actual_registry:
         raise Refusal(
             "registry.mismatch",
-            str(CONSUMERS),
+            CONSUMERS.as_posix(),
             "the registry digest recorded by the receipts differs from the registry file",
         )
     return {
@@ -241,13 +241,13 @@ def check_repository(root: Path) -> dict[str, Any]:
         if pointer.get("generation") != state["active"]:
             raise Refusal(
                 "pointer.mismatch",
-                str(POINTER),
+                POINTER.as_posix(),
                 "pointer differs from the replayed active generation",
             )
         if pointer.get("transition_receipt") != state["last_move"]:
             raise Refusal(
                 "pointer.mismatch",
-                str(POINTER),
+                POINTER.as_posix(),
                 "pointer names a receipt that is not the last move",
             )
     except Refusal as error:

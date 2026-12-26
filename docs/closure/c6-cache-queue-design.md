@@ -40,6 +40,10 @@ Adapter instances in one process that open the same cache file share one queue.
 - No lookup verifies a snapshot while holding the write lock. If the snapshot
   changed after preparation, the lookup prepares once more, unlocked. If it
   changes again, the lookup is refused as unavailable and can be retried.
+  The same single retry applies when a snapshot's state signature verified but it
+  was outside its freshness window (normally: expired), its signing keys were all
+  present and unchanged, and its bytes have since been replaced. Every other
+  preparation failure refuses the lookup.
 - `COMMIT` waits for readers only as long as `BEGIN` left of the same limit, and
   its own duration, including the disk write, is charged to the lookup. With
   nothing left it tries once. On failure the transaction rolls back and the turn
