@@ -171,13 +171,20 @@ def test_stale_expected_version_is_409_and_state_unchanged(store) -> None:
     assert table_snapshot(store, *ALL_TABLES) == before
 
 
+@pytest.mark.parametrize("operation", ["claim", "renew", "complete", "release", "fail"])
 @pytest.mark.parametrize(
     "overrides", [{"source_ref": "refs/heads/other"}, {"expected_base_sha": "1" * 40}]
 )
-def test_source_line_mismatch_is_refused(store, overrides) -> None:
-    """IC-19: a stale source line cannot claim."""
+def test_source_line_mismatch_is_refused(store, operation, overrides) -> None:
+    """IC-19/section 10: a stale source line is refused before any lease operation mutates."""
+    if operation == "claim":
+        req = request(**overrides)
+    else:
+        receipt = _claim(store)
+        req = lease_request(operation, receipt, **overrides)
     before = table_snapshot(store, *ALL_TABLES)
-    assert _refusal(store, request(**overrides)).code == "task.source_mismatch"
+    refusal = _refusal(store, req)
+    assert (refusal.code, refusal.status) == ("task.source_mismatch", 400)
     assert table_snapshot(store, *ALL_TABLES) == before
 
 

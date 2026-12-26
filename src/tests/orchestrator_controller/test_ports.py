@@ -2,20 +2,30 @@
 from __future__ import annotations
 
 import json
-from datetime import timedelta
+import os
+import shutil
+import sqlite3
+import stat
+import subprocess
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from orama.graph.private_store import prepare_private_directory, validate_private_directory
+from orama.orchestrator_controller import store as store_module
 from orama.orchestrator_controller.ports import (
     CapabilityDecision,
     CapabilityQuery,
     DenyAllCapabilityVerifier,
     DenyAllTransportVerifier,
+    RoundRecord,
+    RoundResolver,
 )
 from orama.orchestrator_controller.refusals import ClaimRefused
 from orama.orchestrator_controller.service import ControllerService
-from orama.orchestrator_controller.store import ControllerStore
+from orama.orchestrator_controller.store import POLICY_VERSION, ControllerStore
 
 from .doubles import ATTESTED, AUDIENCE, FixedDecisionVerifier, Grant, GrantTableVerifier, TransportDouble
 from .support import ALL_TABLES, START, FakeClock, declare, open_store, raw, table_snapshot
@@ -200,10 +210,246 @@ def test_ic4_capability_precedes_task_lookup(store, clock, grants, monkeypatch) 
     assert refusal.code == "capability.invalid" and calls == []
 
 
-def test_ic28_projection_mismatch_precedes_capability(store, clock, grants) -> None:
-    """IC-28: a mismatched projection is rejected before the capability port is asked."""
-    refusal = _refused(_service(store, clock, grants), raw(actor_principal_id="agent-b"))
-    assert refusal.code == "envelope.projection_mismatch" and grants.calls == []
+@pytest.mark.parametrize(
+    ("projection", "value"),
+    [("correlation_task_id", "task-9"), ("actor_principal_id", "agent-b")],
+)
+def test_ic28_projection_mismatch_precedes_capability(
+    store, clock, grants, projection, value
+) -> None:
+    """IC-28: any projection mismatch is rejected before the capability port is asked."""
+    before = table_snapshot(store, *ALL_TABLES)
+    before_audit_rows = len(before["audit"])
+    body = raw()
+    body[projection] = value
+    refusal = _refused(_service(store, clock, grants), body)
+    assert refusal.code == "envelope.projection_mismatch"
+    assert grants.calls == []
+    after = table_snapshot(store, *ALL_TABLES)
+    # The refusal audit row is intentional (IC-25); claim state itself must not move.
+    assert all(after[name] == before[name] for name in ALL_TABLES if name != "audit")
+    assert len(after["audit"]) == before_audit_rows + 1
+    assert after["audit"][-1][4] == "refused:envelope.projection_mismatch"
+
+
+# --- IC-28 round projection ------------------------------------------------------------------
+
+
+class RoundResolverDouble:
+    """A RoundResolver double returning a fixed sequence, with a call log."""
+
+    def __init__(self, records: object) -> None:
+        """Store the canonical records the resolver will return."""
+        self.records = records
+        self.calls: list[str] = []
+
+    def resolve(self, round_ref: str) -> object:
+        """Record the projection and return the configured canonical records."""
+        self.calls.append(round_ref)
+        return self.records
+
+
+class FailingRoundResolver:
+    """A RoundResolver double that fails closed."""
+
+    def resolve(self, round_ref: str) -> list[RoundRecord]:
+        """Refuse resolution with an internal error."""
+        raise RuntimeError("round resolver unavailable")
+
+
+def _round_service(store, clock, grants, resolver: RoundResolver) -> ControllerService:
+    """Compose a service with a RoundResolver injected."""
+    return ControllerService(
+        store, audience=AUDIENCE, clock=clock,
+        capability_verifier=grants, transport_verifier=TransportDouble(),
+        round_resolver=resolver,
+    )
+
+
+def test_ic28_round_projection_requires_a_resolver(store, clock, grants) -> None:
+    """IC-28: a round projection without a resolver refuses 400 before capability or lookup."""
+    before = table_snapshot(store, "tasks", "leases", "idempotency")
+    refusal = _refused(_service(store, clock, grants), raw(correlation_round_ref="round-1"))
+    assert (refusal.code, refusal.status) == ("round.resolver_absent", 400)
+    assert grants.calls == []
+    assert table_snapshot(store, "tasks", "leases", "idempotency") == before
+
+
+@pytest.mark.parametrize("records", [[], [RoundRecord("round-1"), RoundRecord("round-1")]])
+def test_ic28_round_projection_requires_exactly_one_canonical_record(
+    store, clock, grants, records,
+) -> None:
+    """IC-28: zero or many canonical round records refuse ``round.not_unique``."""
+    before = table_snapshot(store, "tasks", "leases", "idempotency")
+    resolver = RoundResolverDouble(records)
+    refusal = _refused(_round_service(store, clock, grants, resolver), raw(correlation_round_ref="round-1"))
+    assert (refusal.code, refusal.status) == ("round.not_unique", 400)
+    assert grants.calls == []
+    assert table_snapshot(store, "tasks", "leases", "idempotency") == before
+
+
+def test_ic28_round_projection_must_equal_canonical_id(store, clock, grants) -> None:
+    """IC-28: one canonical record whose id differs from the projection is a 400 mismatch."""
+    before = table_snapshot(store, "tasks", "leases", "idempotency")
+    resolver = RoundResolverDouble([RoundRecord("round-other")])
+    refusal = _refused(_round_service(store, clock, grants, resolver), raw(correlation_round_ref="round-1"))
+    assert (refusal.code, refusal.status) == ("envelope.projection_mismatch", 400)
+    assert grants.calls == []
+    assert table_snapshot(store, "tasks", "leases", "idempotency") == before
+
+
+def test_ic28_round_resolution_failure_fails_closed(store, clock, grants) -> None:
+    """IC-28: a resolver failure is a 400 refusal with no capability or store effect."""
+    before = table_snapshot(store, "tasks", "leases", "idempotency")
+    refusal = _refused(_round_service(store, clock, grants, FailingRoundResolver()),
+                      raw(correlation_round_ref="round-1"))
+    assert (refusal.code, refusal.status) == ("round.resolution_failed", 400)
+    assert grants.calls == []
+    assert table_snapshot(store, "tasks", "leases", "idempotency") == before
+
+
+class RaisingRoundResolver:
+    """A RoundResolver double that raises a configured exception from ``resolve``."""
+
+    def __init__(self, error: BaseException) -> None:
+        """Keep the exception to raise."""
+        self.error = error
+
+    def resolve(self, round_ref: str) -> object:
+        """Raise the configured exception."""
+        raise self.error
+
+
+class _LazyFailure:
+    """A resolver result that fails while it is iterated."""
+
+    def __iter__(self):
+        """Yield one record, then fail with a foreign refusal."""
+        yield RoundRecord("round-1")
+        raise ClaimRefused("task.already_claimed")
+
+
+class _FailingAttribute:
+    """A resolver result whose ``round_id`` raises on access."""
+
+    @property
+    def round_id(self) -> str:
+        """Fail like a broken adapter object."""
+        raise RuntimeError("broken record")
+
+
+class _NoRoundId:
+    """A resolver record that has no ``round_id`` at all."""
+
+
+class _MissingAttribute:
+    """A resolver record whose ``round_id`` property raises ``AttributeError``."""
+
+    @property
+    def round_id(self) -> str:
+        """Fail like an adapter object with a bug inside."""
+        raise AttributeError("broken record")
+
+
+class _NoIter:
+    """A resolver result that is neither a record nor iterable."""
+
+
+class _Endless:
+    """An unbounded resolver result that counts how many records were read."""
+
+    def __init__(self) -> None:
+        """Start with nothing read."""
+        self.read = 0
+
+    def __iter__(self):
+        """Yield matching records forever."""
+        while True:
+            self.read += 1
+            yield RoundRecord("round-1")
+
+
+def _assert_round_refusal(store, grants, refusal, before_state, before_audit, code) -> None:
+    """Assert public code, 400 status, audit row, and that nothing after the stage ran."""
+    assert (refusal.code, refusal.status) == (code, 400)
+    assert grants.calls == []
+    assert table_snapshot(store, "tasks", "leases", "idempotency") == before_state
+    assert _audit_outcomes(store)[len(before_audit):] == [("agent-a", "claim", f"refused:{code}")]
+
+
+@pytest.mark.parametrize("make", [
+    lambda: RaisingRoundResolver(ClaimRefused("task.already_claimed")),
+    lambda: RaisingRoundResolver(ClaimRefused("capability.invalid")),
+    lambda: RaisingRoundResolver(RuntimeError("boom")),
+    lambda: RoundResolverDouble(_LazyFailure()),
+    lambda: RoundResolverDouble(_FailingAttribute()),
+    lambda: RoundResolverDouble([_NoRoundId()]),
+    lambda: RoundResolverDouble([_MissingAttribute()]),
+    lambda: RoundResolverDouble(_NoIter()),
+])
+def test_ic28_every_resolver_failure_is_round_resolution_failed(store, clock, grants, make) -> None:
+    """IC-28: any failure from the resolver or its result is ``round.resolution_failed``.
+
+    A foreign refusal code must not blame a stage that never ran, in the response or the audit.
+    """
+    before_state = table_snapshot(store, "tasks", "leases", "idempotency")
+    before_audit = _audit_outcomes(store)
+    refusal = _refused(_round_service(store, clock, grants, make()), raw(correlation_round_ref="round-1"))
+    _assert_round_refusal(store, grants, refusal, before_state, before_audit, "round.resolution_failed")
+    assert refusal.__cause__ is not None
+
+
+def test_ic28_lazy_failure_after_two_records_is_not_read(store, clock, grants) -> None:
+    """IC-28: two records already prove non-uniqueness, so later iteration errors are not reached."""
+    def records():
+        """Yield two records, then fail if anything reads further."""
+        yield RoundRecord("round-1")
+        yield RoundRecord("round-1")
+        raise RuntimeError("must not be read")
+
+    refusal = _refused(_round_service(store, clock, grants, RoundResolverDouble(records())),
+                      raw(correlation_round_ref="round-1"))
+    assert refusal.code == "round.not_unique"
+
+
+def test_ic28_unbounded_result_reads_only_what_proves_non_uniqueness(store, clock, grants) -> None:
+    """IC-28: an endless result is refused ``round.not_unique`` after reading two records."""
+    endless = _Endless()
+    refusal = _refused(_round_service(store, clock, grants, RoundResolverDouble(endless)),
+                      raw(correlation_round_ref="round-1"))
+    assert refusal.code == "round.not_unique"
+    assert endless.read == 2
+
+
+@pytest.mark.parametrize("records", [[], [RoundRecord("round-1"), RoundRecord("round-1")]])
+def test_ic28_round_lookup_waits_for_a_verified_transport(store, clock, grants, records) -> None:
+    """IC-28: an unverified caller cannot probe round records; transport refuses first."""
+    resolver = RoundResolverDouble(records)
+    refusal = _refused(_round_service(store, clock, grants, resolver),
+                      raw(correlation_round_ref="round-1"), transport=None)
+    assert refusal.code == "transport.unverified"
+    assert resolver.calls == []
+    assert grants.calls == []
+
+
+def test_ic28_round_projection_is_optional_when_absent(store, clock, grants) -> None:
+    """IC-28: no round projection skips the resolver and still admits the claim."""
+    resolver = RoundResolverDouble([RoundRecord("round-1")])
+    receipt = _round_service(store, clock, grants, resolver).submit(raw(), transport=ATTESTED)
+    assert receipt.task_state == "claimed"
+    assert resolver.calls == []
+    assert len(store._read_all("leases")) == 1
+
+
+def test_ic28_round_projection_valid_passes_before_capability(store, clock, grants) -> None:
+    """IC-28: a unique matching canonical record admits the claim after resolution."""
+    resolver = RoundResolverDouble([RoundRecord("round-1")])
+    receipt = _round_service(store, clock, grants, resolver).submit(
+        raw(correlation_round_ref="round-1"), transport=ATTESTED
+    )
+    assert receipt.task_state == "claimed"
+    assert resolver.calls == ["round-1"]
+    assert len(store._read_all("leases")) == 1
 
 
 # --- revocation during a lease ---------------------------------------------------------------
@@ -285,6 +531,599 @@ def test_ic25_denials_are_audited_without_proof_material(tmp_path, store, clock,
         assert secret.encode() not in data and PROOF.encode() not in data
 
 
+def _contended_store(tmp_path, clock) -> ControllerStore:
+    """A store whose writers give up on the SQLite lock after 50 ms."""
+    store = ControllerStore(tmp_path / "state" / "c.db", clock=clock, busy_timeout=0.05)
+    declare(store)
+    return store
+
+
+def _hold_write_lock(tmp_path):
+    """Open a second connection holding SQLite's write lock until it is rolled back."""
+    blocker = sqlite3.connect(tmp_path / "state" / "c.db", isolation_level=None)
+    blocker.execute("BEGIN IMMEDIATE")
+    return blocker
+
+
+def _spool_files(tmp_path) -> list[Path]:
+    """Return the spooled refusal records next to the test store."""
+    spool = tmp_path / "state" / "c.db.refusal-audit-spool"
+    return sorted(spool.glob("event-*.json")) if spool.is_dir() else []
+
+
+def test_ic25_refusal_under_write_contention_is_spooled_then_audited(tmp_path, clock, grants) -> None:
+    """IC-25: a refusal made while the write lock is held is never dropped from the audit.
+
+    The refusal keeps its own code; its audit record waits in a private spool and enters
+    the audit table in a later write transaction, with no proof material anywhere.
+    """
+    store = _contended_store(tmp_path, clock)
+    service = _service(store, clock, grants)
+    secret = "forged-proof-under-contention-0123"
+    blocker = _hold_write_lock(tmp_path)
+    try:
+        refusal = _refused(service, raw(capability_proof=secret))
+        assert (refusal.code, refusal.status) == ("capability.invalid", 401)
+        assert _audit_outcomes(store) == []
+        spooled = _spool_files(tmp_path)
+        assert len(spooled) == 1
+        if os.name == "posix":
+            assert stat.S_IMODE(spooled[0].stat().st_mode) == 0o600
+            assert stat.S_IMODE(spooled[0].parent.stat().st_mode) == 0o700
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+    _refused(service, raw(capability_proof=secret, idempotency_key="k2"))
+    assert _audit_outcomes(store) == [("agent-a", "claim", "refused:capability.invalid")] * 2
+    assert _spool_files(tmp_path) == []
+    blob = repr(table_snapshot(store, *ALL_TABLES))
+    assert secret not in blob and PROOF not in blob
+    for path in Path(tmp_path / "state").rglob("*"):
+        if path.is_file():
+            assert secret.encode() not in path.read_bytes()
+    store.close()
+
+
+def test_ic25_spooled_refusal_is_audited_when_the_store_reopens(tmp_path, clock, grants) -> None:
+    """IC-25: a spooled refusal survives a restart and is drained when the store opens."""
+    store = _contended_store(tmp_path, clock)
+    blocker = _hold_write_lock(tmp_path)
+    try:
+        _refused(_service(store, clock, grants), raw(capability_proof="forged-reopen"))
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+    store.close()
+    reopened = ControllerStore(tmp_path / "state" / "c.db", clock=clock, busy_timeout=0.05)
+    assert _audit_outcomes(reopened) == [("agent-a", "claim", "refused:capability.invalid")]
+    assert _spool_files(tmp_path) == []
+    reopened.close()
+
+
+def test_ic25_replayed_spool_record_is_not_audited_twice(tmp_path, clock, grants) -> None:
+    """IC-25: a spool file left by a crash after commit is ignored by its unique event id."""
+    store = _contended_store(tmp_path, clock)
+    service = _service(store, clock, grants)
+    blocker = _hold_write_lock(tmp_path)
+    try:
+        _refused(service, raw(capability_proof="forged-replay"))
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+    (spooled,) = _spool_files(tmp_path)
+    saved = spooled.read_bytes()
+    _refused(service, raw(capability_proof="forged-replay", idempotency_key="k2"))
+    spooled.write_bytes(saved)
+    _refused(service, raw(capability_proof="forged-replay", idempotency_key="k3"))
+    assert len(_audit_outcomes(store)) == 3
+    assert _spool_files(tmp_path) == []
+    store.close()
+
+
+def test_ic25_refusal_that_cannot_be_spooled_is_a_determinate_busy(tmp_path, clock, grants) -> None:
+    """IC-25: if the audit record can be neither written nor spooled, the caller gets 503."""
+    store = _contended_store(tmp_path, clock)
+    (tmp_path / "state" / "c.db.refusal-audit-spool").write_text("not a directory", encoding="utf-8")
+    blocker = _hold_write_lock(tmp_path)
+    try:
+        refusal = _refused(_service(store, clock, grants), raw(capability_proof="forged-nospool"))
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+    assert (refusal.code, refusal.status) == ("controller.busy", 503)
+    store.close()
+
+
+def test_ic25_spool_from_another_store_is_never_imported(tmp_path, clock, grants) -> None:
+    """IC-25: a spooled record carries its store id, so a new store at the same path ignores it.
+
+    This is the C3d quarantine case: the original store moves aside and an empty store is
+    created under the live name. Records left in the spool must not enter the new store.
+    """
+    store = _contended_store(tmp_path, clock)
+    blocker = _hold_write_lock(tmp_path)
+    try:
+        _refused(_service(store, clock, grants), raw(capability_proof="forged-quarantine"))
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+    store.close()
+    for name in ("c.db", "c.db-wal", "c.db-shm"):
+        live = tmp_path / "state" / name
+        if live.exists():
+            live.rename(tmp_path / "state" / f"quarantined-{name}")
+    fresh = ControllerStore(tmp_path / "state" / "c.db", clock=clock, busy_timeout=0.05)
+    assert _audit_outcomes(fresh) == []
+    (record,) = _spool_files(tmp_path)
+    saved = record.read_bytes()
+    declare(fresh)
+    assert _audit_outcomes(fresh) == []
+    assert _rejected(tmp_path) == {record.name: saved}
+    fresh.close()
+
+
+def test_ic25_malformed_spool_record_is_kept_and_does_not_block_writes(tmp_path, clock, grants) -> None:
+    """IC-25: an unreadable spool record stays for review and never blocks a transaction."""
+    store = _contended_store(tmp_path, clock)
+    spool = tmp_path / "state" / "c.db.refusal-audit-spool"
+    prepare_private_directory(spool)
+    bad = spool / f"event-{'0' * 32}.json"
+    bad.write_text('{"event_id": "event-zz"}', encoding="utf-8")
+    saved = bad.read_bytes()
+    _refused(_service(store, clock, grants), raw(capability_proof="forged-bad"))
+    assert _audit_outcomes(store) == [("agent-a", "claim", "refused:capability.invalid")]
+    assert _rejected(tmp_path) == {bad.name: saved}
+    store.close()
+
+
+def _spool_record(store: ControllerStore, tmp_path, suffix: str, **override: object) -> Path:
+    """Write one well-formed spool record for ``store`` (with ``override`` fields) and return it."""
+    (owner,) = store._db.execute("SELECT value FROM controller_meta WHERE key = 'store_id'").fetchone()
+    event_id = f"event-{suffix * 32}"
+    record = {"store_id": owner, "event_id": event_id, "actor": "agent-a", "action": "claim",
+              "outcome": "refused:capability.invalid", "policy_version": POLICY_VERSION,
+              "occurred_at": 1}
+    record.update(override)
+    spool = tmp_path / "state" / "c.db.refusal-audit-spool"
+    prepare_private_directory(spool)  # an elevated runner's plain mkdir is not owned by the user
+    path = spool / f"{event_id}.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    return path
+
+
+def _malformed_spool_files(store, tmp_path) -> list[Path]:
+    """Write malformed spool records that once raised or might raise; return their paths."""
+    paths = [
+        _spool_record(store, tmp_path, "a", occurred_at=2**63),
+        _spool_record(store, tmp_path, "b", occurred_at=2**200),
+        _spool_record(store, tmp_path, "c", actor=["nested"]),
+        _spool_record(store, tmp_path, "d", outcome={"x": 1}),
+    ]
+    deep = paths[0].with_name(f"event-{'e' * 32}.json")
+    deep.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+    nested_value = paths[0].with_name(f"event-{'f' * 32}.json")
+    nested_value.write_text('{"store_id":' + "[" * 1500 + "]" * 1500 + "}", encoding="utf-8")
+    oversized = paths[0].with_name(f"event-{'9' * 32}.json")
+    oversized.write_text(" " * 5000, encoding="utf-8")
+    return [*paths, deep, nested_value, oversized]
+
+
+def test_ic25_malformed_spool_files_never_block_writes_or_reopen(tmp_path, clock, grants) -> None:
+    """IC-25: out-of-range, mistyped, deep or oversized spool files are set aside and block nothing.
+
+    A valid record beside them still drains; no audit row is made from a malformed one.
+    """
+    store = _contended_store(tmp_path, clock)
+    bad = _malformed_spool_files(store, tmp_path)
+    saved = {path.name: path.read_bytes() for path in bad}
+    good = _spool_record(store, tmp_path, "1", occurred_at=7)
+    _refused(_service(store, clock, grants), raw(capability_proof="forged-after-bad"))
+    assert [row[7] for row in store._read_all("audit")].count(7) == 1
+    assert len(store._read_all("audit")) == 2
+    assert not good.exists()
+    assert _rejected(tmp_path) == saved
+    store.close()
+    reopened = ControllerStore(tmp_path / "state" / "c.db", clock=clock, busy_timeout=0.05)
+    assert len(reopened._read_all("audit")) == 2
+    assert _rejected(tmp_path) == saved
+    reopened.close()
+
+
+def test_ic25_recursion_error_while_decoding_a_spool_file_is_malformed(
+    tmp_path, clock, grants, monkeypatch,
+) -> None:
+    """IC-25: a decoder that hits the recursion limit (older Pythons) sets the file aside for review."""
+    store = _contended_store(tmp_path, clock)
+    path = _spool_record(store, tmp_path, "2")
+    saved = path.read_bytes()
+
+    def too_deep(text: str) -> object:
+        """Fail like a JSON decoder on deeply nested input."""
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr("orama.orchestrator_controller.store.json.loads", too_deep)
+    _refused(_service(store, clock, grants), raw(capability_proof="forged-deep"))
+    assert len(store._read_all("audit")) == 1
+    assert _rejected(tmp_path) == {path.name: saved}
+    store.close()
+
+
+def test_ic25_spool_occurred_at_accepts_the_sqlite_integer_maximum(tmp_path, clock, grants) -> None:
+    """IC-25: ``occurred_at`` of exactly 2**63-1 drains; one more is left for review."""
+    store = _contended_store(tmp_path, clock)
+    edge = _spool_record(store, tmp_path, "3", occurred_at=2**63 - 1)
+    over = _spool_record(store, tmp_path, "4", occurred_at=2**63)
+    saved = over.read_bytes()
+    _refused(_service(store, clock, grants), raw(capability_proof="forged-edge"))
+    assert 2**63 - 1 in [row[7] for row in store._read_all("audit")]
+    assert not edge.exists()
+    assert _rejected(tmp_path) == {over.name: saved}
+    store.close()
+
+
+# The documented number of spooled records one write transaction may handle.
+_BOUND = 32
+
+
+def _rejected(tmp_path) -> dict[str, bytes]:
+    """Return set-aside spool files as original name to bytes (the random suffix removed)."""
+    folder = tmp_path / "state" / "c.db.refusal-audit-spool" / "rejected"
+    if not folder.is_dir():
+        return {}
+    return {path.name.rsplit(".", 1)[0]: path.read_bytes() for path in folder.iterdir()}
+
+
+def _spool_many(store, tmp_path, count: int, *, start: int = 0, **override: object) -> list[Path]:
+    """Write ``count`` spool records with distinct event ids and return their paths."""
+    template = _spool_record(store, tmp_path, "7", **override)  # an id no number collides with
+    record = json.loads(template.read_text(encoding="utf-8"))
+    template.unlink()
+    paths = []
+    for number in range(start, start + count):
+        record["event_id"] = f"event-{number:032x}"
+        path = template.with_name(f"{record['event_id']}.json")
+        path.write_text(json.dumps(record), encoding="utf-8")
+        paths.append(path)
+    return paths
+
+
+def _count_spool_reads(monkeypatch) -> list[str]:
+    """Record the name of every spool record the store reads."""
+    reads: list[str] = []
+    real = store_module._read_spooled_refusal
+
+    def counting(path: Path, store_id: str):
+        """Note the read, then perform it."""
+        reads.append(path.name)
+        return real(path, store_id)
+
+    monkeypatch.setattr(store_module, "_read_spooled_refusal", counting)
+    return reads
+
+
+def _unreadable(monkeypatch, names: set[str]) -> None:
+    """Make opening any file in ``names`` fail like a Windows sharing violation."""
+    real = Path.open
+
+    def guarded(self: Path, *args, **kwargs):
+        """Refuse the listed names and open everything else."""
+        if self.name in names:
+            raise PermissionError("sharing violation")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guarded)
+
+
+def test_ic25_one_transaction_reads_a_bounded_part_of_the_backlog(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: the work done under the write lock does not grow with the spool."""
+    store = _contended_store(tmp_path, clock)
+    _spool_many(store, tmp_path, _BOUND * 3)
+    reads = _count_spool_reads(monkeypatch)
+    store.record_refusal("claim", "agent-a", "capability.invalid")
+    assert len(reads) == _BOUND
+    assert len(_spool_files(tmp_path)) == _BOUND * 2
+    assert len(store._read_all("audit")) == _BOUND + 1
+    assert store_module.SPOOL_DRAIN_LIMIT == _BOUND
+    store.close()
+
+
+def test_ic25_claim_and_expiry_sweep_succeed_over_a_large_backlog(tmp_path, clock, grants) -> None:
+    """IC-25: a claim and a lease expiry sweep commit while refusals are still waiting."""
+    store = _contended_store(tmp_path, clock)
+    _spool_many(store, tmp_path, _BOUND * 10)
+    receipt = _service(store, clock, grants).submit(raw(), transport=ATTESTED)
+    assert receipt.task_state == "claimed"
+    epoch = store.acquire_maintenance("sweeper", ttl=timedelta(hours=2))
+    clock.advance(3600)
+    (recovered,) = store.recover_expired("sweeper", epoch, limit=10, owner_ttl=timedelta(hours=1))
+    assert recovered.disposition == "pending"
+    assert _spool_files(tmp_path)
+    store.close()
+
+
+def test_ic25_bad_spool_files_do_not_starve_good_records(tmp_path, clock) -> None:
+    """IC-25: many bad files are set aside, so the good records behind them are imported."""
+    store = _contended_store(tmp_path, clock)
+    bad = _spool_many(store, tmp_path, _BOUND * 3, outcome="not-a-refusal")
+    saved = {path.name: path.read_bytes() for path in bad}
+    good = _spool_many(store, tmp_path, 5, start=10_000)
+    for _ in range(4):
+        declare(store)
+    assert not any(path.exists() for path in [*bad, *good])
+    assert len(store._read_all("audit")) == 5
+    assert _rejected(tmp_path) == saved
+    store.close()
+
+
+def test_ic25_temporarily_unreadable_record_stays_and_is_imported_later(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: a record that cannot be read just now is retried, never set aside."""
+    store = _contended_store(tmp_path, clock)
+    (held,) = _spool_many(store, tmp_path, 1)
+    with monkeypatch.context() as patch:
+        _unreadable(patch, {held.name})
+        declare(store)
+        declare(store)
+    assert held.exists() and _rejected(tmp_path) == {}
+    assert store._read_all("audit") == []
+    declare(store)
+    assert not held.exists()
+    assert len(store._read_all("audit")) == 1
+    store.close()
+
+
+def test_ic25_persistently_unreadable_records_do_not_starve_good_ones(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: more unreadable records than the bound still let later records through."""
+    store = _contended_store(tmp_path, clock)
+    held = _spool_many(store, tmp_path, _BOUND + 8)
+    good = _spool_many(store, tmp_path, 5, start=10_000)
+    _unreadable(monkeypatch, {path.name for path in held})
+    for _ in range(4):
+        declare(store)
+    assert not any(path.exists() for path in good)
+    assert all(path.exists() for path in held)
+    assert _rejected(tmp_path) == {}
+    store.close()
+
+
+def test_ic25_bad_file_that_cannot_be_moved_is_skipped_without_failing(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: a failed move leaves the file, fails no transaction and is not read again."""
+    store = _contended_store(tmp_path, clock)
+    (stuck,) = _spool_many(store, tmp_path, 1, outcome="not-a-refusal")
+
+    def refuse_rename(source, destination) -> None:
+        """Fail like a move of a file another program holds."""
+        raise PermissionError("sharing violation")
+
+    monkeypatch.setattr("orama.orchestrator_controller.store.os.rename", refuse_rename)
+    reads = _count_spool_reads(monkeypatch)
+    declare(store)
+    declare(store)
+    assert stuck.exists()
+    assert reads == [stuck.name]
+    store.close()
+
+
+def test_ic25_setting_aside_never_overwrites_an_earlier_file(tmp_path, clock) -> None:
+    """IC-25: two bad files with the same name are both kept."""
+    store = _contended_store(tmp_path, clock)
+    for content in ("first", "second"):
+        path = _spool_record(store, tmp_path, "5")
+        path.write_text(content, encoding="utf-8")
+        declare(store)
+    folder = tmp_path / "state" / "c.db.refusal-audit-spool" / "rejected"
+    assert sorted(path.read_bytes() for path in folder.iterdir()) == [b"first", b"second"]
+    store.close()
+
+
+def test_ic25_drain_method_empties_a_large_spool_and_reports_what_is_left(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: the operator drain imports every importable record and counts the rest."""
+    store = _contended_store(tmp_path, clock)
+    _spool_many(store, tmp_path, _BOUND * 3 + 4)
+    _spool_many(store, tmp_path, 3, start=10_000, outcome="not-a-refusal")
+    (held,) = _spool_many(store, tmp_path, 1, start=20_000)
+    with monkeypatch.context() as patch:
+        _unreadable(patch, {held.name})
+        report = store.drain_refusal_spool()
+    assert (report.remaining, report.rejected) == (1, 3)
+    assert len(store._read_all("audit")) == _BOUND * 3 + 4
+    report = store.drain_refusal_spool()
+    assert (report.remaining, report.rejected) == (0, 3)
+    assert len(store._read_all("audit")) == _BOUND * 3 + 5
+    store.close()
+
+
+def test_ic25_drain_method_stops_at_its_round_bound(tmp_path, clock) -> None:
+    """IC-25: a bounded number of rounds reports the records still waiting."""
+    store = _contended_store(tmp_path, clock)
+    _spool_many(store, tmp_path, _BOUND * 3)
+    report = store.drain_refusal_spool(max_rounds=1)
+    assert (report.remaining, report.rejected) == (_BOUND * 2, 0)
+    with pytest.raises(ValueError):
+        store.drain_refusal_spool(max_rounds=0)
+    store.close()
+
+
+def test_ic25_drain_method_never_reports_an_unlistable_spool_as_empty(tmp_path, clock) -> None:
+    """IC-25: a spool path that is not a directory raises instead of reporting nothing left."""
+    store = _contended_store(tmp_path, clock)
+    (tmp_path / "state" / "c.db.refusal-audit-spool").write_text("not a directory", encoding="utf-8")
+    with pytest.raises(OSError):
+        store.drain_refusal_spool()
+    store.close()
+
+
+def test_ic25_records_outside_a_backup_are_imported_once_after_restore(tmp_path, clock) -> None:
+    """IC-25: a copy of a non-empty spool, put back beside the restored backup, imports each once.
+
+    The C3d case: the backup is taken while records still wait. The restored database has the
+    same store id, so the copied records belong to it. One record was already audited before
+    the backup but its file was left behind; it must not be audited twice.
+    """
+    state = tmp_path / "state"
+    spool = state / "c.db.refusal-audit-spool"
+    store = _contended_store(tmp_path, clock)
+    (leftover,) = _spool_many(store, tmp_path, 1, start=50_000)
+    saved = leftover.read_bytes()
+    declare(store)
+    leftover.write_bytes(saved)
+    waiting = _spool_many(store, tmp_path, _BOUND * 2)
+    source = sqlite3.connect(state / "c.db")
+    backup = sqlite3.connect(tmp_path / "backup.db")
+    source.backup(backup)
+    backup.close()
+    source.close()
+    evidence = tmp_path / "evidence-spool"
+    shutil.copytree(spool, evidence)
+    store.drain_refusal_spool()  # the original goes on and consumes its own spool
+    store.close()
+    for name in ("c.db", "c.db-wal", "c.db-shm", spool.name):
+        live = state / name
+        if live.exists():
+            live.rename(state / f"damaged-{name}")
+    shutil.copyfile(tmp_path / "backup.db", state / "c.db")
+    (state / "c.db").chmod(0o600)  # the restore procedure requires a private file
+    prepare_private_directory(spool)  # the restore procedure requires a private folder too
+    shutil.copytree(evidence, spool, dirs_exist_ok=True)
+    restored = ControllerStore(state / "c.db", clock=clock, busy_timeout=0.05)
+    report = restored.drain_refusal_spool()
+    assert (report.remaining, report.rejected) == (0, 0)
+    imported = [row[1] for row in restored._read_all("audit")]
+    assert sorted(imported) == sorted([path.stem for path in waiting] + [leftover.stem])
+    restored.close()
+
+
+def _refuse_under_contention(tmp_path, store: ControllerStore, operation: str) -> None:
+    """Record one refusal while another connection holds the write lock."""
+    blocker = _hold_write_lock(tmp_path)
+    try:
+        store.record_refusal(operation, "agent-a", "capability.invalid")
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+
+
+@pytest.mark.parametrize(
+    ("operation", "audited"),
+    [("a" * 5000, "unknown"), ("a" * 65, "unknown"), ("a" * 64, "a" * 64),
+     ("\U00020000" * 64, "\U00020000" * 64), ("\U00020000" * 5000, "unknown")],
+    ids=["very-long", "one-over", "at-limit", "wide-at-limit", "wide-very-long"],
+)
+def test_ic25_every_spooled_record_is_one_the_drain_accepts(tmp_path, clock, operation, audited) -> None:
+    """IC-25: any operation text under lock contention still reaches the audit table."""
+    store = _contended_store(tmp_path, clock)
+    _refuse_under_contention(tmp_path, store, operation)
+    declare(store)
+    assert _audit_outcomes(store) == [("agent-a", audited, "refused:capability.invalid")]
+    assert _rejected(tmp_path) == {}
+    store.close()
+
+
+@pytest.mark.parametrize("moment", [datetime(1969, 12, 31, tzinfo=UTC), datetime(2026, 1, 1)],
+                         ids=["before-epoch", "naive"])
+def test_ic25_refusal_with_an_unusable_clock_is_busy_not_spooled(tmp_path, clock, moment) -> None:
+    """IC-25: a record the drain would never import is not spooled; the caller gets 503."""
+    store = _contended_store(tmp_path, clock)
+    clock.now = moment
+    with pytest.raises(ClaimRefused) as caught:
+        _refuse_under_contention(tmp_path, store, "claim")
+    assert caught.value.code == "controller.busy"
+    assert _spool_files(tmp_path) == []
+    store.close()
+
+
+def test_ic25_no_directory_is_listed_while_the_write_lock_is_held(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: files are chosen before BEGIN, however many cannot be imported."""
+    store = _contended_store(tmp_path, clock)
+    held = _spool_many(store, tmp_path, _BOUND * 2)
+    _spool_many(store, tmp_path, 5, start=10_000)
+    for number in range(50):
+        (held[0].parent / f".event-{number:032x}.tmp").write_text("partial", encoding="utf-8")
+        (held[0].parent / f"note-{number}").write_text("unrelated", encoding="utf-8")
+    _unreadable(monkeypatch, {path.name for path in held})
+    listed: list[bool] = []
+    for name in ("scandir", "listdir"):
+        def watching(*args, _real=getattr(os, name)):
+            """Note whether a transaction is open, then list."""
+            listed.append(store._db.in_transaction)
+            return _real(*args)
+
+        monkeypatch.setattr(os, name, watching)
+    for _ in range(4):
+        declare(store)
+    assert listed and not any(listed)
+    assert len(store._read_all("audit")) == 5
+    store.close()
+
+
+def test_ic25_a_held_write_lock_keeps_the_retry_order(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: a transaction that never starts does not reorder the unreadable records."""
+    store = _contended_store(tmp_path, clock)
+    held = _spool_many(store, tmp_path, _BOUND + 8)
+    _unreadable(monkeypatch, {path.name for path in held})
+    declare(store)
+    declare(store)
+    order = list(store._spool_deferred)
+    blocker = _hold_write_lock(tmp_path)
+    try:
+        with pytest.raises(ClaimRefused):
+            declare(store)
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+    assert order and list(store._spool_deferred) == order
+    store.close()
+
+
+def test_ic25_a_chosen_file_that_is_gone_is_passed_over(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: a file consumed between the listing and the read fails nothing."""
+    store = _contended_store(tmp_path, clock)
+    (gone,) = _spool_many(store, tmp_path, 1)
+    real = store._next_spool_names
+
+    def choose_then_consume() -> list[str]:
+        """Choose, then let another consumer take the file."""
+        names = real()
+        gone.unlink(missing_ok=True)
+        return names
+
+    monkeypatch.setattr(store, "_next_spool_names", choose_then_consume)
+    declare(store)
+    assert store._read_all("audit") == [] and not store._spool_deferred
+    store.close()
+
+
+def _leftover_temporary(store, tmp_path, *, keep: int | None = None) -> Path:
+    """Leave a temporary spool file as a crash before the rename would, cut to ``keep`` bytes."""
+    (record,) = _spool_many(store, tmp_path, 1, start=60_000)
+    temporary = record.with_name(f".{record.stem}.tmp")
+    temporary.write_bytes(record.read_bytes()[:keep])
+    record.unlink()
+    return temporary
+
+
+@pytest.mark.parametrize(("keep", "imported", "set_aside"), [(None, 1, 0), (40, 0, 1)],
+                         ids=["complete", "partial"])
+def test_ic25_drain_method_counts_a_leftover_temporary_file(
+    tmp_path, clock, keep, imported, set_aside,
+) -> None:
+    """IC-25: the spool is not reported empty while a temporary or other file is in it.
+
+    Renaming the temporary file to its record name imports a complete record once and sets
+    a partial one aside.
+    """
+    store = _contended_store(tmp_path, clock)
+    temporary = _leftover_temporary(store, tmp_path, keep=keep)
+    (temporary.parent / "note").write_text("unrelated", encoding="utf-8")
+    report = store.drain_refusal_spool()
+    assert (report.remaining, report.rejected, report.other) == (0, 0, 2)
+    temporary.rename(temporary.with_name(f"{temporary.name[1:-4]}.json"))
+    for _ in range(2):
+        report = store.drain_refusal_spool()
+        assert (report.remaining, report.rejected, report.other) == (0, set_aside, 1)
+        assert len(store._read_all("audit")) == imported
+    store.close()
+
+
 def test_refusal_messages_carry_only_the_code(store, clock, grants) -> None:
     """A refusal's text is its code; no request content travels with it."""
     refusal = _refused(_service(store, clock, grants), raw(capability_proof="forged-xyz"))
@@ -295,3 +1134,198 @@ def test_service_requires_an_opaque_audience(store, clock) -> None:
     """The controller audience is an opaque identifier."""
     with pytest.raises(ValueError):
         ControllerService(store, audience="/controller", clock=clock)
+
+
+@pytest.mark.parametrize("length", [65, 5000, 60_000], ids=["over-name-limit", "over-writer-size", "near-read-size"])
+def test_ic25_long_action_spooled_by_earlier_code_is_still_imported(tmp_path, clock, length) -> None:
+    """IC-25: a record longer than the writer now allows, in its name or as a file, is not lost."""
+    store = _contended_store(tmp_path, clock)
+    path = _spool_record(store, tmp_path, "9", action="a" * length)
+    declare(store)
+    assert not path.exists() and _rejected(tmp_path) == {}
+    assert len(store._read_all("audit")) == 1
+    store.close()
+
+
+def test_ic25_record_over_the_read_limit_is_set_aside_unchanged(tmp_path, clock) -> None:
+    """IC-25: reading stays bounded; a larger file is kept and reported, never imported or deleted."""
+    store = _contended_store(tmp_path, clock)
+    path = _spool_record(store, tmp_path, "9", action="a" * 70_000)
+    content = path.read_bytes()
+    report = store.drain_refusal_spool()
+    assert (report.remaining, report.rejected, report.other) == (0, 1, 0)
+    assert [kept.read_bytes() for kept in (path.parent / "rejected").iterdir()] == [content]
+    assert store._read_all("audit") == []
+    store.close()
+
+
+def test_ic25_rolled_back_transaction_keeps_the_spooled_record(tmp_path, clock) -> None:
+    """IC-25: a transaction that fails after importing a record leaves its file for the next one."""
+    store = _contended_store(tmp_path, clock)
+    (record,) = _spool_many(store, tmp_path, 1)
+    with pytest.raises(RuntimeError, match="caller failed"):
+        with store._tx():
+            raise RuntimeError("caller failed")
+    assert record.exists() and store._read_all("audit") == []
+    declare(store)
+    assert not record.exists() and len(store._read_all("audit")) == 1
+    store.close()
+
+
+class _CommitFails:
+    """A connection whose COMMIT always finds the database locked."""
+
+    def __init__(self, db: sqlite3.Connection) -> None:
+        """Wrap the real connection."""
+        self._real = db
+
+    def execute(self, sql: str, *args):
+        """Refuse COMMIT and pass every other statement on."""
+        if sql == "COMMIT":
+            raise sqlite3.OperationalError("database is locked")
+        return self._real.execute(sql, *args)
+
+
+def test_ic25_failed_commit_keeps_the_spooled_record(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: when COMMIT fails the file stays, and the record is audited once afterwards."""
+    store = _contended_store(tmp_path, clock)
+    (record,) = _spool_many(store, tmp_path, 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_db", _CommitFails(store._db))
+        with pytest.raises(ClaimRefused, match="controller.busy"):
+            declare(store)
+    assert record.exists() and store._read_all("audit") == []
+    declare(store)
+    assert not record.exists() and len(store._read_all("audit")) == 1
+    store.close()
+
+
+def test_ic25_two_drainers_that_chose_the_same_file_audit_it_once(tmp_path, clock, monkeypatch) -> None:
+    """IC-25: the second drainer passes over a file the first one has already consumed.
+
+    Covers both orders: the file is gone, and the file is back because its removal failed.
+    """
+    first = _contended_store(tmp_path, clock)
+    second = ControllerStore(tmp_path / "state" / "c.db", clock=clock, busy_timeout=0.05)
+    (record,) = _spool_many(first, tmp_path, 1)
+    saved = record.read_bytes()
+    chosen = first._next_spool_names()
+    assert chosen == [record.name]
+    declare(second)
+    assert not record.exists()
+    monkeypatch.setattr(first, "_next_spool_names", lambda: chosen)
+    declare(first)
+    assert len(first._read_all("audit")) == 1
+    record.write_bytes(saved)
+    declare(first)
+    assert not record.exists() and _rejected(tmp_path) == {}
+    assert len(first._read_all("audit")) == 1
+    second.close()
+    first.close()
+
+
+@contextmanager
+def _widened(folder: Path):
+    """Let other users read ``folder`` for a while, using real permissions."""
+    if os.name == "nt":
+        everyone = "*S-1-1-0"
+        subprocess.run(["icacls", str(folder), "/grant", f"{everyone}:(OI)(CI)R"],
+                       check=True, capture_output=True)
+    else:
+        folder.chmod(0o755)
+    try:
+        yield
+    finally:
+        if os.name == "nt":
+            subprocess.run(["icacls", str(folder), "/remove", everyone], check=True, capture_output=True)
+        else:
+            folder.chmod(0o700)
+
+
+def _link_folder(link: Path, target: Path) -> None:
+    """Point ``link`` at ``target``: a junction on Windows, which needs no privilege."""
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_ic25_unsafe_spool_is_refused_for_a_write(tmp_path, clock) -> None:
+    """IC-25: nothing is spooled into a folder others can read; the caller gets 503."""
+    store = _contended_store(tmp_path, clock)
+    spool = tmp_path / "state" / "c.db.refusal-audit-spool"
+    prepare_private_directory(spool)
+    with _widened(spool):
+        with pytest.raises(ClaimRefused) as caught:
+            _refuse_under_contention(tmp_path, store, "claim")
+        assert (caught.value.code, caught.value.status) == ("controller.busy", 503)
+        assert list(spool.iterdir()) == []
+        with pytest.raises(PermissionError):
+            store.drain_refusal_spool()
+    store.close()
+
+
+def test_ic25_records_in_an_unsafe_spool_wait_until_it_is_private(tmp_path, clock) -> None:
+    """IC-25: an unsafe spool is neither drained nor changed, and fails no transaction."""
+    store = _contended_store(tmp_path, clock)
+    (record,) = _spool_many(store, tmp_path, 1)
+    saved = record.read_bytes()
+    with _widened(record.parent):
+        declare(store)
+        store.close()
+        store = ControllerStore(tmp_path / "state" / "c.db", clock=clock, busy_timeout=0.05)
+        declare(store)
+        with pytest.raises(PermissionError):
+            store.drain_refusal_spool()
+        assert store._read_all("audit") == []
+        assert record.read_bytes() == saved
+        assert not (record.parent / "rejected").exists()
+    declare(store)
+    declare(store)
+    assert not record.exists() and len(store._read_all("audit")) == 1
+    store.close()
+
+
+def test_ic25_unsafe_rejected_folder_is_not_used(tmp_path, clock) -> None:
+    """IC-25: a bad file is not moved into a ``rejected`` folder others can read."""
+    store = _contended_store(tmp_path, clock)
+    (bad,) = _spool_many(store, tmp_path, 1, outcome="not-a-refusal")
+    folder = bad.parent / "rejected"
+    prepare_private_directory(folder)
+    with _widened(folder):
+        declare(store)
+        assert bad.exists() and list(folder.iterdir()) == []
+        with pytest.raises(PermissionError):
+            store.drain_refusal_spool()
+    store.close()
+
+
+def test_ic25_spool_folders_are_created_private(tmp_path, clock) -> None:
+    """IC-25: the spool and ``rejected`` folders the store creates pass the private check."""
+    store = _contended_store(tmp_path, clock)
+    _refuse_under_contention(tmp_path, store, "claim")
+    (record,) = _spool_files(tmp_path)
+    validate_private_directory(record.parent)
+    record.write_text("bad", encoding="utf-8")
+    declare(store)
+    validate_private_directory(record.parent / "rejected")
+    store.close()
+
+
+def test_ic25_linked_spool_folder_is_never_used(tmp_path, clock) -> None:
+    """IC-25: a junction or symlink at the spool path is refused, even to a private folder."""
+    store = _contended_store(tmp_path, clock)
+    (record,) = _spool_many(store, tmp_path, 1)
+    spool, target = record.parent, record.parent.with_name("elsewhere")
+    spool.rename(target)
+    _link_folder(spool, target)
+    declare(store)
+    with pytest.raises(PermissionError):
+        store.drain_refusal_spool()
+    with pytest.raises(ClaimRefused, match="controller.busy"):
+        _refuse_under_contention(tmp_path, store, "claim")
+    assert store._read_all("audit") == []
+    assert [path.name for path in target.iterdir()] == [record.name]
+    store.close()

@@ -2,11 +2,14 @@
 
 Parsing is strict: required fields have no default, unknown fields are refused and every
 value is validated before the controller looks anything up. Projections (IC-28) must equal
-their canonical values exactly and are checked here, before capability or state lookup.
+their canonical values exactly and are checked here, before capability or state lookup. The
+round projection is resolved through an injected RoundResolver in the service before any
+capability or state lookup.
 
 The request digest is SHA-256 over canonical JSON of the covered fields. It excludes the
 capability proof (rotating credential material, never stored) and the projections (equal by
-construction); it covers the lease token only through the token's own SHA-256.
+construction); it covers the lease token only through the token's own SHA-256. An opt-in
+validated Doc 69 claim header is evidence only and is excluded from the digest.
 """
 from __future__ import annotations
 
@@ -14,8 +17,9 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
-from typing import Literal
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
+from typing import Literal, Protocol, cast
 
 from orama.orchestrator_controller.refusals import ClaimRefused
 
@@ -27,6 +31,9 @@ LINEAGE_KEYS: frozenset[str] = frozenset(
     {"on_behalf_of", "prior_agent", "prior_agent_status", "takeover", "superseded_ref"}
 )
 SCHEMA_VERSION = "1"
+_HEADER_MAX_DEPTH = 32
+_HEADER_MAX_NODES = 10_000
+_HEADER_SCALARS = (str, int, float, bool, type(None))
 
 _OPAQUE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _SOURCE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@+-]{0,199}")
@@ -67,8 +74,54 @@ _OPTIONAL = (
     "lineage",
     "correlation_task_id",
     "actor_principal_id",
+    "correlation_round_ref",
 )
 _ALLOWED = frozenset(_REQUIRED + _OPTIONAL)
+
+
+class HeaderValidator(Protocol):
+    """Callable validating an opt-in Doc 69 header against canonical claim projections."""
+
+    def __call__(
+        self,
+        header: Mapping[str, object],
+        *,
+        task_id: str,
+        principal_id: str,
+    ) -> Mapping[str, object]:
+        """Return a validated non-``dict`` mapping; raise or refuse when invalid.
+
+        The controller stores a detached, recursively immutable snapshot of the result, so
+        the validator need not (and cannot) hand over mutable evidence by reference.
+        """
+        ...
+
+
+def _freeze_header(value: object, depth: int, budget: list[int], path: frozenset[int]) -> object:
+    """Return a detached, recursively immutable copy of a JSON-like header value.
+
+    Mappings become ``MappingProxyType`` over a fresh ``dict``; lists and tuples become tuples;
+    ``str``, ``int``, ``float``, ``bool`` and ``None`` pass through. Anything else, a non-string
+    key, a cycle, or a structure deeper or larger than the fixed bounds raises ``ValueError``.
+    """
+    budget[0] -= 1
+    if budget[0] < 0 or depth > _HEADER_MAX_DEPTH:
+        raise ValueError("header is too large or too deep")
+    if type(value) in _HEADER_SCALARS:
+        return value
+    if isinstance(value, (Mapping, list, tuple)):
+        if id(value) in path:
+            raise ValueError("header is cyclic")
+        inner = path | {id(value)}
+        if isinstance(value, Mapping):
+            frozen: dict[str, object] = {}
+            for key, item in value.items():
+                if type(key) is not str:
+                    raise ValueError("header keys must be strings")
+                frozen[key] = _freeze_header(item, depth + 1, budget, inner)
+            return MappingProxyType(frozen)
+        return tuple(_freeze_header(item, depth + 1, budget, inner) for item in value)
+    raise ValueError("header carries an unsupported value type")
 
 
 def contains_topology(text: str) -> bool:
@@ -152,7 +205,9 @@ class ClaimRequest:
     """One validated, immutable controller mutation request.
 
     ``capability_proof`` and ``lease_token`` are excluded from ``repr`` so they cannot reach
-    logs through formatting. Construct instances through ``from_mapping``.
+    logs through formatting. An optional ``claim_header`` carries a detached, recursively
+    immutable snapshot of validated Doc 69 evidence; it is excluded from the request digest
+    and from equality. Construct instances through ``from_mapping``.
     """
 
     schema_version: str
@@ -169,14 +224,49 @@ class ClaimRequest:
     result_digest: str | None = None
     failure_class: str | None = None
     lineage: tuple[tuple[str, str | bool], ...] | None = None
+    claim_header: Mapping[str, object] | None = field(default=None, repr=False, compare=False)
+    correlation_round_ref: str | None = None
 
     @classmethod
-    def from_mapping(cls, body: Mapping[str, object]) -> ClaimRequest:
+    def from_mapping(
+        cls,
+        body: Mapping[str, object],
+        *,
+        header: Mapping[str, object] | None = None,
+        header_validator: HeaderValidator | None = None,
+    ) -> ClaimRequest:
         """Validate a raw request body; refuse ``400`` for any structural defect.
 
-        Projection mismatches (IC-28) refuse with ``envelope.projection_mismatch``; every
-        other defect refuses with ``envelope.invalid``. Nothing is looked up here.
+        Task/principal projection mismatches (IC-28) refuse with
+        ``envelope.projection_mismatch``; every other defect refuses with
+        ``envelope.invalid``. The round projection is resolved by the injected RoundResolver in
+        the service before capability or state lookup. When ``header`` is supplied, the
+        injected ``header_validator`` must validate it against the canonical task/principal;
+        a detached, recursively immutable snapshot of the validated header is attached as
+        evidence and excluded from the digest.
+        A header without a validator fails closed with ``header.missing_validator``.
+        Nothing is looked up here.
         """
+        parsed = cls._parse_checked(body)
+        return parsed if header is None else parsed.with_header(header, header_validator)
+
+    def with_header(
+        self, header: Mapping[str, object], header_validator: HeaderValidator | None
+    ) -> ClaimRequest:
+        """Return this request with the validated header attached as evidence (IC-29).
+
+        Separate from body parsing so the service can verify the transport in between.
+        """
+        if header_validator is None:
+            raise ClaimRefused("header.missing_validator")
+        if not isinstance(header, Mapping):
+            raise ClaimRefused("header.invalid")
+        validated = self._validate_header(header, header_validator, self.task_id, self.principal)
+        return replace(self, claim_header=validated)
+
+    @classmethod
+    def _parse_checked(cls, body: Mapping[str, object]) -> ClaimRequest:
+        """Parse and enforce projection equality; refuse ``400`` on any defect."""
         try:
             parsed = cls._parse(body)
         except ValueError as error:
@@ -188,6 +278,31 @@ class ClaimRequest:
             if projection in body and body[projection] != canonical:
                 raise ClaimRefused("envelope.projection_mismatch")
         return parsed
+
+    @staticmethod
+    def _validate_header(
+        header: Mapping[str, object],
+        validator: HeaderValidator,
+        task_id: str,
+        principal_id: str,
+    ) -> Mapping[str, object]:
+        """Run the injected validator and return a detached immutable snapshot of its result.
+
+        The result must be a mapping other than a plain ``dict``. It is copied recursively
+        (see ``_freeze_header``) so later mutation of the validator's own objects, or of the
+        caller's input, cannot change the stored evidence. A defect refuses ``header.invalid``.
+        """
+        try:
+            validated = validator(header, task_id=task_id, principal_id=principal_id)
+        except Exception as error:  # noqa: BLE001 - a failing validator is a denial, not a 500
+            raise ClaimRefused("header.invalid") from error
+        if not isinstance(validated, Mapping) or isinstance(validated, dict):
+            raise ClaimRefused("header.invalid")
+        try:
+            snapshot = _freeze_header(validated, 0, [_HEADER_MAX_NODES], frozenset())
+        except Exception as error:  # noqa: BLE001 - hostile mapping
+            raise ClaimRefused("header.invalid") from error
+        return cast(Mapping[str, object], snapshot)
 
     @classmethod
     def _parse(cls, body: Mapping[str, object]) -> ClaimRequest:
@@ -211,7 +326,7 @@ class ClaimRequest:
         proof = body.get("capability_proof")
         if proof is not None and (not isinstance(proof, str) or not proof):
             raise ValueError("capability_proof must be a non-empty string when present")
-        for projection in ("correlation_task_id", "actor_principal_id"):
+        for projection in ("correlation_task_id", "actor_principal_id", "correlation_round_ref"):
             if projection in body:
                 validate_opaque_id(body[projection], projection)
         lease_id = body.get("lease_id")
@@ -248,6 +363,7 @@ class ClaimRequest:
             result_digest=result_digest,  # type: ignore[arg-type]
             failure_class=failure_class,  # type: ignore[arg-type]
             lineage=_lineage(body.get("lineage")),
+            correlation_round_ref=cast(str | None, body.get("correlation_round_ref")),
         )
 
     def lineage_dict(self) -> dict[str, str | bool] | None:

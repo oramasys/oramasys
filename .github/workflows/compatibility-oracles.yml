@@ -87,7 +87,11 @@ jobs:
           else
             unset ORAMA_REQUIRE_CORE_R3
           fi
-          python -m pytest -q src/tests tests/oracles --junitxml=cell-results.xml
+          # The IC-29 runner needs the Core claim-header validator, which these pinned Core
+          # cells do not carry; the "C3c header candidate" workflow runs it with Core
+          # required. Deselect it here so it is neither a hidden skip nor a skip-budget change.
+          python -m pytest -q src/tests tests/oracles --junitxml=cell-results.xml \
+            --deselect src/tests/orchestrator_controller/test_ic29.py::test_ic29_full_suite_with_valid_header
       - name: Enforce the manifest result gate
         run: python scripts/verify_cell_results.py requirements/compatibility-manifest.json cell-results.xml "${{ matrix.profile }}" "${{ matrix.python-version }}"
       - name: Retain cell receipt

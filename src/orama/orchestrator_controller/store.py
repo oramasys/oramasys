@@ -14,19 +14,28 @@ Job-claim leases here are separate from the execution run leases in
 from __future__ import annotations
 
 import hmac
+import itertools
 import json
+import os
+import re
 import secrets
 import sqlite3
+import stat
 import time
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from orama.graph.private_store import prepare_private_store
+from orama.graph.private_store import (
+    prepare_private_directory,
+    prepare_private_store,
+    safe_replace,
+    validate_private_directory,
+)
 from orama.orchestrator_controller.envelope import (
     ClaimRequest,
     canonical_json,
@@ -38,7 +47,7 @@ from orama.orchestrator_controller.envelope import (
 )
 from orama.orchestrator_controller.migrations import apply_migrations
 from orama.orchestrator_controller.outbox import ALLOWLIST_DIGEST, OutboxEvent, build_redacted_payload
-from orama.orchestrator_controller.refusals import ClaimRefused
+from orama.orchestrator_controller.refusals import REFUSAL_STATUS, ClaimRefused
 
 Clock = Callable[[], datetime]
 POLICY_VERSION = "controller-claim-policy-v1"
@@ -47,6 +56,20 @@ MIN_LEASE_TTL = timedelta(seconds=1)
 MAX_LEASE_TTL = timedelta(days=1)
 MAX_SWEEP_LIMIT = 10_000
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+# IC-25: refusal audit records that could not be written under lock contention wait here,
+# one file per record, until a write transaction moves them into ``audit``.
+_SPOOL_SUFFIX = ".refusal-audit-spool"
+_SPOOL_REJECTED = "rejected"  # subfolder for bad or foreign files; nothing in it is ever deleted
+SPOOL_DRAIN_LIMIT = 32  # most spooled files one write transaction reads
+SPOOL_DRAIN_ROUNDS = 10_000  # default transaction bound of ``drain_refusal_spool``
+_SPOOL_EVENT_ID = re.compile(r"event-[0-9a-f]{32}")
+_SPOOL_KEYS = frozenset(
+    {"store_id", "event_id", "actor", "action", "outcome", "policy_version", "occurred_at"}
+)
+_SPOOL_MAX_BYTES = 4096  # most the writer saves
+_SPOOL_READ_MAX_BYTES = 65_536  # most the reader accepts: earlier code saved larger records
+_MAX_ACTION_CHARS = 64  # a longer operation name is audited as ``unknown``
+_SQLITE_INT_MAX = 2**63 - 1
 _MICRO = timedelta(microseconds=1)
 _READABLE_TABLES = frozenset(
     {"tasks", "leases", "idempotency", "outbox", "audit", "maintenance_owner",
@@ -141,6 +164,15 @@ class ClaimReceipt:
 
 
 @dataclass(frozen=True, slots=True)
+class SpoolReport:
+    """What is left beside the store after ``ControllerStore.drain_refusal_spool``."""
+
+    remaining: int  # spooled records still waiting in the spool
+    rejected: int  # files set aside in the spool's ``rejected`` subfolder
+    other: int  # every other entry, such as a temporary file left by a crash
+
+
+@dataclass(frozen=True, slots=True)
 class RecoveryReceipt:
     """The result of expiring one lease under the controller clock rule."""
 
@@ -181,6 +213,9 @@ class ControllerStore:
         self._ttl = lease_ttl // _MICRO
         self._lock = threading.Lock()
         prepared = prepare_private_store(path)
+        self._spool = prepared.with_name(prepared.name + _SPOOL_SUFFIX)
+        self._spool_deferred: dict[str, None] = {}  # unreadable just now; retried, oldest first
+        self._spool_stuck: set[str] = set()  # bad files that could not be moved aside
         self._db = sqlite3.connect(
             str(prepared), isolation_level=None, check_same_thread=False, timeout=float(busy_timeout)
         )
@@ -242,8 +277,12 @@ class ControllerStore:
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
-        """Run one ``BEGIN IMMEDIATE`` transaction; a lock timeout refuses ``controller.busy``."""
+        """Run one ``BEGIN IMMEDIATE`` transaction; a lock timeout refuses ``controller.busy``.
+
+        Spooled files are chosen before ``BEGIN`` so no directory is listed under the write lock.
+        """
         with self._lock:
+            names = self._next_spool_names()
             try:
                 self._db.execute("BEGIN IMMEDIATE")
             except sqlite3.OperationalError as error:
@@ -251,6 +290,7 @@ class ControllerStore:
                     raise ClaimRefused("controller.busy") from error
                 raise
             try:
+                drained = self._drain_refusal_spool(self._db, names)
                 yield self._db
             except BaseException:
                 self._db.execute("ROLLBACK")
@@ -262,6 +302,13 @@ class ControllerStore:
                 if "locked" in str(error) or "busy" in str(error):
                     raise ClaimRefused("controller.busy") from error
                 raise
+            for path in drained:
+                try:
+                    path.unlink()  # a leftover is re-drained and ignored by its unique event id
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    self._spool_deferred[path.name] = None
 
     def _now(self, db: sqlite3.Connection) -> int:
         """Return the effective controller time and persist the monotonic high-water mark."""
@@ -705,14 +752,19 @@ class ControllerStore:
         """Audit a refused request without proof material (IC-25).
 
         ``principal_hint`` is stored only when it is a valid opaque identifier; otherwise the
-        actor is recorded as ``unknown``. A busy database drops the audit row rather than
-        blocking the refusal; the refusal itself is still returned to the caller.
+        actor is recorded as ``unknown``. So is an ``operation`` that is not an identifier of
+        at most 64 characters. When the write lock cannot be obtained, the record is
+        spooled durably next to the store and enters ``audit`` in a later write transaction
+        (each takes at most ``SPOOL_DRAIN_LIMIT`` files), so the refusal keeps its own code and
+        its audit row is never dropped. If the record can be neither written nor spooled, the
+        caller gets ``controller.busy`` instead of an unaudited refusal. That includes a record
+        the drain would not accept, such as one stamped by an unusable clock.
         """
         try:
             actor = validate_opaque_id(principal_hint, "principal")
         except ValueError:
             actor = "unknown"
-        action = operation if isinstance(operation, str) and operation.isidentifier() else "unknown"
+        action = operation if _is_action(operation) else "unknown"
         ClaimRefused(code)  # validates the code against the closed vocabulary
         try:
             with self._tx() as db:
@@ -720,7 +772,247 @@ class ControllerStore:
                 self._record(db, now, actor=actor, action=action, outcome=f"refused:{code}",
                              lineage=None, policy_version=POLICY_VERSION, event=None)
         except ClaimRefused:
-            return
+            self._spool_refusal(actor=actor, action=action, outcome=f"refused:{code}")
+
+    # --- IC-25 refusal audit spool ---------------------------------------------------------
+
+    def _spool_refusal(self, *, actor: str, action: str, outcome: str) -> None:
+        """Durably park one refusal audit record; refuse ``controller.busy`` if that fails."""
+        event_id = f"event-{secrets.token_hex(16)}"
+        try:
+            occurred = to_micros(self._clock())
+        except ValueError as error:
+            raise ClaimRefused("controller.busy") from error
+        record = {"store_id": self._store_id, "event_id": event_id, "actor": actor,
+                  "action": action, "outcome": outcome,
+                  "policy_version": POLICY_VERSION, "occurred_at": occurred}
+        data = canonical_json(record).encode("utf-8")
+        if len(data) > _SPOOL_MAX_BYTES or _spooled_row(record, self._store_id) is None:
+            raise ClaimRefused("controller.busy")  # never park a record that cannot be imported
+        try:
+            self._ensure_spool_directory()
+            temporary = self._spool / f".{event_id}.tmp"
+            flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_BINARY", 0))
+            descriptor = os.open(temporary, flags, 0o600)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(descriptor, view):]
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            safe_replace(temporary, self._spool / f"{event_id}.json")
+            _fsync_directory(self._spool)
+        except OSError as error:
+            raise ClaimRefused("controller.busy") from error
+
+    def _ensure_spool_directory(self) -> None:
+        """Create the private spool directory once; refuse one that is not private."""
+        _ensure_private_directory(self._spool)
+
+    def _drain_refusal_spool(self, db: sqlite3.Connection, names: list[str]) -> list[Path]:
+        """Insert the records of the chosen spool files ``names`` into ``audit``.
+
+        Returns the files to delete after the commit. A bad or foreign file is set aside;
+        one that cannot be read just now stays for a later transaction. A filesystem error
+        never fails or blocks the caller's transaction.
+        """
+        owner = db.execute("SELECT value FROM controller_meta WHERE key = 'store_id'").fetchone()
+        if owner is None:
+            return []  # a store without an identity yet cannot own any spooled record
+        drained = []
+        for name in names:
+            self._spool_deferred.pop(name, None)  # only now, so a failed BEGIN keeps the order
+            path = self._spool / name
+            try:
+                row = _read_spooled_refusal(path, str(owner[0]))
+            except FileNotFoundError:
+                continue  # already consumed by another process
+            except OSError:
+                self._spool_deferred[name] = None
+                continue
+            if row is None:
+                self._set_aside(name)
+                continue
+            db.execute(
+                "INSERT OR IGNORE INTO audit (event_id, actor, action, outcome, lineage,"
+                " policy_version, occurred_at) VALUES (?, ?, ?, ?, NULL, ?, ?)",
+                row,
+            )
+            drained.append(path)
+        return drained
+
+    def _next_spool_names(self) -> list[str]:
+        """Choose at most ``SPOOL_DRAIN_LIMIT`` files without sorting or reading the backlog.
+
+        Runs before ``BEGIN``. Files not yet tried come first; spare room retries the oldest
+        unreadable ones, so those can never keep later records out. An absent, unlistable or
+        non-private spool yields nothing and never fails the caller.
+        """
+        names: list[str] = []
+        try:
+            if not stat.S_ISDIR(os.lstat(self._spool).st_mode):
+                return names
+            with os.scandir(self._spool) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if (_is_spool_record(name) and name not in self._spool_deferred
+                            and name not in self._spool_stuck):
+                        names.append(name)
+                        if len(names) == SPOOL_DRAIN_LIMIT:
+                            break
+        except OSError:
+            return []
+        names.extend(itertools.islice(self._spool_deferred, SPOOL_DRAIN_LIMIT - len(names)))
+        if names:
+            try:
+                validate_private_directory(self._spool)
+            except OSError:
+                return []  # nothing in an unsafe spool is read, moved or deleted
+        return names
+
+    def _set_aside(self, name: str) -> None:
+        """Move a bad or foreign spool file into ``rejected`` under a new, unused name.
+
+        The random suffix means an earlier file is never overwritten. A file that cannot be
+        moved stays where it is and is skipped by this instance.
+        """
+        folder = self._spool / _SPOOL_REJECTED
+        try:
+            _ensure_private_directory(folder)
+            os.rename(self._spool / name, folder / f"{name}.{secrets.token_hex(8)}")
+        except FileNotFoundError:
+            pass  # already moved by another process
+        except OSError:
+            self._spool_stuck.add(name)
+
+    def drain_refusal_spool(self, *, max_rounds: int = SPOOL_DRAIN_ROUNDS) -> SpoolReport:
+        """Drain in repeated bounded transactions until no importable record is left.
+
+        For the operator, with other writers stopped. Every file is tried again, including
+        ones this instance had skipped. Stops after ``max_rounds`` transactions at the
+        latest. A spool that cannot be listed raises ``OSError``, and a spool or ``rejected``
+        folder that is not private raises ``PermissionError``, rather than returning a report.
+        A held write lock raises ``controller.busy``.
+        """
+        if isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or max_rounds < 1:
+            raise ValueError("max_rounds must be a positive integer")
+        with self._lock:
+            self._spool_deferred.clear()
+            self._spool_stuck.clear()
+        for _ in range(max_rounds):
+            for folder in (self._spool, self._spool / _SPOOL_REJECTED):
+                with suppress(FileNotFoundError):  # an absent folder is simply empty
+                    validate_private_directory(folder)
+            before = _list_names(self._spool, _is_spool_record)
+            if not before:
+                break
+            with self._tx():
+                pass  # opening the transaction drains one bounded batch
+            after = _list_names(self._spool, _is_spool_record)
+            with self._lock:
+                untried = set(after) - set(self._spool_deferred) - self._spool_stuck
+            if len(after) >= len(before) and not untried:
+                break
+        return SpoolReport(
+            remaining=len(_list_names(self._spool, _is_spool_record)),
+            rejected=len(_list_names(self._spool / _SPOOL_REJECTED, lambda name: True)),
+            other=len(_list_names(
+                self._spool, lambda name: name != _SPOOL_REJECTED and not _is_spool_record(name))),
+        )
+
+
+def _ensure_private_directory(path: Path) -> None:
+    """Create a private directory once; refuse links, other owners and widened access."""
+    if prepare_private_directory(path):
+        _fsync_directory(path.parent)
+
+
+def _is_action(value: object) -> bool:
+    """Return whether an operation name may be stored as an audit action."""
+    return isinstance(value, str) and len(value) <= _MAX_ACTION_CHARS and value.isidentifier()
+
+
+def _is_spool_record(name: str) -> bool:
+    """Return whether a file name is one the drain reads."""
+    return name.startswith("event-") and name.endswith(".json")
+
+
+def _list_names(directory: Path, wanted: Callable[[str], bool]) -> list[str]:
+    """Return the wanted names in ``directory``: none if absent, ``OSError`` if unlistable."""
+    try:
+        with os.scandir(directory) as entries:
+            return [entry.name for entry in entries if wanted(entry.name)]
+    except FileNotFoundError:
+        return []
+
+
+def _fsync_directory(path: Path) -> None:
+    """Flush a directory entry on POSIX; Windows has no directory handle to flush."""
+    if os.name != "posix":
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _read_spooled_refusal(path: Path, store_id: str) -> tuple[str, str, str, str, str, int] | None:
+    """Return a spooled refusal as an audit row, or ``None`` if malformed or another store's.
+
+    Never raises for file content: ``None`` means the file is bad and is set aside for review.
+    ``OSError`` means it could not be read just now (or is gone) and says nothing about the
+    content.
+    """
+    status = os.lstat(path)
+    try:
+        if not stat.S_ISREG(status.st_mode) or status.st_size > _SPOOL_READ_MAX_BYTES:
+            return None
+        with path.open("rb") as handle:
+            data = handle.read(_SPOOL_READ_MAX_BYTES + 1)  # bound the read even if the file grew
+        if len(data) > _SPOOL_READ_MAX_BYTES:
+            return None
+        record = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        # RecursionError is not a ValueError: deeply nested JSON must not block writes
+        return None
+    row = _spooled_row(record, store_id)
+    if row is None or path.name != f"{row[0]}.json":
+        return None
+    return row
+
+
+def _spooled_row(record: object, store_id: str) -> tuple[str, str, str, str, str, int] | None:
+    """Return a decoded spool record as an audit row, or ``None`` if ``store_id`` may not import it.
+
+    The writer and the reader both apply this rule. ``occurred_at`` is capped at SQLite's
+    signed 64-bit maximum so the later insert cannot overflow.
+    """
+    if not isinstance(record, dict) or set(record) != _SPOOL_KEYS:
+        return None
+    if record["store_id"] != store_id:
+        return None
+    event_id, actor, action = record["event_id"], record["actor"], record["action"]
+    outcome, policy, occurred = record["outcome"], record["policy_version"], record["occurred_at"]
+    if not isinstance(event_id, str) or _SPOOL_EVENT_ID.fullmatch(event_id) is None:
+        return None
+    if actor != "unknown":
+        try:
+            validate_opaque_id(actor, "principal")
+        except ValueError:
+            return None
+    # No length rule here: earlier code spooled longer names, which are still valid records.
+    if not isinstance(action, str) or not action.isidentifier():
+        return None
+    if not isinstance(outcome, str) or not outcome.startswith("refused:"):
+        return None
+    if outcome.removeprefix("refused:") not in REFUSAL_STATUS or policy != POLICY_VERSION:
+        return None
+    if isinstance(occurred, bool) or not isinstance(occurred, int) or not 0 <= occurred <= _SQLITE_INT_MAX:
+        return None
+    return event_id, actor, action, outcome, policy, occurred
 
 
 _TASK_SELECT = (
@@ -749,6 +1041,8 @@ __all__ = [
     "MAX_SWEEP_LIMIT",
     "POLICY_VERSION",
     "RecoveryReceipt",
+    "SPOOL_DRAIN_LIMIT",
+    "SpoolReport",
     "TaskView",
     "from_micros",
     "to_micros",
