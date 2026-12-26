@@ -13,6 +13,7 @@ from contextlib import closing
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -1261,3 +1262,585 @@ def test_prewarm_trust_refusal_still_commits_forward_clock(
         at = db.execute("SELECT at FROM observed_clock").fetchone()[0]
     assert wire.parse_timestamp(at) == now[0]
     assert calls == [1]
+
+
+def lookups_together(readers: list[Any]) -> tuple[list[bool | str], list[float]]:
+    """Run one lookup per reader from a common start; return answers and elapsed seconds."""
+    import time as wall
+
+    start = threading.Barrier(len(readers))
+    answers: list[bool | str] = []
+    elapsed: list[float] = []
+
+    def lookup(reader: Any) -> None:
+        """Record this caller's whole wait, whatever the outcome."""
+        start.wait(30)
+        began = wall.monotonic()
+        try:
+            answers.append(reader.revoked("safe", ISSUER))
+        except MODULE.RevocationUnavailable:
+            answers.append("unavailable")
+        elapsed.append(wall.monotonic() - began)
+
+    threads = [threading.Thread(target=lookup, args=(reader,), daemon=True) for reader in readers]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert len(elapsed) == len(readers), "a lookup never returned"
+    return answers, elapsed
+
+
+def test_same_cache_adapters_never_contend_inside_one_process(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prewarm reads and write transactions of one cache file take turns, across instances."""
+    import time as wall
+
+    _, _, _, _, adapter, signed = world
+    first, second = adapter(), adapter()
+    snapshot = signed()
+    first.refresh(*snapshot)
+    second.refresh(*snapshot)
+    guard = threading.Lock()
+    opened, most = [0], [0]
+
+    class Counted(sqlite3.Connection):
+        """Count connections of this cache that are open at the same moment."""
+
+        def close(self) -> None:
+            """Leave the open population exactly once per connection."""
+            super().close()
+            with guard:
+                opened[0] -= 1
+
+    original = sqlite3.connect
+
+    def connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        """Widen each open window so unqueued callers must overlap."""
+        with guard:
+            opened[0] += 1
+            most[0] = max(most[0], opened[0])
+        wall.sleep(0.002)
+        return original(*args, factory=Counted, **kwargs)
+
+    monkeypatch.setattr(MODULE.sqlite3, "connect", connect)
+    # Overlap is the subject here, not the limit; slow disks must not turn it into a timeout.
+    monkeypatch.setattr(MODULE, "CACHE_LOCK_WAIT_SECONDS", 30)
+    answers, _ = lookups_together([first, second] * 4)
+    assert answers == [False] * 8
+    assert most == [1]
+    assert opened == [0]
+
+
+def test_every_name_of_one_cache_file_shares_its_queue(world: World, tmp_path: Path) -> None:
+    """Path spellings and hard links share a queue; a different cache never waits on it."""
+    import os
+
+    def named(path: Any) -> Any:
+        """Open an adapter on the same store through another cache path."""
+        return MODULE.RevocationFeedAdapter(
+            path, store=world[1], issuer_id=ISSUER, clock=lambda: NOW,
+            public_key_for=lambda *_: PUBLIC)
+
+    first = world[4]()
+    (tmp_path / "sub").mkdir()
+    os.link(tmp_path / "cache.db", tmp_path / "linked.db")
+    names = [tmp_path / "sub" / ".." / "cache.db", tmp_path / "linked.db"]
+    if sys.platform == "win32":
+        names += ["\\\\?\\" + str(tmp_path / "cache.db"), str(tmp_path / "CACHE.DB")]
+    for name in names:
+        assert named(name)._gate is first._gate, name
+    assert named(tmp_path / "other.db")._gate is not first._gate
+
+
+def test_queue_falls_back_to_the_path_without_a_file_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, world: World,
+) -> None:
+    """A filesystem that reports no identity still gives one path one queue."""
+    first = world[4]()
+    monkeypatch.setattr(MODULE.os, "stat", lambda *_a, **_k: (_ for _ in ()).throw(OSError()))
+    gate = MODULE._gate_for(first.cache_path)
+    assert MODULE._gate_for(tmp_path / "." / "cache.db") is gate
+    assert MODULE._gate_for(tmp_path / "other.db") is not gate
+
+
+@pytest.mark.parametrize("callers", [1, 8])
+@pytest.mark.parametrize("holder", ["lookup", "refresh"])
+def test_whole_lookup_waits_at_most_one_limit(
+    world: World, monkeypatch: pytest.MonkeyPatch, holder: str, callers: int,
+) -> None:
+    """Prewarm and decision share one limit, and simultaneous callers do not add theirs up."""
+    _, store, _, _, adapter, signed = world
+    entered, release = threading.Event(), threading.Event()
+
+    def pause(*_: Any) -> str:
+        """Hold the cache write transaction until every measured lookup is done."""
+        entered.set()
+        assert release.wait(60)
+        return ""
+
+    slow, reader = adapter(approval_ref_for=pause), adapter()
+    snapshot = signed()
+    slow.refresh(*snapshot)
+    reader.refresh(*snapshot)
+    if holder == "lookup":
+        def work() -> Any:
+            """Look up through the adapter whose approval callback pauses."""
+            return slow.revoked("safe", ISSUER)
+    else:
+        original = store.ingest_events
+        monkeypatch.setattr(store, "ingest_events", lambda *a: (pause(), original(*a)))
+
+        def work() -> Any:
+            """Refresh while event ingestion pauses."""
+            return slow.refresh(*snapshot)
+    # A long limit keeps scheduling noise small next to one extra wait.
+    monkeypatch.setattr(MODULE, "CACHE_LOCK_WAIT_SECONDS", 1.0)
+    errors: list[BaseException] = []
+    limits: dict[int, list[float]] = {}
+    turn = reader._gate.turn
+    together = threading.Barrier(callers)
+
+    def recorded(limit: float, **kwargs: Any) -> Any:
+        """Note each caller's remaining wait; hold its first turn until every caller is here."""
+        waits = limits.setdefault(threading.get_ident(), [])
+        waits.append(limit)
+        if len(waits) == 1:
+            together.wait(30)
+        return turn(limit, **kwargs)
+
+    def hold() -> None:
+        """Keep holder failures visible to the test owner."""
+        try:
+            work()
+        except BaseException as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=hold, daemon=True)
+    thread.start()
+    try:
+        assert entered.wait(30)
+        monkeypatch.setattr(reader._gate, "turn", recorded)
+        answers, _ = lookups_together([reader] * callers)
+        monkeypatch.setattr(reader._gate, "turn", turn)
+    finally:
+        release.set()
+        thread.join(60)
+    assert not thread.is_alive() and not errors
+    assert answers == ["unavailable"] * callers
+    assert len(limits) == callers
+    for first, second in limits.values():
+        # A lookup holder blocks the read, which then leaves nothing for the transaction.
+        assert first == 1.0 and second <= (0.0 if holder == "lookup" else first)
+    # Callers that waited one after another could never all have reached the queue at once.
+    assert not together.broken
+    assert reader.revoked("safe", ISSUER) is False
+
+
+def test_queue_and_sqlite_waits_share_one_limit(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What a real queue wait uses up is no longer available to a real foreign lock."""
+    _, _, _, _, adapter, signed = world
+    lookup = adapter()
+    lookup.refresh(*signed())
+    clock = [1000.0]
+    monkeypatch.setattr(MODULE, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    # Long for the queue, so a slow machine cannot time out there; half a second stays.
+    monkeypatch.setattr(MODULE, "CACHE_LOCK_WAIT_SECONDS", 32.0)
+    held, queued = threading.Event(), threading.Event()
+    wait_for, connect = lookup._gate._changed.wait_for, lookup._connect
+    opened: list[float] = []
+
+    def waiting(*args: Any) -> Any:
+        """Report the waiter while it still owns the condition, so no release can slip by."""
+        queued.set()
+        return wait_for(*args)
+
+    def recorded(timeout: float | None = None) -> sqlite3.Connection:
+        """Note the wait SQLite is given."""
+        opened.append(timeout)
+        return connect(timeout)
+
+    def hold() -> None:
+        """Release only after the waiter queued and 31.5 seconds passed on its clock."""
+        with lookup._gate.turn(30):
+            held.set()
+            assert queued.wait(30)
+            clock[0] += 31.5
+
+    # This connection never joins the queue, exactly like another process.
+    with closing(sqlite3.connect(lookup.cache_path, isolation_level=None)) as foreign:
+        foreign.execute("BEGIN IMMEDIATE")
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        assert held.wait(30)
+        monkeypatch.setattr(lookup._gate._changed, "wait_for", waiting)
+        monkeypatch.setattr(lookup, "_connect", recorded)
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            with lookup._transaction():
+                pytest.fail("entered while another connection held the lock")
+        assert opened == [0.5]
+        assert caught.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        holder.join(30)
+        foreign.execute("ROLLBACK")
+    monkeypatch.setattr(lookup, "_connect", connect)
+    assert lookup.revoked("safe", ISSUER) is False
+
+
+def test_queue_timeout_is_the_sqlite_busy_error(world: World) -> None:
+    """Callers that inspect the error see the same class, text and code as SQLite's own."""
+    lookup = world[4]()
+    with lookup._gate.turn(1):
+        with pytest.raises(sqlite3.OperationalError, match="database is locked") as queued:
+            with lookup._gate.turn(0):
+                pytest.fail("two holders at once")
+    assert queued.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+    assert queued.value.sqlite_errorname == "SQLITE_BUSY"
+
+
+def test_prewarm_read_passes_a_refresh_holding_the_cache(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A long refresh must not make every lookup's prewarm read wait out the limit."""
+    producer, store, _, _, adapter, signed = world
+    reader, writer = adapter(), adapter()
+    reader.refresh(*signed())
+    producer.append_revocation("grant", "late", signer=Signer())
+    entered, release = threading.Event(), threading.Event()
+    original, errors = store.ingest_events, []
+
+    def paused(*args: Any) -> None:
+        """Hold the refresh inside its cache write transaction."""
+        entered.set()
+        assert release.wait(60)
+        original(*args)
+
+    def refresh() -> None:
+        """Keep thread failures visible to the test owner."""
+        try:
+            writer.refresh(*snapshot)
+        except BaseException as error:
+            errors.append(error)
+
+    snapshot = signed()
+    monkeypatch.setattr(store, "ingest_events", paused)
+    # A turn longer than the join below proves the read did not queue.
+    monkeypatch.setattr(MODULE, "CACHE_LOCK_WAIT_SECONDS", 50)
+    worker = threading.Thread(target=refresh, daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(30)
+        done: list[Any] = []
+        read = threading.Thread(target=lambda: done.append(reader._read_snapshot()), daemon=True)
+        read.start()
+        read.join(30)
+        assert done and done[0] is not None
+    finally:
+        release.set()
+        worker.join(60)
+    assert not worker.is_alive() and not errors
+    assert reader.revoked("late", ISSUER) is True
+
+
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt, SystemExit])
+def test_failed_transaction_gives_up_its_turn(world: World, error: type[BaseException]) -> None:
+    """No kind of exception inside a transaction can leave the cache queue occupied."""
+    lookup = world[4]()
+    with pytest.raises(error):
+        with lookup._transaction():
+            raise error("interrupted")
+    with lookup._gate.turn(0) as left:
+        assert left == 0
+
+
+def test_interrupted_wait_neither_takes_nor_frees_the_turn(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An interrupt while queueing leaves the holder's turn alone."""
+    gate = world[4]()._gate
+    with gate.turn(1):
+        with monkeypatch.context() as patch:
+            def interrupted(*_: Any) -> bool:
+                """Model Ctrl+C arriving while the caller waits."""
+                raise KeyboardInterrupt
+
+            patch.setattr(gate._changed, "wait_for", interrupted)
+            with pytest.raises(KeyboardInterrupt):
+                with gate.turn(1):
+                    pytest.fail("entered after an interrupt")
+        with pytest.raises(sqlite3.OperationalError):
+            with gate.turn(0):
+                pytest.fail("the interrupted caller freed someone else's turn")
+    with gate.turn(0):
+        pass
+
+
+def test_reentrant_callback_is_refused_and_leaves_the_queue_free(world: World) -> None:
+    """A callback that breaks the contract by calling back in fails closed, without a hang."""
+    _, _, _, _, adapter, signed = world
+    inner: list[str] = []
+
+    def reenter(*_: Any) -> str:
+        """Try a nested lookup while the outer one holds the turn."""
+        try:
+            lookup.revoked("safe", ISSUER)
+        except MODULE.RevocationUnavailable:
+            inner.append("unavailable")
+        return ""
+
+    lookup = adapter(approval_ref_for=reenter)
+    lookup.refresh(*signed())
+    lookup.revoked("safe", ISSUER)
+    assert inner == ["unavailable"]
+    with lookup._gate.turn(0):
+        pass
+
+
+def test_fork_reset_frees_inherited_turns_of_live_adapters(world: World) -> None:
+    """The child-side reset revives existing adapters and ignores a stale holder's release."""
+    _, _, _, _, adapter, signed = world
+    lookup = adapter()
+    lookup.refresh(*signed())
+    gate = lookup._gate
+    stale = gate.turn(1)
+    stale.__enter__()
+    MODULE._GATES_LOCK.acquire()
+    gate._changed.acquire()
+    MODULE._reset_gates_in_child()
+    assert lookup.revoked("safe", ISSUER) is False
+    assert adapter()._gate is gate
+    with gate.turn(1):
+        stale.__exit__(None, None, None)
+        with pytest.raises(sqlite3.OperationalError):
+            with gate.turn(0):
+                pytest.fail("a turn from before the fork freed the current one")
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "fork"), reason="needs os.fork")
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_forked_child_does_not_inherit_a_busy_queue(world: World) -> None:
+    """Fork while another thread owns the turn and both locks; the child still gets answers."""
+    import os
+    import signal
+
+    _, _, _, _, adapter, signed = world
+    lookup = adapter()
+    lookup.refresh(*signed())
+    ready, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        """Own everything a fork could freeze."""
+        with lookup._gate.turn(1), MODULE._GATES_LOCK, lookup._gate._changed:
+            ready.set()
+            release.wait(60)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    assert ready.wait(30)
+    child = os.fork()
+    if child == 0:
+        code = 1
+        try:
+            signal.alarm(20)
+            existing = lookup.revoked("safe", ISSUER) is False
+            with adapter()._transaction():
+                code = 0 if existing else 2
+        finally:
+            os._exit(code)
+    try:
+        _, status = os.waitpid(child, 0)
+    finally:
+        release.set()
+        holder.join(60)
+    assert os.waitstatus_to_exitcode(status) == 0
+    assert lookup.revoked("safe", ISSUER) is False
+
+
+def refresh_between_prewarm_and_decision(
+    reader: Any, monkeypatch: pytest.MonkeyPatch, refreshes: list[Callable[[], Any]],
+) -> None:
+    """Run one queued refresh after each prewarm, just before the lookup takes the lock."""
+    original = reader._prewarm
+
+    def prewarm(now: datetime) -> None:
+        """Finish the real prewarm, then let another writer publish a newer snapshot."""
+        original(now)
+        if refreshes:
+            refreshes.pop(0)()
+
+    monkeypatch.setattr(reader, "_prewarm", prewarm)
+
+
+def test_refresh_during_a_lookup_never_forces_a_replay_under_the_lock(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A snapshot published after the prewarm is replayed unlocked, in the same lookup."""
+    producer, _, _, _, adapter, signed = world
+    producer.append_revocation("grant", "early", signer=Signer())
+    reader, writer = adapter(), adapter()
+    reader.refresh(*signed())
+    producer.append_revocation("grant", "late", signer=Signer())
+    newer = signed()
+    refresh_between_prewarm_and_decision(reader, monkeypatch, [lambda: writer.refresh(*newer)])
+    lock_free = lock_probe(reader, monkeypatch)
+    checked = dict(reader._event_crypto)
+    assert checked
+    assert reader.revoked("late", ISSUER) is True
+    assert lock_free == [True]
+    # A newer snapshot is not a trust failure, so earlier signature checks stay usable.
+    assert dict(reader._event_crypto) == checked
+
+
+def test_snapshots_that_keep_changing_refuse_the_lookup(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second change during one lookup is a retryable refusal, not an endless loop."""
+    producer, _, _, _, adapter, signed = world
+    reader, writer = adapter(), adapter()
+    reader.refresh(*signed())
+    refreshes: list[Callable[[], Any]] = []
+    for name in ("one", "two"):
+        producer.append_revocation("grant", name, signer=Signer())
+        refreshes.append(lambda snapshot=signed(): writer.refresh(*snapshot))
+    refresh_between_prewarm_and_decision(reader, monkeypatch, refreshes)
+    lock_free = lock_probe(reader, monkeypatch)
+    unavailable(reader)
+    assert refreshes == [] and all(lock_free)
+    assert reader.revoked("two", ISSUER) is True
+
+
+def recorded_waits(
+    lookup: Any, monkeypatch: pytest.MonkeyPatch, cost: float, setup: float = 0.0,
+) -> tuple[list[tuple[str, float]], list[bool]]:
+    """Run the cache on a controlled clock and record the wait each step is allowed.
+
+    While the returned switch is on, every snapshot read, BEGIN and COMMIT costs ``cost``
+    seconds and every connection's setup costs ``setup``. An "open" entry is a connection's
+    lock wait; "read", "begin" and "commit" are the one set immediately before that statement.
+    """
+    clock, waits, recording = [1000.0], [], [True]
+    connect = sqlite3.connect
+
+    class Timed(sqlite3.Connection):
+        """Advance the controlled clock at every statement that could wait."""
+
+        pending: float | None = None
+
+        def execute(self, sql: str, *args: Any) -> sqlite3.Cursor:
+            """Record the wait set for this statement and charge the statement's cost."""
+            if recording[0]:
+                wait, self.pending = self.pending, None
+                if sql.startswith("PRAGMA busy_timeout="):
+                    self.pending = int(sql.partition("=")[2]) / 1000
+                elif sql.startswith("PRAGMA synchronous"):
+                    clock[0] += setup
+                elif sql.startswith(("SELECT raw_state", "BEGIN", "COMMIT")):
+                    if wait is not None:
+                        step = {"SELECT": "read", "BEGIN": "begin", "COMMIT": "commit"}
+                        waits.append((step[sql.split()[0]], wait))
+                    clock[0] += cost
+            return super().execute(sql, *args)
+
+    def timed(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        """Record the wait this connection opens with."""
+        if recording[0]:
+            waits.append(("open", kwargs["timeout"]))
+        return connect(*args, factory=Timed, **kwargs)
+
+    monkeypatch.setattr(MODULE, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(MODULE, "CACHE_LOCK_WAIT_SECONDS", 1.0)
+    monkeypatch.setattr(MODULE.sqlite3, "connect", timed)
+    return waits, recording
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_one_allowance_spans_every_step_of_a_lookup(
+    world: World, monkeypatch: pytest.MonkeyPatch, changed: bool,
+) -> None:
+    """Read, BEGIN, COMMIT and a second attempt each get only what the earlier ones left."""
+    producer, _, _, _, adapter, signed = world
+    reader, writer = adapter(), adapter()
+    reader.refresh(*signed())
+    producer.append_revocation("grant", "late", signer=Signer())
+    newer = signed()
+    waits, recording = recorded_waits(reader, monkeypatch, 0.125)
+
+    def publish() -> None:
+        """Publish a newer snapshot without counting the writer's own waits."""
+        recording[0] = False
+        writer.refresh(*newer)
+        recording[0] = True
+
+    if changed:
+        refresh_between_prewarm_and_decision(reader, monkeypatch, [publish])
+    assert reader.revoked("late", ISSUER) is changed
+    first = [("open", 1.0), ("read", 1.0), ("open", 0.875), ("begin", 0.875), ("commit", 0.75)]
+    second = [("open", 0.625), ("read", 0.625), ("open", 0.5), ("begin", 0.5), ("commit", 0.375)]
+    assert waits == (first + second if changed else first)
+    assert reader._lookup_wait.left is None
+
+
+@pytest.mark.parametrize(("cost", "left"), [(0.625, 0.375), (2.0, 0.0)])
+def test_commit_gets_what_begin_left_of_each_transaction(
+    world: World, monkeypatch: pytest.MonkeyPatch, cost: float, left: float,
+) -> None:
+    """Outside a lookup each transaction has one limit for BEGIN and COMMIT together."""
+    lookup = world[4]()
+    waits, _ = recorded_waits(lookup, monkeypatch, cost)
+    for _ in range(2):
+        with lookup._transaction():
+            pass
+    assert waits == [("open", 1.0), ("begin", 1.0), ("commit", left)] * 2
+
+
+@pytest.mark.parametrize(("setup", "read", "opened", "begin", "commit"), [
+    (0.25, 0.75, 0.625, 0.375, 0.25), (2.0, 0.0, 0.0, 0.0, 0.0),
+])
+def test_connection_setup_leaves_begin_and_read_only_the_remainder(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+    setup: float, read: float, opened: float, begin: float, commit: float,
+) -> None:
+    """Time spent setting a connection up is not offered again to the statement after it."""
+    _, _, _, _, adapter, signed = world
+    reader = adapter()
+    reader.refresh(*signed())
+    waits, _ = recorded_waits(reader, monkeypatch, 0.125, setup)
+    assert reader.revoked("safe", ISSUER) is False
+    assert waits == [("open", 1.0), ("read", read), ("open", opened),
+                     ("begin", begin), ("commit", commit)]
+
+
+def test_commit_blocked_by_a_reader_fails_closed_and_frees_the_turn(world: World) -> None:
+    """A COMMIT timeout refuses the lookup, rolls back and leaves the cache usable."""
+    _, _, now, _, adapter, signed = world
+    lookup = adapter()
+    lookup.refresh(*signed())
+    query = "SELECT at FROM observed_clock"
+    with closing(sqlite3.connect(lookup.cache_path, isolation_level=None)) as other:
+        other.execute("BEGIN")
+        before = other.execute(query).fetchone()
+        now[0] += timedelta(seconds=1)
+        unavailable(lookup)
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            with lookup._transaction() as db:
+                db.execute("UPDATE observed_clock SET at=?", (wire.timestamp(now[0]),))
+        assert caught.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        with lookup._gate.turn(0):
+            pass
+        other.execute("ROLLBACK")
+        assert other.execute(query).fetchone() == before
+    assert lookup.revoked("safe", ISSUER) is False
+
+
+def test_a_large_write_takes_no_exclusive_lock_before_commit(world: World) -> None:
+    """A spilling page cache locks out readers, or waits for them, between BEGIN and COMMIT."""
+    lookup = world[4]()
+    query = "SELECT COUNT(*) FROM verified_snapshot"
+    with lookup._transaction() as db:
+        db.execute("INSERT INTO verified_snapshot VALUES ('other', x'', ?)",
+                   (b"x" * (8 * 1024 * 1024),))
+        # Only an exclusive or pending lock refuses a new reader, and both mean waiting.
+        with closing(sqlite3.connect(lookup.cache_path, timeout=0)) as other:
+            assert other.execute(query).fetchone() == (0,)
