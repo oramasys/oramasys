@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from orama.graph import private_store
 from orama.graph.private_store import prepare_private_directory, validate_private_directory
 from orama.orchestrator_controller import store as store_module
 from orama.orchestrator_controller.ports import (
@@ -2315,6 +2316,48 @@ def test_ic25_drain_method_counts_a_leftover_temporary_file(
         report = store.drain_refusal_spool()
         assert (report.remaining, report.rejected, report.other) == (0, set_aside, 1)
         assert len(store._read_all("audit")) == imported
+    store.close()
+
+
+@pytest.mark.parametrize(("failures", "left"), [(1, 0), (2, 1)], ids=["once", "twice"])
+@pytest.mark.parametrize("name_taken", [False, True], ids=["own-name", "spare-name"])
+def test_ic25_a_saved_record_leaves_no_temporary_name(
+    tmp_path, clock, monkeypatch, failures, left, name_taken,
+) -> None:
+    """IC-25: the POSIX save tries again to remove its old name, and never fails the caller for it.
+
+    If that fails too, the record is still saved once and the operator's report counts the file.
+    """
+    store = _contended_store(tmp_path, clock)
+    real_rename, real_unlink = private_store._rename, os.unlink
+    refused: list[str] = []
+
+    def rename_as_on_posix(*args, **kwargs) -> None:
+        """Run the real hard-link branch, also on Windows."""
+        with monkeypatch.context() as patch:
+            patch.setattr(private_store, "_is_windows", lambda: False)
+            real_rename(*args, **kwargs)
+
+    def refuse_first(path, *args, **kwargs) -> None:
+        """Refuse to remove a temporary name the first ``failures`` times."""
+        if Path(path).name.endswith(".tmp") and len(refused) < failures:
+            refused.append(Path(path).name)
+            raise OSError("busy")
+        real_unlink(path, *args, **kwargs)
+
+    event_id = "event-" + "a" * 32
+    if name_taken:
+        store._ensure_spool_directory()
+        (store._spool / f"{event_id}.json").write_text("other", encoding="utf-8")
+    with monkeypatch.context() as patch:
+        patch.setattr(private_store, "_rename", rename_as_on_posix)
+        patch.setattr(os, "unlink", refuse_first)
+        store._spool_refusal(event_id, actor="agent-0", action="claim", outcome="refused:capability.invalid")
+    assert len(refused) == failures
+    assert len(list(store._spool.glob(".event-*.tmp"))) == left
+    report = store.drain_refusal_spool()
+    assert (report.remaining, report.rejected, report.other) == (0, int(name_taken), left)
+    assert len(store._read_all("audit")) == 1
     store.close()
 
 

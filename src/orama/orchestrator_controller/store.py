@@ -1036,6 +1036,8 @@ class ControllerStore:
                     safe_replace(temporary, self._spool / f"{event_id}.json", durable=True, overwrite=False)
                 except FileExistsError:
                     safe_replace(temporary, self._spare_path(event_id), durable=True, overwrite=False)
+                with suppress(OSError):  # the record is saved, so this must not fail the caller
+                    temporary.unlink()  # usually gone; on POSIX ``safe_replace`` can leave it
             except OSError:
                 with suppress(OSError):
                     temporary.unlink()  # the caller gets controller.busy, not the refusal
