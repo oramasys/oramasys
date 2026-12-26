@@ -32,4 +32,4 @@ jobs:
       - name: Exercise bounded replacement and lock-cleanup semantics
         env:
           PYTHONPATH: src
-        run: python -m pytest -q src/tests/test_private_store.py -k 'safe_replace or nonce_lock_failure or acl_policy'
+        run: python -m pytest -q src/tests/test_private_store.py -k 'safe_replace or nonce_lock_failure or acl_policy or windows_sidecar or windows_unsafe_sidecar'
