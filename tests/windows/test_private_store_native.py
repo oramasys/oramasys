@@ -4,10 +4,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import subprocess
+from typing import Any
 
 import pytest
 
-from orama.graph.private_store import _check_windows_ownership, prepare_private_store
+from orama.graph.private_store import _check_windows_ownership, prepare_private_store, safe_replace
 from orama.graph.windows_private import WindowsSecurity
 
 
@@ -213,3 +214,54 @@ def test_default_dacl_root_passes_private_acl(tmp_path: Path) -> None:
         assert WindowsSecurity().private_acl(default_root) is True
     finally:
         shutil.rmtree(default_root, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs the native Windows rename")
+def test_durable_safe_replace_on_windows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A durable replace is the native write-through move: it replaces, retries and reports errors."""
+    def plain_replace(src: Any, dst: Any) -> None:
+        """Fail if the call falls back to a rename without write-through."""
+        raise AssertionError("plain os.replace used")
+
+    monkeypatch.setattr(os, "replace", plain_replace)
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.write_text("new", encoding="utf-8")
+    dst.write_text("old", encoding="utf-8")
+    slept: list[float] = []
+    with dst.open(encoding="utf-8") as held:  # an open target denies the replacement
+
+        def release(delay: float) -> None:
+            """Close the target during the first wait, as a passing scanner would."""
+            slept.append(delay)
+            held.close()
+
+        safe_replace(src, dst, durable=True, _sleep=release)
+    assert len(slept) == 1
+    assert dst.read_text(encoding="utf-8") == "new" and not src.exists()
+    with pytest.raises(FileNotFoundError):
+        safe_replace(src, dst, durable=True, _sleep=slept.append)
+    assert len(slept) == 1 and dst.read_text(encoding="utf-8") == "new"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs the native Windows rename")
+def test_durable_safe_replace_passes_the_write_through_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The native call gets WRITE_THROUGH, and REPLACE_EXISTING only when it may overwrite."""
+    from orama.graph import windows_private
+
+    flags: list[int] = []
+
+    class Kernel:
+        """Record the flags in place of kernel32."""
+
+        @staticmethod
+        def MoveFileExW(src: str, dst: str, flag: int) -> int:
+            """Report success without moving anything."""
+            flags.append(flag)
+            return 1
+
+    monkeypatch.setattr(windows_private.ctypes, "WinDLL", lambda *args, **options: Kernel)
+    safe_replace(tmp_path / "src", tmp_path / "dst", durable=True)
+    safe_replace(tmp_path / "src", tmp_path / "dst", durable=True, overwrite=False)
+    assert flags == [0x1 | 0x8, 0x8]

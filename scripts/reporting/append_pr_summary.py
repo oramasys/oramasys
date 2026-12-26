@@ -144,6 +144,13 @@ def _merge_follow_up(current_body: str, title: str, append_block: str) -> str:
     return current_body + follow_up
 
 
+def _temp_path(prefix: str) -> Path:
+    """Create an empty temp file and close it: Windows cannot unlink an open one."""
+    descriptor, name = tempfile.mkstemp(prefix=prefix)
+    os.close(descriptor)
+    return Path(name)
+
+
 def run_append(
     repo: str,
     pr: str,
@@ -177,10 +184,10 @@ def run_append(
         append_block = message or ""
 
     grant_finalized = False
-    remote_tmp = Path(tempfile.mkstemp(prefix="pr-remote-")[1])
-    prewrite_tmp = Path(tempfile.mkstemp(prefix="pr-prewrite-")[1])
-    postwrite_tmp = Path(tempfile.mkstemp(prefix="pr-postwrite-")[1])
-    out = Path(tempfile.mkstemp(prefix="pr-out-")[1])
+    remote_tmp = _temp_path("pr-remote-")
+    prewrite_tmp = _temp_path("pr-prewrite-")
+    postwrite_tmp = _temp_path("pr-postwrite-")
+    out = _temp_path("pr-out-")
 
     def _cleanup() -> None:
         if not grant_finalized:
@@ -189,7 +196,9 @@ def run_append(
             path.unlink(missing_ok=True)
 
     try:
-        remote_tmp.write_text(_gh_view_body(gh, repo, pr), encoding="utf-8")
+        remote_tmp.write_text(
+            _gh_view_body(gh, repo, pr), encoding="utf-8", newline="\n"
+        )
         current_body_digest = sha256_canonical_file(remote_tmp)
         remote_body = remote_tmp.read_text(encoding="utf-8")
 
@@ -224,7 +233,7 @@ def run_append(
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         safe_slug = repo.replace("/", "-")
         backup_path = backup_dir / f"{safe_slug}-pr{pr}-{ts}.md"
-        backup_path.write_text(remote_body + "\n", encoding="utf-8")
+        backup_path.write_text(remote_body + "\n", encoding="utf-8", newline="\n")
         print(f"backup: {backup_path}")
 
         if _count_substring(remote_body, CURSOR_BODY_END) > 1:
@@ -256,7 +265,9 @@ def run_append(
             return 1
 
         # Guard 2: digest immediately before write.
-        prewrite_tmp.write_text(_gh_view_body(gh, repo, pr), encoding="utf-8")
+        prewrite_tmp.write_text(
+            _gh_view_body(gh, repo, pr), encoding="utf-8", newline="\n"
+        )
         if sha256_canonical_file(prewrite_tmp) != current_body_digest:
             guard_trace("PR_BODY_E_STALE_PREWRITE")
             print(
@@ -266,7 +277,8 @@ def run_append(
             )
             return 1
 
-        out.write_text(merged + "\n", encoding="utf-8")
+        # LF explicitly: the Windows default is CRLF, which --body-file would upload.
+        out.write_text(merged + "\n", encoding="utf-8", newline="\n")
         _gh_edit_body(gh, repo, pr, out)
 
         # Mark remote_applied immediately once the write is accepted — BEFORE
@@ -280,7 +292,9 @@ def run_append(
             )
             return 1
 
-        postwrite_tmp.write_text(_gh_view_body(gh, repo, pr), encoding="utf-8")
+        postwrite_tmp.write_text(
+            _gh_view_body(gh, repo, pr), encoding="utf-8", newline="\n"
+        )
         if sha256_canonical_file(postwrite_tmp) != sha256_canonical_file(out):
             guard_trace("PR_BODY_E_POSTWRITE_MISMATCH")
             print(

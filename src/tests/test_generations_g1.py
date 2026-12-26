@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.symlink_support import symlink_or_skip
 from orama.compat.manifest import canonical_digest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -285,8 +286,8 @@ def test_the_verifier_refuses_tampered_generations(
         (folder / "generation.json").write_text(json.dumps(record))
     elif mutation == "symlink":
         target.unlink()
-        target.symlink_to(
-            GENERATIONS / generation / "inputs/compatibility-manifest.v3.json"
+        symlink_or_skip(
+            target, GENERATIONS / generation / "inputs/compatibility-manifest.v3.json"
         )
     elif mutation == "traversal":
         record["inventory"][0]["path"] = "../escape.json"

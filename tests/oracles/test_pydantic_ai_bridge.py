@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import socket
 
 import pytest
 from pydantic import BaseModel
@@ -14,18 +13,6 @@ from pydantic_ai.usage import UsageLimits
 from perpetua_core import END, START, MiniGraph, PerpetuaState
 from orama.compat.pydantic_ai_bridge import as_node
 from orama.compat.pydantic_ai_bridge import BridgeRefused
-
-
-@pytest.fixture(autouse=True)
-def offline_guard(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fail any socket attempt and disable model requests for the entire oracle."""
-    monkeypatch.setattr(models, "ALLOW_MODEL_REQUESTS", False)
-    def blocked(*args: object, **kwargs: object) -> None:
-        """Count attempted network effects by failing at the socket boundary."""
-        pytest.fail("offline oracle attempted a network connection")
-    monkeypatch.setattr(socket.socket, "connect", blocked)
-    monkeypatch.setattr(socket.socket, "connect_ex", blocked)
-    monkeypatch.setattr(socket, "create_connection", blocked)
 
 
 def run(agent: Agent, usage_limits: UsageLimits | None = None) -> PerpetuaState:

@@ -2,15 +2,15 @@
 
 Usage: check_harness_consumer_drift.py <C> <H> [--repo DIR]
 
-Qualification tests the consumer at C using the harness at H. That is only sound when
-``C`` is an ancestor of ``H`` and ``git diff C..H`` touches nothing the consumer's runtime
-depends on. Allowed paths are the requirements, scripts, workflows and tests. Anything under
+Qualification tests the consumer at C using the harness at H. That is only sound when the files
+of the two commits differ in nothing the consumer's runtime depends on. Their histories do not
+matter: a rewritten branch with the same files is the same harness. Allowed paths are the requirements, scripts, workflows and tests. Anything under
 ``src/orama/``, ``pyproject.toml`` or any path not listed is refused, which forces C to be
-re-selected and the freeze recomputed. The checkout must retain history for both revisions and
-their merge base (the final-producers workflow uses ``fetch-depth: 0``).
+re-selected and the freeze recomputed. The checkout must hold both commits (the final-producers
+workflow uses ``fetch-depth: 0``); one that is missing is an error, never a pass.
 Compares COMMITTED C and H only; it says nothing about checkout cleanliness, so the final runner
-must also check staged and untracked contamination. Prints a JSON verdict (C, H, the classified
-paths). Exit 0 allowed, 1 refused, 2 usage or git error.
+must also check staged and untracked contamination. Prints a JSON verdict (the full ids of
+C and H, the classified paths). Exit 0 allowed, 1 refused, 2 usage or git error.
 """
 from __future__ import annotations
 
@@ -45,46 +45,34 @@ def permitted(classified: dict[str, list[str]]) -> bool:
     return not classified["forbidden"] and not classified["unclassified"]
 
 
-def _is_shallow(repo: str) -> bool:
-    """True when ``repo`` is a shallow clone, where ancestry can look falsely absent."""
-    done = subprocess.run(
-        ["git", "-C", repo, "rev-parse", "--is-shallow-repository"],
-        capture_output=True, check=False,
-    )
-    return done.returncode == 0 and done.stdout.strip() == b"true"
+def _git(repo: str, *args: str) -> subprocess.CompletedProcess[bytes]:
+    """Run git on the real objects: a local ``git replace`` must not change the verdict."""
+    return subprocess.run(["git", "--no-replace-objects", "-C", repo, *args],
+                          capture_output=True, check=False)
+
+
+def commit_id(repo: str, label: str, revision: str) -> str:
+    """Return the full id of the commit ``revision`` names; refuse anything else."""
+    if not revision or revision.startswith("-"):
+        raise RuntimeError(f"{label} revision must be non-empty and must not start with '-'")
+    done = _git(repo, "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}")
+    if done.returncode != 0:
+        raise RuntimeError(f"{label} is not a commit in this checkout (fetch it first): {revision}")
+    return done.stdout.decode("ascii").strip()
 
 
 def changed_paths(repo: str, consumer: str, harness: str) -> list[str]:
-    """Return the canonical changed-path inventory between two commits.
+    """Return every path whose content or mode differs between the trees of two commits.
 
-    ``consumer`` must be an ancestor of ``harness``: a directional diff cannot prove soundness
-    across divergent histories. The inventory must not depend on local presentation or
-    configuration: NUL-delimited names (no quoting, no newline splitting), submodule changes never
-    ignored even when the user's ``diff.ignoreSubmodules`` says otherwise, no rename folding, no
-    external diff or textconv.
+    Both trees are compared whole, so a change on either side of a fork is listed. The inventory
+    must not depend on local presentation or configuration: NUL-delimited names (no quoting, no
+    newline splitting), submodule changes never ignored even when the user's
+    ``diff.ignoreSubmodules`` says otherwise, no rename folding, no external diff or textconv.
     """
-    for label, revision in (("consumer", consumer), ("harness", harness)):
-        if not revision or revision.startswith("-"):
-            raise RuntimeError(f"{label} revision must be non-empty and must not start with '-'")
-    ancestry = subprocess.run(
-        ["git", "-C", repo, "merge-base", "--is-ancestor", consumer, harness],
-        capture_output=True, check=False,
-    )
-    if ancestry.returncode == 1:
-        if _is_shallow(repo):
-            raise RuntimeError(
-                "cannot prove consumer is an ancestor of harness in a shallow checkout "
-                "(fetch full history)")
-        raise RuntimeError("consumer is not an ancestor of harness")
-    if ancestry.returncode != 0:
-        detail = ancestry.stderr.decode("utf-8", "replace").strip()[:200]
-        raise RuntimeError(f"git merge-base failed: {detail}")
-    done = subprocess.run(
-        ["git", "-C", repo, "-c", "diff.ignoreSubmodules=none", "-c", "diff.renames=false",
-         "-c", "core.quotePath=false", "diff", "--name-only", "-z", "--no-renames",
-         "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", f"{consumer}..{harness}"],
-        capture_output=True, check=False,
-    )
+    done = _git(
+        repo, "-c", "diff.ignoreSubmodules=none", "-c", "diff.renames=false",
+        "-c", "core.quotePath=false", "diff", "--name-only", "-z", "--no-renames",
+        "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", consumer, harness, "--")
     if done.returncode != 0:
         raise RuntimeError(f"git diff failed: {done.stderr.decode('utf-8', 'replace').strip()[:200]}")
     return [name.decode("utf-8", "surrogateescape") for name in done.stdout.split(b"\0") if name]
@@ -104,8 +92,9 @@ def main(argv: Sequence[str]) -> int:
     if len(args) != 2:
         print(__doc__, file=sys.stderr)
         return 2
-    consumer, harness = args
     try:
+        consumer, harness = (commit_id(repo, label, revision)
+                             for label, revision in zip(("consumer", "harness"), args, strict=True))
         classified = classify(changed_paths(repo, consumer, harness))
     except (RuntimeError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)

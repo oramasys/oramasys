@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.bash_support import launchable, needs_bash
+
 ROOT = Path(__file__).resolve().parents[2]
 APPEND_PY = ROOT / "scripts" / "reporting" / "append_pr_summary.py"
 GRANT_LIB = ROOT / "scripts" / "reporting" / "grant_lib.py"
@@ -65,7 +67,7 @@ def ledgered_gh(tmp_path: Path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     body_file = tmp_path / "remote_body.txt"
-    body_file.write_text(ORIGINAL_BODY, encoding="utf-8")
+    body_file.write_bytes(ORIGINAL_BODY.encode("utf-8"))
     ledger = tmp_path / "ledger.txt"
     ledger.write_text("", encoding="utf-8")
     count_file = tmp_path / "view_count.txt"
@@ -110,9 +112,10 @@ fi
 exit 0
 """,
         encoding="utf-8",
+        newline="\n",
     )
     gh.chmod(0o755)
-    return gh, body_file, ledger
+    return launchable(gh), body_file, ledger
 
 
 def _mint_grant(gh_bin: Path, append: Path, tmp_path: Path) -> dict[str, str]:
@@ -120,6 +123,7 @@ def _mint_grant(gh_bin: Path, append: Path, tmp_path: Path) -> dict[str, str]:
         "PR_BODY_GRANT_HMAC_SECRET": "ledger-secret",
         "GH_BIN": str(gh_bin),
         "HOME": str(tmp_path),
+        "USERPROFILE": str(tmp_path),  # Path.home() on Windows
     }
     mint = _run(
         [
@@ -139,6 +143,7 @@ def _mint_grant(gh_bin: Path, append: Path, tmp_path: Path) -> dict[str, str]:
     return env
 
 
+@needs_bash
 @pytest.mark.parametrize(
     "code", sorted(REQUIRED_CHECKPOINTS), ids=sorted(REQUIRED_CHECKPOINTS)
 )
@@ -185,6 +190,7 @@ def test_required_integrity_checkpoint_is_reachable_at_runtime(
     )
 
 
+@needs_bash
 def test_stale_detection_leaves_the_remote_body_untouched(ledgered_gh, tmp_path: Path):
     gh_bin, body_file, ledger = ledgered_gh
     append = tmp_path / "note.md"
@@ -227,6 +233,7 @@ def test_manifest_and_implementation_agree_in_both_directions():
     )
 
 
+@needs_bash
 def test_postwrite_mismatch_does_not_release_the_grant_reservation(
     ledgered_gh, tmp_path: Path
 ):
@@ -263,6 +270,7 @@ def test_postwrite_mismatch_does_not_release_the_grant_reservation(
     assert entry.get("remote_applied") is True
 
 
+@needs_bash
 def test_happy_path_appends_follow_up(ledgered_gh, tmp_path: Path):
     gh_bin, body_file, ledger = ledgered_gh
     append = tmp_path / "note.md"
@@ -288,6 +296,35 @@ def test_happy_path_appends_follow_up(ledgered_gh, tmp_path: Path):
     assert "operator note" in remote
     assert "original operator summary" in remote
     assert ledger.read_text(encoding="utf-8").count("edit_attempt") == 1
+
+
+@needs_bash
+def test_non_ascii_body_keeps_utf8_and_lf_and_leaves_no_temp_files(
+    ledgered_gh, tmp_path: Path
+):
+    """Runs under the platform's default locale and newline conventions."""
+    gh_bin, body_file, _ledger = ledgered_gh
+    original = f"## Summary\n\nr\u00e9sum\u00e9 \u2014 \u2713\n{CURSOR_END}"
+    body_file.write_bytes(original.encode("utf-8"))
+    append = tmp_path / "note.md"
+    append.write_text("operator note \u2192 done", encoding="utf-8")
+    env = _mint_grant(gh_bin, append, tmp_path)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    env.update(dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(scratch)))
+
+    proc = _run(
+        [sys.executable, str(APPEND_PY), "owner/repo", "99", "--file", str(append),
+         "--title", "Follow-up: test"],
+        env=env,
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    remote = body_file.read_bytes()
+    assert b"\r" not in remote
+    assert "r\u00e9sum\u00e9 \u2014 \u2713".encode("utf-8") in remote
+    assert "operator note \u2192 done".encode("utf-8") in remote
+    assert list(scratch.glob("pr-*")) == []
 
 
 def test_gh_not_routed_via_telos_is_documented():

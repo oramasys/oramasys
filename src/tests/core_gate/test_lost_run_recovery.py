@@ -26,10 +26,14 @@ from orama.graph.run_control import RunControl, TerminalOutcome, TerminalReceipt
 
 ROOT = Path(__file__).resolve().parents[3]
 OWNER = "control-plane"
+# SIGKILL on POSIX. Windows has no SIGKILL: os.kill() there calls TerminateProcess with this value as the
+# exit code, and 9 (unlike kill()'s fixed 1) cannot be mistaken for an ordinary interpreter failure.
+_KILL_SIGNAL = getattr(signal, "SIGKILL", 9)
+_KILLED_RETURNCODE = _KILL_SIGNAL if os.name == "nt" else -_KILL_SIGNAL
 
 CHILD = textwrap.dedent(
     """
-    import asyncio, signal, sys
+    import asyncio, sys, time
     from pathlib import Path
     from perpetua_core import END, START, MiniGraph, PerpetuaState
     from orama.graph.admission import AdmissionRequirements
@@ -43,7 +47,8 @@ CHILD = textwrap.dedent(
 
     def mark(name):
         print(name, flush=True)
-        signal.pause()
+        while True:  # block until the parent kills us
+            time.sleep(60)
 
     class Delivery:
         def __init__(self, run_id):
@@ -119,7 +124,7 @@ def _run_child(tmp_path: Path, window: str) -> tuple[str, str | None, int | None
     except queue.Empty:
         pass
     if process.poll() is None and marker not in (None, "COMPLETED"):
-        os.kill(process.pid, signal.SIGKILL)
+        os.kill(process.pid, _KILL_SIGNAL)
     try:
         process.wait(timeout=15)
     except subprocess.TimeoutExpired:
@@ -168,7 +173,7 @@ def _lease_rows(tmp_path: Path) -> list[tuple[str, int]]:
 def test_a_run_killed_in_its_node_gets_a_conservative_terminal_without_replay(tmp_path: Path) -> None:
     """Real SIGKILL inside the node after durable START: unknown terminal, unresolved attempt, no replay."""
     run_id, marker, returncode = _run_child(tmp_path, "in-node")
-    assert marker == "IN-NODE" and returncode == -signal.SIGKILL
+    assert marker == "IN-NODE" and returncode == _KILLED_RETURNCODE
     ledger, control = _open(tmp_path)
     assert control.terminal_receipt(run_id) is None  # the reported gap: no terminal exists
 

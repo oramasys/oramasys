@@ -21,8 +21,10 @@ mutable name, not the old consumer, and not a synthetic PR merge SHA.
 
 The registered workflow `final-producers.yml` dispatches this additive lane when
 `packet=effect`. Its default stays `legacy`. PR runs of the additive workflow
-always rehearse, even if an approval is present. Rehearsal artifacts must say
-`evidence=false`; a green rehearsal never constitutes approval.
+never select evidence, even if an approval is present. They rehearse, or skip
+with a warning when the harness has drifted from the frozen consumer; neither is
+evidence. Rehearsal artifacts must say `evidence=false`; a green rehearsal never
+constitutes approval.
 
 ```bash
 gh workflow run final-producers.yml --repo oramasys/oramasys \

@@ -1,6 +1,7 @@
 """Local gh helper: one transport LF, and a timeout that still exits."""
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -24,8 +25,20 @@ def test_default_timeout_is_two_minutes():
 
 
 def test_run_gh_timeout_exits(tmp_path: Path):
-    gh = tmp_path / "gh"
-    gh.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
-    gh.chmod(0o755)
+    if os.name == "nt":
+        # One native process, like gh.exe. A .cmd shim would leave a grandchild that
+        # survives the kill and holds the pipes open.
+        command = [sys._base_executable, "-c", "import time; time.sleep(30)"]
+    else:
+        gh = tmp_path / "gh"
+        gh.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+        gh.chmod(0o755)
+        command = [str(gh)]
     with pytest.raises(SystemExit, match="timed out after 0.05s"):
-        run_gh([str(gh)], timeout=0.05)
+        run_gh(command, timeout=0.05)
+
+
+def test_run_gh_decodes_utf8_whatever_the_locale():
+    """gh writes UTF-8; a Windows ANSI code page must not be used to read it."""
+    emit = "import sys; sys.stdout.buffer.write('r\\u00e9 \\u2014 \\u2713'.encode('utf-8'))"
+    assert run_gh([sys.executable, "-c", emit]).stdout == "r\u00e9 \u2014 \u2713"

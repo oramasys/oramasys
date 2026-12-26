@@ -9,6 +9,7 @@ a unit test here.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -136,8 +137,10 @@ def test_oramasys_import_graph_has_no_nacl_and_no_phylax() -> None:
         "print('OK')\n"
     )
     src = str(Path(__file__).resolve().parents[1])
+    # Windows cannot initialise sockets (imported by asyncio) without SYSTEMROOT.
+    system_root = {k: v for k, v in os.environ.items() if k.upper() == "SYSTEMROOT"}
     out = subprocess.run(
-        [sys.executable, "-c", code], env={"PYTHONPATH": src, "PATH": ""},
+        [sys.executable, "-c", code], env={"PYTHONPATH": src, "PATH": "", **system_root},
         capture_output=True, text=True, check=True,
     )
     assert out.stdout.strip() == "OK"

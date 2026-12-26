@@ -10,9 +10,10 @@ Order is fixed and every step precedes any task or idempotency lookup (IC-3, IC-
    principal, operation, task scope, audience, revocation and expiry (``401``/``403``);
 5. the atomic store transition (``404``/``409`` or a receipt).
 
-Any port that raises or answers with something unusable is a denial. Every refusal is
-audited with an opaque principal (or ``unknown``), the operation and the code, never with
-proof material (IC-25).
+Any port that raises or answers with something unusable is a denial. Every refusal after the
+transport check is audited with an opaque principal (or ``unknown``), the operation and the
+code, never with proof material (IC-25). Refusals before it (steps 1 and 2) come from callers
+nobody has verified, so they share one audit record per store until an operator reviews it.
 """
 from __future__ import annotations
 
@@ -90,16 +91,20 @@ class ControllerService:
         Doc 68-only behavior.
         """
         operation, principal_hint = _hints(body)
+        transport_verified = False
         try:
             request = ClaimRequest.from_mapping(body)
             self._check_transport(transport)
+            transport_verified = True
             if header is not None:
                 request = request.with_header(header, header_validator)
             self._check_round_projection(request)
             admission = self._check_capability(request)
             return self._store.apply_admitted(request, admission)
         except ClaimRefused as refusal:
-            self._store.record_refusal(operation, principal_hint, refusal.code)
+            self._store.record_refusal(
+                operation, principal_hint, refusal.code, transport_verified=transport_verified
+            )
             raise
 
     def _check_round_projection(self, request: ClaimRequest) -> None:

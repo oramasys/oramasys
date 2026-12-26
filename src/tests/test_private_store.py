@@ -576,6 +576,7 @@ def test_windows_sidecar_deleted_by_a_closing_peer_is_absent_not_unsafe(
 
     monkeypatch.setattr(ps_mod, check, lookup)
     assert prepare_private_store(store) == store
+    assert not sidecar.exists()
 
 
 @pytest.mark.parametrize("safe", [True, False])
@@ -604,6 +605,7 @@ def test_windows_sidecar_replaced_during_the_check_is_validated_itself(
     else:
         with pytest.raises(PermissionError, match="owned by the current user"):
             prepare_private_store(store)
+    assert not replacement.exists()
 
 
 @pytest.mark.parametrize("settles", [True, False])
@@ -758,15 +760,17 @@ def test_windows_sidecar_that_never_settles_is_refused(
 
     store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
     lookups: list[Path] = []
+    # All exist beforehand: a file created later could be given the number of a replaced one.
+    replacements = [tmp_path / f"replacement-{number}" for number in range(ps_mod._SIDECAR_TRIES)]
+    for replacement in replacements:
+        replacement.touch()
 
     def lookup(path: Path) -> bool:
         """Replace the sidecar with another unsafe file on every lookup."""
         if Path(path) != sidecar:
             return True
+        os.replace(replacements[len(lookups)], sidecar)
         lookups.append(path)
-        replacement = tmp_path / f"replacement-{len(lookups)}"
-        replacement.touch()
-        os.replace(replacement, sidecar)
         return False
 
     waits: list[float] = []
@@ -1002,6 +1006,84 @@ def _refuse_sidecar_owner(
 
     monkeypatch.setattr(ps_mod, "_check_windows_ownership", lookup)
     return lookups
+
+
+def _describe_sidecar(
+    monkeypatch: pytest.MonkeyPatch, sidecar: Path, script: dict[int, Any], always: dict[str, int]
+) -> list[int]:
+    """Alter or deny the validator's numbered ``lstat`` reads of the sidecar; return their count."""
+    import orama.graph.private_store as ps_mod
+
+    real_lstat = os.lstat
+    calls: list[int] = []
+
+    def lstat(path: Any, **kwargs: Any) -> Any:
+        """Apply ``always`` and this read's entry, which may be an error to raise."""
+        status = real_lstat(path, **kwargs)
+        if Path(path) != sidecar:
+            return status
+        calls.append(len(calls) + 1)
+        change = script.get(calls[-1], {})
+        if isinstance(change, OSError):
+            raise change
+        fields = {name: getattr(status, name) for name in dir(status) if name.startswith("st_")}
+        return SimpleNamespace(**{**fields, **always, **change})
+
+    _stub_link_probes(monkeypatch)
+    monkeypatch.setattr(ps_mod.os, "lstat", lstat)
+    monkeypatch.setattr(ps_mod.time, "sleep", lambda seconds: None)
+    return calls
+
+
+@pytest.mark.parametrize("path", ["confirmation", "denial-then-first-read", "other-file"])
+def test_windows_unsafe_sidecar_stays_refused_across_an_unclear_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """Only the file's absence ends a refusal; every later lookup here would wrongly pass."""
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    other = {"st_ino": os.lstat(sidecar).st_ino + 1}
+    script: dict[int, Any] = {
+        "confirmation": {2: {"st_ino": 0}},
+        "denial-then-first-read": {2: _denial(5), 3: {"st_ino": 0}},
+        "other-file": {2: other, 3: other},
+    }[path]
+    _refuse_sidecar_owner(monkeypatch, sidecar, 1)
+    calls = _describe_sidecar(monkeypatch, sidecar, script, {})
+    with pytest.raises(PermissionError, match="owned by the current user"):
+        prepare_private_store(store)
+    assert len(calls) == (4 if path == "confirmation" else 6)
+
+
+def test_windows_sidecar_with_no_hard_link_count_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stable identity with zero links is not a file with exactly one name."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+    calls = _describe_sidecar(monkeypatch, sidecar, {}, {"st_nlink": 0})
+    with pytest.raises(PermissionError, match="exactly one hard link"):
+        prepare_private_store(store)
+    assert len(calls) == 2 * ps_mod._SIDECAR_TRIES
+
+
+def test_windows_sidecar_absence_is_read_from_its_status_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lookup that reports a missing path does not prove that the sidecar is gone."""
+    import orama.graph.private_store as ps_mod
+
+    store, sidecar = _store_with_sidecar(tmp_path, monkeypatch, "-wal")
+
+    def lookup(path: Path) -> bool:
+        """Fail the sidecar's lookup with the error that an absent file would give."""
+        if Path(path) == sidecar:
+            raise FileNotFoundError("lookup failed")
+        return True
+
+    monkeypatch.setattr(ps_mod, "_check_windows_ownership", lookup)
+    with pytest.raises(FileNotFoundError, match="lookup failed"):
+        prepare_private_store(store)
 
 
 def test_windows_sidecar_without_any_identity_is_refused_as_unconfirmable(
@@ -1240,6 +1322,20 @@ def test_safe_replace_succeeds_on_first_try(tmp_path: Path) -> None:
     assert not src.exists()
 
 
+@pytest.mark.parametrize("durable", [False, True])
+def test_safe_replace_without_overwrite_keeps_an_existing_file(tmp_path: Path, durable: bool) -> None:
+    """The name is taken only if it is free; otherwise both files stay as they were."""
+    src, dst = tmp_path / "src.txt", tmp_path / "dst.txt"
+    src.write_text("mine", encoding="utf-8")
+    dst.write_text("theirs", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        safe_replace(src, dst, durable=durable, overwrite=False)
+    assert (src.read_text(encoding="utf-8"), dst.read_text(encoding="utf-8")) == ("mine", "theirs")
+    dst.unlink()
+    safe_replace(src, dst, durable=durable, overwrite=False)
+    assert dst.read_text(encoding="utf-8") == "mine" and not src.exists()
+
+
 @pytest.mark.parametrize("windows,error", [
     (True, FileNotFoundError(errno.ENOENT, "missing source")),
     (True, OSError(errno.EXDEV, "cross-device")),
@@ -1470,3 +1566,12 @@ def test_grant_lib_cross_platform_locking(
     assert locked_calls[0][2] == 1
     assert locked_calls[1][1] == FakeMsvcrt.LK_UNLCK
     assert locked_calls[1][2] == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX callers flush the directory instead")
+def test_durable_safe_replace_is_a_plain_replace_on_posix(tmp_path: Path) -> None:
+    """The durable option changes only the Windows call."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.write_text("new", encoding="utf-8")
+    safe_replace(src, dst, durable=True)
+    assert dst.read_text(encoding="utf-8") == "new" and not src.exists()

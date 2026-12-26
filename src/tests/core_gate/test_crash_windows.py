@@ -21,17 +21,14 @@ import pytest
 from orama.graph.execution_guard import LeaseFenced, StepLedger
 from orama.graph.run_control import RunControl
 
-pytestmark = pytest.mark.skipif(
-    sys.platform == "win32" or not hasattr(signal, "SIGKILL"),
-    reason="needs POSIX SIGKILL and signal.pause",
-)
-
+# SIGKILL on POSIX. Windows has no SIGKILL: os.kill() there calls TerminateProcess with this value.
+_KILL_SIGNAL = getattr(signal, "SIGKILL", 9)
 SRC_DIR = str(Path(__file__).resolve().parents[2])
 DEADLINE_SECONDS = 15.0
 
 CHILD = textwrap.dedent(
     """
-    import asyncio, signal, sys
+    import asyncio, sys, time
     from pathlib import Path
     sys.path.insert(0, sys.argv[1])
     from perpetua_core import END, START, MiniGraph, PerpetuaState
@@ -40,7 +37,8 @@ CHILD = textwrap.dedent(
 
     def hold(marker):
         print(marker, flush=True)
-        signal.pause()
+        while True:  # block until the parent kills us
+            time.sleep(60)
 
     class Delivery:
         def __init__(self, run_id):
@@ -115,7 +113,7 @@ def _run_child(tmp_path: Path, window: str, *, kill: bool) -> tuple[str, str | N
         try:
             run_id, marker = _read_until_marker(proc)
             if proc.poll() is None and kill:
-                os.kill(proc.pid, signal.SIGKILL)
+                os.kill(proc.pid, _KILL_SIGNAL)
             proc.wait(timeout=DEADLINE_SECONDS)
         finally:
             if proc.poll() is None:

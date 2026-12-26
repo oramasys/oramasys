@@ -14,8 +14,18 @@ on:
     paths:
       - "requirements/effect-qualification/**"
       - ".github/workflows/final-producers-effect.yml"
+      - "scripts/build_provenance.py"
+      - "scripts/check_harness_consumer_drift.py"
+      - "scripts/collection_gate.py"
       - "scripts/final_set_install_plan.py"
+      - "scripts/install_with_retry.py"
+      - "scripts/qualification_approval.py"
+      - "scripts/qualification_freeze.py"
+      - "scripts/run_installed_qualification_suite.py"
+      - "scripts/run_qualification_scenarios.py"
+      - "scripts/stamp_evidence_status.py"
       - "scripts/validate_coverage_packet.py"
+      - "scripts/verify_installed_identity.py"
       - "src/tests/test_effect_qualification_packet.py"
 permissions:
   contents: read
@@ -25,24 +35,47 @@ jobs:
   freeze-gate:
     runs-on: ubuntu-latest
     outputs:
-      mode: ${{ steps.freeze.outputs.mode }}
-      approval_binding: ${{ steps.freeze.outputs.approval_binding }}
+      mode: ${{ steps.approval.outputs.mode || steps.freeze.outputs.mode }}
+      approval_binding: ${{ steps.approval.outputs.approval_binding }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+      # This step runs code from the checkout, on pull_request the pull request's own, so
+      # it gets no token. Evidence is only proposed here; the approval step publishes it.
       - id: freeze
         name: Select evidence, rehearsal or skip
         env:
           DISPATCH_FREEZE_RECORD: ${{ inputs.freeze_record }}
           REHEARSAL: ${{ inputs.rehearsal }}
-          GITHUB_TOKEN: ${{ github.token }}
-          QUALIFICATION_REPOSITORY: ${{ github.repository }}
-          QUALIFICATION_PULL_REQUEST: "81"
         run: |
           set -eu
           mode=skip
-          if [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$REHEARSAL" = true ]; then
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # Rehearse only while the frozen consumer still covers this harness. Exit 1 alone
+            # is not a refusal (an uncaught exception also exits 1), so the verdict must agree.
+            # The checker and this workflow both come from the pull request, so a skip is its
+            # own claim. A check added here could be edited the same way; the warning says so, and
+            # trusted-drift-gate.yml checks it from main. With -I no other file replaces a module.
+            drift_status=0
+            verdict="$(python -I scripts/check_harness_consumer_drift.py 02e4f6d7b0b24a50fa3f50f11977cbccf2915bcb "$GITHUB_SHA")" || drift_status=$?
+            printf '%s\n' "$verdict"
+            permitted="$(printf '%s' "$verdict" | python -I -c 'import json, sys; value = json.load(sys.stdin)["permitted"]; sys.stdout.write({True: "true", False: "false"}[value] if type(value) is bool else "unreadable")')" || permitted=unreadable
+            case "$drift_status:$permitted" in
+              0:true)
+                mode=rehearsal
+                echo '::warning::Rehearsal run: artifacts are not qualification evidence.'
+                ;;
+              1:false)
+                echo '::warning::Rehearsal skipped: the drift checker in this pull request reports that the harness has drifted from the frozen consumer. That result is supplied by the pull request and is not independently verified; review any change to scripts/check_harness_consumer_drift.py or this workflow. This is not a rehearsal pass and not qualification evidence; a new frozen consumer and approval are needed.'
+                ;;
+              *)
+                echo "::error::Harness drift check gave no consistent verdict (exit $drift_status); neither rehearsing nor skipping."
+                exit 1
+                ;;
+            esac
+          elif [ "$REHEARSAL" = true ]; then
             mode=rehearsal
             echo '::warning::Rehearsal run: artifacts are not qualification evidence.'
           else
@@ -52,17 +85,52 @@ jobs:
             else
               record="$GITHUB_WORKSPACE/requirements/effect-qualification/approval.json"
             fi
-            if python scripts/qualification_freeze.py verify requirements/effect-qualification/manifest.v3.json requirements/effect-qualification/coverage.v2.json --consumer 02e4f6d7b0b24a50fa3f50f11977cbccf2915bcb --harness "$GITHUB_SHA" --record "$record" && \
-               python scripts/qualification_approval.py verify requirements/effect-qualification/manifest.v3.json requirements/effect-qualification/coverage.v2.json --consumer 02e4f6d7b0b24a50fa3f50f11977cbccf2915bcb --harness "$GITHUB_SHA" --repository "$QUALIFICATION_REPOSITORY" --pull-request "$QUALIFICATION_PULL_REQUEST" --record "$record"; then
-              mode=evidence
+            if python scripts/qualification_freeze.py verify requirements/effect-qualification/manifest.v3.json requirements/effect-qualification/coverage.v2.json --consumer 02e4f6d7b0b24a50fa3f50f11977cbccf2915bcb --harness "$GITHUB_SHA" --record "$record"; then
               binding="$(python scripts/qualification_freeze.py binding requirements/effect-qualification/manifest.v3.json requirements/effect-qualification/coverage.v2.json --consumer 02e4f6d7b0b24a50fa3f50f11977cbccf2915bcb --harness "$GITHUB_SHA" --record "$record")"
-              printf 'approval_binding=%s\n' "$binding" >> "$GITHUB_OUTPUT"
+              test -n "$binding"
+              printf 'candidate_binding=%s\nrecord=%s\nevidence_wanted=true\n' "$binding" "$record" >> "$GITHUB_OUTPUT"
+              exit 0
             else
               echo 'No approved matching candidate record; refusing evidence mode.'
               exit 1
             fi
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
+      # The only step with the token, and never reachable on pull_request.
+      - id: approval
+        name: Verify the remote approval
+        if: github.event_name != 'pull_request' && steps.freeze.outputs.evidence_wanted == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          QUALIFICATION_REPOSITORY: ${{ github.repository }}
+          QUALIFICATION_PULL_REQUEST: "81"
+          RECORD: ${{ steps.freeze.outputs.record }}
+          CANDIDATE_BINDING: ${{ steps.freeze.outputs.candidate_binding }}
+        run: |
+          set -eu
+          if python scripts/qualification_approval.py verify requirements/effect-qualification/manifest.v3.json requirements/effect-qualification/coverage.v2.json --consumer 02e4f6d7b0b24a50fa3f50f11977cbccf2915bcb --harness "$GITHUB_SHA" --repository "$QUALIFICATION_REPOSITORY" --pull-request "$QUALIFICATION_PULL_REQUEST" --record "$RECORD"; then
+            test -n "$CANDIDATE_BINDING"
+            printf 'approval_binding=%s\n' "$CANDIDATE_BINDING" >> "$GITHUB_OUTPUT"
+            echo 'mode=evidence' >> "$GITHUB_OUTPUT"
+          else
+            echo 'No approved matching candidate record; refusing evidence mode.'
+            exit 1
+          fi
+      # A skipped step has empty outputs, and an empty mode would still start final-producers.
+      - name: Require a selected mode
+        env:
+          MODE: ${{ steps.approval.outputs.mode || steps.freeze.outputs.mode }}
+          APPROVAL_BINDING: ${{ steps.approval.outputs.approval_binding }}
+        run: |
+          set -eu
+          case "$MODE" in
+            skip|rehearsal) ;;
+            evidence) test -n "$APPROVAL_BINDING" ;;
+            *)
+              echo '::error::No mode was selected; refusing to continue.'
+              exit 1
+              ;;
+          esac
   final-producers:
     needs: freeze-gate
     if: needs.freeze-gate.outputs.mode != 'skip'

@@ -7,6 +7,7 @@ that directory with its default opener.
 from __future__ import annotations
 
 import importlib.util
+import os
 import sqlite3
 import sys
 from collections.abc import Iterator
@@ -107,6 +108,11 @@ class World:
 @pytest.fixture
 def world(tmp_path: Path) -> Iterator[World]:
     """Yield an issuer and ledger under a private temporary root, then close the ledger."""
+    if not hasattr(os, "geteuid"):
+        pytest.skip(
+            "Phylax grant authority and verifier are POSIX-only: grant_composition checks "
+            "file ownership with os.geteuid and POSIX modes"
+        )
     root = tmp_path / "world"
     root.mkdir(mode=0o700)
     instance = World(root)
@@ -244,8 +250,7 @@ async def test_shutdown_closes_the_verifier_and_the_ledger_exactly_once(
 
 
 async def test_a_missing_phylax_is_logged_as_not_installed_not_as_a_mystery(
-    serving_module: ModuleType, world: World, monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
+    serving_module: ModuleType, tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The unavailable state names its cause class so a rollout can tell why it is off."""
     def absent(_environ: dict[str, str]):  # type: ignore[no-untyped-def]
@@ -253,7 +258,14 @@ async def test_a_missing_phylax_is_logged_as_not_installed_not_as_a_mystery(
         raise ModuleNotFoundError("No module named 'phylax'", name="phylax")
 
     with caplog.at_level("WARNING", logger="orama.serve"):
-        app = serving_module.build_app(world.environ(), open_verifier=absent)
+        app = serving_module.build_app(
+            {
+                "ORAMA_GRANT_SERVING": "enabled",
+                "ORAMA_LEDGER_PATH": str(tmp_path / "ledger.sqlite3"),
+                "PHYLAX_STATE_DIR": str(tmp_path / "state"),
+            },
+            open_verifier=absent,
+        )
     assert (await request(app, "GET", "/health")).json()["grants"] == "unavailable"
     assert any(
         getattr(record, "reason", None) == "phylax_not_installed"
