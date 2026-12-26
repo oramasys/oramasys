@@ -246,7 +246,7 @@ def test_pr_gate_rehearses_when_the_drift_script_allows_the_harness(tmp_path: Pa
 
 @needs_bash
 def test_pr_gate_skips_with_a_warning_when_the_drift_script_refuses(tmp_path: Path) -> None:
-    """A genuine refusal skips visibly and keeps the verdict in the log."""
+    """A refusal skips visibly, as the pull request's own claim, and keeps the verdict in the log."""
     repo, consumer, harness = harness_repo(tmp_path, "src/orama/runtime.py")
     done, output = run_gate(repo, consumer=consumer, harness=harness)
     assert done.returncode == 0, done.stderr
@@ -255,7 +255,8 @@ def test_pr_gate_skips_with_a_warning_when_the_drift_script_refuses(tmp_path: Pa
     assert "src/orama/runtime.py" in done.stdout
     warning = next(line for line in done.stdout.splitlines() if line.startswith("::warning::"))
     for phrase in ("skipped", "drifted", "not a rehearsal pass", "not qualification evidence",
-                   "new frozen consumer and approval"):
+                   "new frozen consumer and approval", "supplied by the pull request",
+                   "not independently verified", "scripts/check_harness_consumer_drift.py"):
         assert phrase in warning
 
 

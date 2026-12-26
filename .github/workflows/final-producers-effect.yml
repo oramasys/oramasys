@@ -55,6 +55,8 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             # Rehearse only while the frozen consumer still covers this harness. Exit 1 alone
             # is not a refusal (an uncaught exception also exits 1), so the verdict must agree.
+            # The checker and this workflow both come from the pull request, so a skip is its
+            # own claim. A check added here could be edited the same way; the warning says so.
             drift_status=0
             verdict="$(python scripts/check_harness_consumer_drift.py 02e4f6d7b0b24a50fa3f50f11977cbccf2915bcb "$GITHUB_SHA")" || drift_status=$?
             printf '%s\n' "$verdict"
@@ -65,7 +67,7 @@ jobs:
                 echo '::warning::Rehearsal run: artifacts are not qualification evidence.'
                 ;;
               1:false)
-                echo '::warning::Rehearsal skipped: the harness has drifted from the frozen consumer. This is not a rehearsal pass and not qualification evidence; a new frozen consumer and approval are needed.'
+                echo '::warning::Rehearsal skipped: the drift checker in this pull request reports that the harness has drifted from the frozen consumer. That result is supplied by the pull request and is not independently verified; review any change to scripts/check_harness_consumer_drift.py or this workflow. This is not a rehearsal pass and not qualification evidence; a new frozen consumer and approval are needed.'
                 ;;
               *)
                 echo "::error::Harness drift check gave no consistent verdict (exit $drift_status); neither rehearsing nor skipping."
