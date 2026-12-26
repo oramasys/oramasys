@@ -520,13 +520,17 @@ partial copy using fresh no-clobber names before retrying.
   values (`sha256sum`, or `Get-FileHash -Algorithm SHA256` on Windows) taken
   one of two ways. A hash of `<store-db>` alone is not enough: committed rows
   can be only in its WAL.
-  - (a) Writers stopped. With every writer stopped, run section 4, then hash
-    each of `<store-db>`, `<store-db>-wal` and `<store-db>-shm` that is
-    present and record any absent one as `absent`. Hash after the report,
+  - (a) Every connection closed. A connection that only reads can still
+    checkpoint the WAL into the main file when it closes, so stop every process
+    that has `<store-db>` open, readers as well as writers, and confirm it with
+    the host's own handle tooling. Run section 4, let it exit, then keep the
+    store closed to everything until the last hash is recorded. If you cannot
+    guarantee that, use (b). Hash each of `<store-db>`, `<store-db>-wal` and
+    `<store-db>-shm` that is present and record any absent one as `absent`. Hash after the report,
     because the `mode=ro` open can create sidecars (section 4). Main plus WAL
     identify the content; `-shm` is an index that any open can change.
-  - (b) A writer cannot be stopped. Take one online backup through a
-    read-only source. Do not use the section 5.2 step 2 `sqlite3 ".backup"`
+  - (b) A connection cannot be closed or kept closed. Take one online backup
+    through a read-only source. Do not use the section 5.2 step 2 `sqlite3 ".backup"`
     here: it opens the original read-write and can fold its WAL into the main
     file (section 5.5). The backup holds receipt bodies and lease tokens, so
     first prepare and verify a private destination as in section 5.0 and
@@ -534,18 +538,37 @@ partial copy using fresh no-clobber names before retrying.
     `python -I "<file>.py" "<store-db>" "<evidence-dir>/<run-id>/controller-refuse.db"`:
 
     ```python
-    import pathlib, sqlite3, sys
+    import pathlib, sqlite3, sys, time
+
+    DEADLINE_SECONDS = 30
+    SQLITE_DONE = 101  # a named constant only from Python 3.11
+
+    def give_up_when_late(status, remaining, total):
+        if status != SQLITE_DONE and time.monotonic() > deadline:
+            raise TimeoutError
 
     uri = pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
-    source = sqlite3.connect(uri, uri=True)
+    source = sqlite3.connect(uri, uri=True, timeout=1)
     open(sys.argv[2], "xb").close()  # fails rather than overwrite
-    target = sqlite3.connect(sys.argv[2])
-    source.backup(target)
-    target.close()
-    source.close()
+    target = sqlite3.connect(sys.argv[2], timeout=1)
+    deadline = time.monotonic() + DEADLINE_SECONDS
+    try:
+        source.backup(target, progress=give_up_when_late)
+    except TimeoutError:
+        sys.exit("backup not finished: the store stayed locked; keep the partial file and escalate")
+    finally:
+        target.close()
+        source.close()
+    print("backup finished")
     ```
 
-    If it fails, do not use any file it left; choose a new name. If the
+    The deadline limits the wait for a lock, not the copy itself: the copy is
+    one step, so a writer that keeps committing cannot restart it. The script
+    succeeded only if it exits 0 and prints `backup finished`. If it reports that
+    the store stayed locked, keep the partial file in the private directory,
+    never use it as evidence or for a restore, record the message and escalate.
+    After any other failure, keep and do not use whatever file it left, and
+    choose a new name before trying again. If the
     read-only open itself fails, as it can when the sidecars are not readable,
     this backup cannot work either: stop, record the error and escalate. Do not
     loosen the mode or the permissions. After a successful run, confirm the
@@ -598,8 +621,19 @@ partial copy using fresh no-clobber names before retrying.
      account before the backup is written. Verify privacy under section 5.0
      and use a fresh evidence directory with the backup and both sidecar
      names absent. Then take an SQLite online backup (not a file copy while WAL is active; claim
-     contract section 11):
-     `sqlite3 "<store-db>" ".backup '<evidence-dir>/<run-id>/controller-pre-quarantine.db'"`
+     contract section 11) in one of two ways:
+     - With the `sqlite3` command-line tool. It is a separate install that
+       Python does not include; check with `sqlite3 --version` first. The timeout
+       limits the wait for a lock to 5 seconds:
+       `sqlite3 "<store-db>" ".timeout 5000" ".backup '<evidence-dir>/<run-id>/controller-pre-quarantine.db'"`
+     - Without that tool, on Windows or POSIX: save the section 5.1 (b) script
+       in the private directory and run
+       `python -I "<file>.py" "<store-db>" "<evidence-dir>/<run-id>/controller-pre-quarantine.db"`.
+       It opens the original read-only, so an un-checkpointed WAL stays beside
+       the original; step 4 then hashes and moves it with the main file.
+
+     If either form fails or times out, stop before step 3. Keep the partial
+     file private and unused, and escalate.
   3. Verify the closed backup is standalone with no WAL or SHM and record
      its SHA-256 before opening it. Compare the section 4 report on a private
      disposable copy with the pre-change report. Keep the original backup
@@ -608,8 +642,8 @@ partial copy using fresh no-clobber names before retrying.
      hashes immediately before the move: `sha256sum` of `<store-db>` and of
      `<store-db>-wal` and `<store-db>-shm` if present, one hash per file that
      will be moved. Take them here, not before the backup: if the original
-     had an un-checkpointed WAL, the step 2 backup folds it into the main file
-     and removes the sidecars, so an earlier hash would not match a correct
+     had an un-checkpointed WAL, the step 2 command-line backup folds it into the
+     main file and removes the sidecars, so an earlier hash would not match a correct
      rollback (rehearsed, section 5.5).
      Apply section 5.0, then move the original aside **with its sidecar files**
      on the same filesystem:
@@ -895,6 +929,19 @@ PowerShell 5.1) and as the heredoc (Git Bash), and the section 5.1 (b) script
 (Python 3.11.15 and 3.13.14, SQLite 3.53.1) left the main and WAL hashes of an
 un-checkpointed original unchanged while the backup held the WAL-only rows.
 The `sqlite3` CLI and POSIX were not tried.
+
+The deadline in the section 5.1 (b) script was added later and checked on
+2026-12-26 on throwaway stores (Windows 11, Python 3.11.15, SQLite 3.53.1).
+Against a store held under an exclusive lock, in WAL and in rollback mode, the
+earlier script was still waiting when it was killed after 50 seconds; this one
+exited 1 after about 30 seconds. It finished beside a writer that kept
+committing, kept the WAL-only row while leaving the original's main and WAL
+hashes unchanged, refused an existing destination, and opened the right file
+in a directory named with a space, `#` and `%20`. Section 5.2 steps 2 and 4
+and the rollback were also run with it on an original that had an un-checkpointed WAL: the sidecars moved with the main file,
+and every restored hash matched its step 4 reference before any open. The
+`.timeout` form of the CLI command was not run, because the CLI is not
+installed there.
 
 Still not rehearsed (Windows and elsewhere): a real host, a real store, a
 schema-1 writer still running during the move, antivirus or backup agents that
