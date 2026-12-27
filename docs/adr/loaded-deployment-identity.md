@@ -77,10 +77,11 @@ This is design only. No setting or check exists in the code yet.
 
 - The software never turns encryption on or off, never unlocks a disk, and never stores a recovery key.
 - Off means that encryption is not required. The disk may still be encrypted, for example because the operating system did it; nothing is checked or claimed.
+- The state of one feature is not the state of a volume. A Mac with Apple silicon or a T2 chip encrypts its internal storage even with FileVault off. So "FileVault is off" never means "not encrypted", and automatic encryption does not meet a requirement for FileVault. The check looks at the volume that holds the store and at the chosen mechanism.
 - File permissions are not encryption. No record may claim encryption because of mode `0700` or an ACL.
 - The setting stays out of the public projection, whose schema is closed.
 - A change applies from the next generation. Older records keep the state they were made in.
-- With FileVault on, a system daemon cannot start after a reboot until someone unlocks the disk. BitLocker with a startup PIN has the same effect. The operator accepts this when choosing the option.
+- With FileVault on, a system daemon cannot start after a reboot until someone unlocks the disk. BitLocker with a startup PIN also waits for someone, unless BitLocker Network Unlock is set up and its hardware and network requirements are met at that start. The operator accepts this when choosing the option.
 
 Tests before this is wired: off by default with no check made; required and met; required and not met; required and unknown; one store on an unencrypted volume; no change of setting without the operator.
 

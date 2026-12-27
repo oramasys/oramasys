@@ -108,7 +108,7 @@ They were collected separately and not copied from the Windows answers.
 | Installed artifacts outside the checkout | Open. Depends on the loader chain | None installed |
 | Environment overrides, reload | Open. Depends on the loader chain | No overrides set; no reload API; APFS volume, not case-sensitive |
 | Evidence location, access, integrity, retention | Private folder outside any user home, owned by the service account and readable only by it and administrators (0700); SHA-256 lists; kept one year after the host is qualified or replaced; operator-owned | Encryption is in the next row |
-| Encryption at rest | Off by operator choice (2026-12-27). Optional, see the note below this table | FileVault is off, so evidence is not encrypted at rest, the same as Windows today |
+| Encryption at rest | Off by operator choice (2026-12-27). Optional, see the note below this table | FileVault is off. Whether the evidence volume is encrypted is not observed: no evidence location exists yet, and some Macs encrypt internal storage with FileVault off |
 | Filesystem identity proof | Not required yet. Stays `unsupported` until a separate tested macOS design exists | The code records `unsupported` for every OS |
 | Capture failure at startup | Start, but hold all work until it is fixed. No work is served while held | Real startup is not wired yet |
 
@@ -117,7 +117,8 @@ Without that choice, FileVault, BitLocker or another mechanism is never required
 to install, qualify or serve. An operator who chooses it gets it for every
 private store of that installation, with work held if the check fails. The ADR defines the
 [option](../adr/loaded-deployment-identity.md#encryption-at-rest-an-operator-option).
-File permissions are not encryption.
+File permissions are not encryption, and FileVault or BitLocker being off does
+not show that a volume is unencrypted.
 
 Both hosts now have an answer for every input. Three inputs stay open on both
 hosts until a production entrypoint exists: the loader chain, installed
