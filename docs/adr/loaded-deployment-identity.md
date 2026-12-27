@@ -48,7 +48,7 @@ Public output excludes node/installation names, hostnames, OS/account identifier
 
 ## Private evidence v1
 
-Restricted to the operator and authorized reviewers, encrypted and access-controlled using the eventual host's selected mechanism. Do not store credentials, secret values, or raw secret-bearing configuration merely because the record is private. Define retention and deletion with the operator before collection. A record contains:
+Restricted to the operator and authorized reviewers, and access-controlled using the eventual host's selected mechanism. Encryption at rest is an [operator option](#encryption-at-rest-an-operator-option), off by default. Do not store credentials, secret values, or raw secret-bearing configuration merely because the record is private. Define retention and deletion with the operator before collection. A record contains:
 
 - schema and a fresh opaque generation ID; capture time in UTC, process-instance/restart or reload association, and explicit capture coverage and status;
 - exact canonical public projection bytes and their SHA-256, plus a binding between the generation and the actual loader invocation;
@@ -58,6 +58,32 @@ Restricted to the operator and authorized reviewers, encrypted and access-contro
 - observed service identity and OS, evidence collection method and operator-controlled provenance, capture scope, timestamps, and any supported filesystem proof and its limits. Bind the independently run verifier results to the same installed environment and process generation through a reviewed mechanism; merely putting outputs in one JSON object is not proof of simultaneity or common origin.
 
 Record generation is not authentication. The host owner must choose secure collection, integrity protection, transport and publication, and establish how a reviewer verifies the binding between service process, capture, installed verifiers and policy. Until then, the record is an unverified assertion. Public publication must only emit the public schema, never the private record or verifier stderr. No public fingerprint or generation implies installed identity was verified.
+
+### Encryption at rest: an operator option
+
+Operator decision, 2026-12-27. Disk encryption such as FileVault or BitLocker is optional. It is never on by default, and it is no condition for installing, qualifying or serving unless the operator chooses it. An operator can choose it for an installation because of a team or company policy, or by preference. Access control, integrity lists and retention stay required either way.
+
+This is design only. No setting or check exists in the code yet.
+
+| | Off (default) | Required by the operator |
+| --- | --- | --- |
+| Who decides | Nothing to decide | The operator, once per installation. Software and agents never choose it |
+| Scope | None | Every private store of the installation: evidence, controller database, refusal spool, temporary files, backups and copies |
+| Mechanism | None | The operator's choice, for example FileVault, BitLocker or an encrypted volume |
+| Check | None | Before the first private write and at each start, for the volume that holds each store |
+| Check fails or cannot tell | Does not apply | Treated as a capture failure: start, but hold all work. Never fall back to off |
+| Effect on qualification | None. No warning, refusal or lower status | The installation must meet its own setting |
+| Private record | "Encryption at rest not required, not checked" | The mechanism and the check result |
+
+- The software never turns encryption on or off, never unlocks a disk, and never stores a recovery key.
+- Off means that encryption is not required. The disk may still be encrypted, for example because the operating system did it; nothing is checked or claimed.
+- The state of one feature is not the state of a volume. A Mac with Apple silicon or a T2 chip encrypts its internal storage even with FileVault off. So "FileVault is off" never means "not encrypted", and automatic encryption does not meet a requirement for FileVault. The check looks at the volume that holds the store and at the chosen mechanism.
+- File permissions are not encryption. No record may claim encryption because of mode `0700` or an ACL.
+- The setting stays out of the public projection, whose schema is closed.
+- A change applies from the next generation. Older records keep the state they were made in.
+- With FileVault on, a system daemon cannot start after a reboot until someone unlocks the disk. BitLocker with a startup PIN also waits for someone, unless BitLocker Network Unlock is set up and its hardware and network requirements are met at that start. The operator accepts this when choosing the option.
+
+Tests before this is wired: off by default with no check made; required and met; required and not met; required and unknown; one store on an unencrypted volume; no change of setting without the operator.
 
 ## Filesystem and platform proof
 
@@ -77,7 +103,7 @@ If the eventual claim includes filesystem identity, specify and test per support
 
 ## Unresolved deployment and review decisions
 
-The operator must identify the host/OS/filesystem, service manager and actual service identity; exact installed artifact set and source/pin expectations; service entrypoint and complete configuration/policy loader chain; policy inputs and secret classification; public-state topology; publication/transport owner; private storage, integrity, key management and retention; reload lifecycle and process-to-verifier binding; and whether filesystem identity is required. Choose supported platform proof and its failure behavior, capture failure's effect on startup, exact public release approval and any authenticated binding format during design review. These are not inferred here. Review this design before implementation; preserve existing production pins and accepted generation bytes, keep live effects disabled, and leave R5 open pending actual deployment evidence.
+The operator must identify the host/OS/filesystem, service manager and actual service identity; exact installed artifact set and source/pin expectations; service entrypoint and complete configuration/policy loader chain; policy inputs and secret classification; public-state topology; publication/transport owner; private storage, integrity and retention, plus key management if encryption at rest is chosen; reload lifecycle and process-to-verifier binding; and whether filesystem identity is required. Choose supported platform proof and its failure behavior, capture failure's effect on startup, exact public release approval and any authenticated binding format during design review. These are not inferred here. Review this design before implementation; preserve existing production pins and accepted generation bytes, keep live effects disabled, and leave R5 open pending actual deployment evidence.
 
 ## Initial software subset after same-session design review
 

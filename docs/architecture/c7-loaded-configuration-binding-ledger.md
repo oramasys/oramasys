@@ -82,8 +82,8 @@ incomplete-synthetic`.
 ### Windows host inputs decided by the operator (2026-12-24)
 
 Decisions only. Nothing here is wired, observed or qualified, and the host row
-in section 2 stays `Pending` until the macOS decisions are in and C8 observes
-both hosts.
+in section 2 stays `Pending` until C8 observes both hosts. The macOS decisions
+follow this table.
 
 | Input | Windows decision |
 | --- | --- |
@@ -91,8 +91,38 @@ both hosts.
 | Service manager | A Scheduled Task running as that account |
 | Loader chain, installed artifacts, environment overrides, reload | Open. No production entrypoint exists to choose |
 | Evidence location, access, integrity, retention | Private folder outside any user profile, limited to the service account, SYSTEM and Administrators; SHA-256 lists; kept one year after the host is qualified or replaced; operator-owned |
+| Encryption at rest | Off by operator choice (2026-12-27). Optional, see the note below the macOS table |
 | Filesystem identity proof | Not required yet. Stays `unsupported` until a separate tested design exists |
 | Capture failure at startup | Start, but hold all work until it is fixed. No work is served while held |
+
+### macOS host inputs decided by the operator (2026-12-25)
+
+Decisions only, as for Windows: nothing here is wired, observed or qualified.
+They were collected separately and not copied from the Windows answers.
+
+| Input | macOS decision | macOS facts when decided |
+| --- | --- | --- |
+| Service identity | A dedicated hidden, non-admin macOS service account (UID below 500), created by the operator | No such account exists yet; existing launchd jobs run as the operator's login user |
+| Service manager | A launchd system daemon (`LaunchDaemon`) with `UserName` set to that account | launchd is the host service manager; no controller daemon exists |
+| Loader chain | Open. No production entrypoint exists to choose | CPython 3.13.18 with SQLite 3.53.1 on the host |
+| Installed artifacts outside the checkout | Open. Depends on the loader chain | None installed |
+| Environment overrides, reload | Open. Depends on the loader chain | No overrides set; no reload API; APFS volume, not case-sensitive |
+| Evidence location, access, integrity, retention | Private folder outside any user home, owned by the service account and readable only by it and administrators (0700); SHA-256 lists; kept one year after the host is qualified or replaced; operator-owned | Encryption is in the next row |
+| Encryption at rest | Off by operator choice (2026-12-27). Optional, see the note below this table | FileVault is off. Whether the evidence volume is encrypted is not observed: no evidence location exists yet, and some Macs encrypt internal storage with FileVault off |
+| Filesystem identity proof | Not required yet. Stays `unsupported` until a separate tested macOS design exists | The code records `unsupported` for every OS |
+| Capture failure at startup | Start, but hold all work until it is fixed. No work is served while held | Real startup is not wired yet |
+
+Encryption at rest is an operator option on both hosts and off by default.
+Without that choice, FileVault, BitLocker or another mechanism is never required
+to install, qualify or serve. An operator who chooses it gets it for every
+private store of that installation, with work held if the check fails. The ADR defines the
+[option](../adr/loaded-deployment-identity.md#encryption-at-rest-an-operator-option).
+File permissions are not encryption, and FileVault or BitLocker being off does
+not show that a volume is unencrypted.
+
+Both hosts now have an answer for every input. Three inputs stay open on both
+hosts until a production entrypoint exists: the loader chain, installed
+artifacts, and environment overrides and reload.
 
 The synthetic harness is unchanged: it still refuses consumption on a capture
 failure.
