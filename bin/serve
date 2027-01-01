@@ -2,7 +2,8 @@
 # Thin executable — launch the oramasys FastAPI surface (orama.api.server:app).
 # --app-dir src puts the src-layout package on sys.path without an install.
 # Default bind host comes from orama.api.authz.resolve_bind_host (loopback
-# unless ORAMA_BIND_LAN is set with a non-weak ORAMA_CONTROL_PLANE_TOKEN).
+# unless ORAMA_BIND_LAN is set with a non-weak ORAMASYS_CONTROL_PLANE_TOKEN;
+# v1's ORAMA_CONTROL_PLANE_TOKEN is not read).
 # Explicit --host is allowed, but non-loopback still requires LAN policy.
 # Repeated --host flags are stripped so Uvicorn binds the last validated host.
 set -euo pipefail

@@ -38,7 +38,7 @@ P5_HEX = "22" * 32
 @pytest.fixture(autouse=True)
 def configured_token(monkeypatch: pytest.MonkeyPatch) -> None:
     """Configure the shared bearer that protects grant consumption."""
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", TOKEN)
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", TOKEN)
     monkeypatch.delenv("ORAMA_INSECURE_DEV", raising=False)
 
 

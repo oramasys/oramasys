@@ -10,7 +10,11 @@ Keychain item or ack file; MVP raises effort, not proves human presence.
 
 Canonical HMAC payload (UTF-8 bytes, fixed field order, pipe-delimited, no trailing newline):
 
-    grant-v2|{repo}|{pr_number}|{nonce}|{issued_at}|{action}|{content_digest}
+    oramasys:grant-v2|{repo}|{pr_number}|{nonce}|{issued_at}|{action}|{content_digest}
+
+The ``oramasys:`` prefix binds the signature to v2: v1 signs the same fields without
+it, so neither side accepts the other's grant even if one key value is reused. The
+key, acknowledgement file and nonce ledger are v2's own; v1's are never read.
 
 --file digest: sha256 of raw file bytes. --message digest: sha256 of exact UTF-8 string
 (no NFC/NFKC normalization, no newline trimming).
@@ -56,12 +60,16 @@ from typing import Any, Iterator
 GRANT_MARKER = "operator-grant-v2"
 GRANT_TTL_SECONDS = 8 * 3600
 DEFAULT_ACTION = "append_integrative"
-ACK_PATH = Path.home() / ".cursor" / "pr-body-human-override-ack"
-NONCE_STATE_PATH = Path.home() / ".cursor" / "pr-body-grant-nonces.json"
-SECRET_SERVICE = "openclaw.pr_body_grant.hmac"
-SECRET_ACCOUNT = "openclaw"
-FALLBACK_SECRET_PATH = Path.home() / ".openclaw" / "secrets" / "pr_body_grant_hmac"
-ENV_SECRET = "PR_BODY_GRANT_HMAC_SECRET"
+SIGNING_REGIME = "oramasys"
+ACK_PATH = Path.home() / ".oramasys" / "pr-body-human-override-ack"
+NONCE_STATE_PATH = Path.home() / ".oramasys" / "pr-body-grant-nonces.json"
+SECRET_SERVICE = "oramasys.pr_body_grant.hmac"
+SECRET_ACCOUNT = "oramasys"
+FALLBACK_SECRET_PATH = Path.home() / ".oramasys" / "secrets" / "pr_body_grant_hmac"
+ENV_SECRET = "ORAMASYS_PR_BODY_GRANT_HMAC_SECRET"
+# v1's names: v2 checks only whether they exist, to explain an upgrade.
+_V1_ENV_SECRET = "PR_BODY_GRANT_HMAC_SECRET"
+_V1_SECRET_PATH = Path.home() / ".openclaw" / "secrets" / "pr_body_grant_hmac"
 
 
 class GrantError(Exception):
@@ -91,7 +99,7 @@ def canonical_payload_bytes(
 ) -> bytes:
     """Fixed-order UTF-8 payload bytes used for HMAC mint and verify."""
     payload = (
-        f"grant-v2|{repo}|{pr_number}|{nonce}|{issued_at}|{action}|{content_digest}"
+        f"{SIGNING_REGIME}:grant-v2|{repo}|{pr_number}|{nonce}|{issued_at}|{action}|{content_digest}"
     )
     return payload.encode("utf-8")
 
@@ -263,6 +271,20 @@ def _write_fallback_secret_file(secret: str) -> None:
     _write_private_file(FALLBACK_SECRET_PATH, secret + "\n")
 
 
+def _missing_secret_message() -> str:
+    """Name v2's key settings, and any v1 setting that is present but ignored."""
+    message = (
+        "HMAC secret missing. Run `python3 scripts/reporting/grant_lib.py mint` from "
+        f"an operator terminal to create it (macOS Keychain item {SECRET_SERVICE}, "
+        f"elsewhere {FALLBACK_SECRET_PATH}, mode 0600), or set {ENV_SECRET} for tests."
+    )
+    if _V1_ENV_SECRET in os.environ:
+        message += f" {_V1_ENV_SECRET} is set, but v2 does not read it."
+    if _V1_SECRET_PATH.is_file():
+        message += " A v1 key file exists, but v2 does not read it."
+    return message
+
+
 def resolve_hmac_secret(allow_generate: bool = False) -> bytes:
     """Resolve the configured HMAC secret, generating only when permitted."""
     env_val = os.environ.get(ENV_SECRET)
@@ -278,11 +300,7 @@ def resolve_hmac_secret(allow_generate: bool = False) -> bytes:
         return file_val.encode("utf-8")
 
     if not allow_generate:
-        raise GrantError(
-            "HMAC secret missing. On macOS run grant from an operator terminal "
-            f"(creates Keychain item {SECRET_SERVICE}). "
-            f"Else create {FALLBACK_SECRET_PATH} (mode 0600) or set {ENV_SECRET} for tests."
-        )
+        raise GrantError(_missing_secret_message())
 
     if sys.platform == "darwin":
         secret = _ensure_keychain_secret()
@@ -548,7 +566,10 @@ def verify_grant_fields(
                 "operator-grant-v1 is no longer accepted; re-run grant with matching "
                 "--file or --message in an operator terminal"
             )
-        return False, "operator grant file missing or not grant v2"
+        return False, (
+            "operator grant file missing or not grant v2 "
+            f"(v2 reads {ACK_PATH}; mint one with grant_lib.py mint)"
+        )
 
     issued = fields.get("issued-at", "")
     if not _grant_ttl_ok(issued):

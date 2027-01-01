@@ -197,9 +197,9 @@ async def test_no_route_response_carries_a_detail_key(monkeypatch: pytest.Monkey
     from orama.api.server import create_app
 
     if auth == "token-unconfigured":
-        monkeypatch.delenv("ORAMA_CONTROL_PLANE_TOKEN", raising=False)
+        monkeypatch.delenv("ORAMASYS_CONTROL_PLANE_TOKEN", raising=False)
     else:
-        monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", TOKEN)
+        monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", TOKEN)
     monkeypatch.delenv("ORAMA_INSECURE_DEV", raising=False)
     headers = {
         "none": {}, "wrong": {"Authorization": "Bearer wrong-token-0000000000000"},
@@ -242,7 +242,7 @@ async def test_framework_validation_unknown_route_and_wrong_method_use_public_co
 
     from orama.api.server import create_app
 
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", TOKEN)
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", TOKEN)
     monkeypatch.delenv("ORAMA_INSECURE_DEV", raising=False)
     auth = {"Authorization": f"Bearer {TOKEN}"}
     async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://127.0.0.1") as client:
@@ -264,10 +264,10 @@ async def test_an_unconfigured_token_is_not_ready_and_a_bad_bearer_is_unauthoriz
     from orama.api.server import create_app
 
     monkeypatch.delenv("ORAMA_INSECURE_DEV", raising=False)
-    monkeypatch.delenv("ORAMA_CONTROL_PLANE_TOKEN", raising=False)
+    monkeypatch.delenv("ORAMASYS_CONTROL_PLANE_TOKEN", raising=False)
     async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://127.0.0.1") as client:
         unconfigured = await client.post("/run", json={})
-        monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", TOKEN)
+        monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", TOKEN)
         wrong = await client.post("/run", json={}, headers={"Authorization": "Bearer nope"})
     assert unconfigured.status_code == 503
     assert unconfigured.json()["error"]["code"] == "serving.not_ready"

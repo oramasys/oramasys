@@ -9,7 +9,7 @@ from tests.test_adjustment_grant_consumer import StubVerifier
 
 async def test_live_process_without_verifier_is_not_ready(monkeypatch):
     """A healthy disabled process must not advertise grant-serving readiness."""
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", "test-control-plane-token-32b")
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", "test-control-plane-token-32b")
     async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
         assert (await client.get("/healthz")).status_code == 200
         response = await client.get("/readyz")

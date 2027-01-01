@@ -120,7 +120,7 @@ exit 0
 
 def _mint_grant(gh_bin: Path, append: Path, tmp_path: Path) -> dict[str, str]:
     env = {
-        "PR_BODY_GRANT_HMAC_SECRET": "ledger-secret",
+        "ORAMASYS_PR_BODY_GRANT_HMAC_SECRET": "ledger-secret",
         "GH_BIN": str(gh_bin),
         "HOME": str(tmp_path),
         "USERPROFILE": str(tmp_path),  # Path.home() on Windows
@@ -259,7 +259,7 @@ def test_postwrite_mismatch_does_not_release_the_grant_reservation(
 
     assert proc.returncode != 0
 
-    state_path = tmp_path / ".cursor" / "pr-body-grant-nonces.json"
+    state_path = tmp_path / ".oramasys" / "pr-body-grant-nonces.json"
     assert state_path.is_file(), "expected a nonce-state file after a write attempt"
     state = jsonlib.loads(state_path.read_text(encoding="utf-8"))
     reservations = state.get("reservations", {})

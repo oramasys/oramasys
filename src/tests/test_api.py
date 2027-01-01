@@ -9,7 +9,7 @@ _TOKEN = "test-control-plane-token-32b"
 @pytest.fixture(autouse=True)
 def _auth_env(monkeypatch):
     """Test helper: auth env."""
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", _TOKEN)
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", _TOKEN)
     monkeypatch.delenv("ORAMA_INSECURE_DEV", raising=False)
 
 

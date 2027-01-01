@@ -32,7 +32,7 @@ def test_firebase_stub_still_unconfigured():
 
 def test_bitchat_disabled_by_default_falls_through(monkeypatch):
     monkeypatch.delenv("ORAMA_AUTH_BITCHAT_PROXIMITY", raising=False)
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", "test-control-plane-token-32b")
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", "test-control-plane-token-32b")
     provider = BitChatProximityProvider()
     assert provider.is_configured() is False
     mgr = AuthManager([provider, BearerTokenProvider()])
@@ -187,7 +187,7 @@ def test_ble_rssi_threshold_env_configures_mesh(monkeypatch):
 def test_bitchat_http_attest_after_proximity(monkeypatch):
     clear_proximity_sessions()
     monkeypatch.setenv("ORAMA_AUTH_BITCHAT_PROXIMITY", "1")
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", "test-control-plane-token-32b")
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", "test-control-plane-token-32b")
     mesh = ProximityBleMesh(rssi_threshold_dbm=-70)
     mesh.attach("phone", {"glass": -35})
     mesh.attach("glass", {"phone": -35})

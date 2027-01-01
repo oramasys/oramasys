@@ -1,6 +1,8 @@
 """ASGI middleware: route capability → bearer enforcement."""
 from __future__ import annotations
 
+import logging
+
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -19,7 +21,10 @@ from orama.api.authz.tokens import (
     extract_bearer,
     get_control_plane_token,
     token_matches,
+    token_setup_hint,
 )
+
+_log = logging.getLogger("orama.authz")
 
 
 AUTHENTICATED_CONTROL_PLANE_PRINCIPAL = "local-operator"
@@ -80,6 +85,8 @@ class AuthzMiddleware(BaseHTTPMiddleware):
 
         configured = get_control_plane_token()
         if configured is None:
+            # The public envelope stays generic; the operator reads the fix here.
+            _log.warning("control-plane token not configured. %s", token_setup_hint())
             return error_response(503, SERVING_NOT_READY, new_correlation_id())
 
         presented = extract_bearer(request.headers.get("authorization"))

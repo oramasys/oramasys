@@ -22,6 +22,25 @@ _WEAK_TOKENS = frozenset(
 )
 
 
+TOKEN_VARIABLE = "ORAMASYS_CONTROL_PLANE_TOKEN"
+# v1's name. v2 never reads its value; only its presence shapes the upgrade message.
+_V1_TOKEN_VARIABLE = "ORAMA_CONTROL_PLANE_TOKEN"
+
+
+def token_setup_hint() -> str:
+    """How to set v2's token, naming v1's variable when only that one is set."""
+    hint = (
+        f"Set {TOKEN_VARIABLE} to a new random value, for example from "
+        "`python3 -c 'import secrets; print(secrets.token_hex(32))'`."
+    )
+    if _V1_TOKEN_VARIABLE in os.environ and get_control_plane_token() is None:
+        hint += (
+            f" {_V1_TOKEN_VARIABLE} is set, but v2 does not read it: "
+            "v1 and v2 keep separate tokens."
+        )
+    return hint
+
+
 def _truthy(value: str | None) -> bool:
     if value is None:
         return False
@@ -30,7 +49,7 @@ def _truthy(value: str | None) -> bool:
 
 def get_control_plane_token() -> str | None:
     """Return configured control-plane token, or None if unset/blank."""
-    raw = os.environ.get("ORAMA_CONTROL_PLANE_TOKEN")
+    raw = os.environ.get(TOKEN_VARIABLE)
     if raw is None:
         return None
     token = raw.strip()

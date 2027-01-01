@@ -42,7 +42,7 @@ def docs_root(tmp_path, monkeypatch):
 @pytest.fixture
 def bearer_env(monkeypatch):
     """Configure the control-plane bearer token and return it."""
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", _TOKEN)
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", _TOKEN)
     monkeypatch.delenv("ORAMA_INSECURE_DEV", raising=False)
     return _TOKEN
 
@@ -75,7 +75,7 @@ async def test_knowledge_routes_require_bearer(docs_root, bearer_env):
 
 async def test_knowledge_routes_503_when_token_unconfigured(docs_root, monkeypatch):
     """Show that knowledge routes answer 503 when no token is configured."""
-    monkeypatch.delenv("ORAMA_CONTROL_PLANE_TOKEN", raising=False)
+    monkeypatch.delenv("ORAMASYS_CONTROL_PLANE_TOKEN", raising=False)
     monkeypatch.delenv("ORAMA_INSECURE_DEV", raising=False)
     async with await _client() as client:
         resp = await client.get("/api/knowledge/search?q=human")
@@ -84,7 +84,7 @@ async def test_knowledge_routes_503_when_token_unconfigured(docs_root, monkeypat
 
 async def test_agent_card_public_metadata_only(docs_root, monkeypatch):
     """Show that the agent card is public and exposes metadata only."""
-    monkeypatch.delenv("ORAMA_CONTROL_PLANE_TOKEN", raising=False)
+    monkeypatch.delenv("ORAMASYS_CONTROL_PLANE_TOKEN", raising=False)
     monkeypatch.delenv("ORAMA_INSECURE_DEV", raising=False)
     async with await _client() as client:
         resp = await client.get("/.well-known/agent-card.json")
@@ -99,7 +99,7 @@ async def test_agent_card_public_metadata_only(docs_root, monkeypatch):
 
 async def test_knowledge_page_public_and_data_free(docs_root, monkeypatch, bearer_env):
     """Show that the knowledge page is public and embeds no corpus data."""
-    monkeypatch.delenv("ORAMA_CONTROL_PLANE_TOKEN", raising=False)
+    monkeypatch.delenv("ORAMASYS_CONTROL_PLANE_TOKEN", raising=False)
     async with await _client() as client:
         resp = await client.get("/knowledge")
     assert resp.status_code == 200
@@ -501,7 +501,7 @@ async def test_search_busy_maps_to_503(docs_root, bearer_env):
 
 async def test_insecure_dev_loopback_reads_without_token(docs_root, monkeypatch):
     """Show that insecure dev mode on loopback reads without a token."""
-    monkeypatch.delenv("ORAMA_CONTROL_PLANE_TOKEN", raising=False)
+    monkeypatch.delenv("ORAMASYS_CONTROL_PLANE_TOKEN", raising=False)
     monkeypatch.setenv("ORAMA_INSECURE_DEV", "1")
     monkeypatch.delenv("ORAMA_BIND_LAN", raising=False)
     monkeypatch.delenv("ORAMA_LISTEN_HOST", raising=False)

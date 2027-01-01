@@ -67,7 +67,7 @@ def strong_token() -> str:
 
 async def test_health_endpoint_public_without_auth(monkeypatch):
     """Health endpoint public without auth."""
-    monkeypatch.delenv("ORAMA_CONTROL_PLANE_TOKEN", raising=False)
+    monkeypatch.delenv("ORAMASYS_CONTROL_PLANE_TOKEN", raising=False)
     monkeypatch.delenv("ORAMA_INSECURE_DEV", raising=False)
     async with AsyncClient(transport=ASGITransport(app=create_app(runner=_DirectRunner())), base_url="http://test") as client:
         resp = await client.get("/health")
@@ -77,7 +77,7 @@ async def test_health_endpoint_public_without_auth(monkeypatch):
 
 async def test_run_without_token_configured_returns_503(monkeypatch):
     """Run without token configured returns 503."""
-    monkeypatch.delenv("ORAMA_CONTROL_PLANE_TOKEN", raising=False)
+    monkeypatch.delenv("ORAMASYS_CONTROL_PLANE_TOKEN", raising=False)
     monkeypatch.delenv("ORAMA_INSECURE_DEV", raising=False)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post("/run", json=_RUN_PAYLOAD)
@@ -86,7 +86,7 @@ async def test_run_without_token_configured_returns_503(monkeypatch):
 
 async def test_run_requires_bearer(monkeypatch, strong_token):
     """Run requires bearer."""
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", strong_token)
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", strong_token)
     monkeypatch.delenv("ORAMA_INSECURE_DEV", raising=False)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post("/run", json=_RUN_PAYLOAD)
@@ -95,7 +95,7 @@ async def test_run_requires_bearer(monkeypatch, strong_token):
 
 async def test_run_rejects_wrong_bearer(monkeypatch, strong_token):
     """Run rejects wrong bearer."""
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", strong_token)
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", strong_token)
     monkeypatch.delenv("ORAMA_INSECURE_DEV", raising=False)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post(
@@ -108,7 +108,7 @@ async def test_run_rejects_wrong_bearer(monkeypatch, strong_token):
 
 async def test_run_with_valid_bearer_refuses_without_admission_runner(monkeypatch, strong_token) -> None:
     """Run with valid bearer refuses without admission runner."""
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", strong_token)
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", strong_token)
     monkeypatch.delenv("ORAMA_INSECURE_DEV", raising=False)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post(
@@ -125,7 +125,7 @@ async def test_run_with_valid_bearer_refuses_without_admission_runner(monkeypatc
 async def test_valid_bearer_binds_control_plane_capability_to_runner(monkeypatch, strong_token) -> None:
     """The verified bearer provides authority without exposing its secret value."""
     factory = _RecordingRunnerFactory()
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", strong_token)
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", strong_token)
     monkeypatch.delenv("ORAMA_INSECURE_DEV", raising=False)
     async with AsyncClient(
         transport=ASGITransport(app=create_app(runner=factory)), base_url="http://test"
@@ -143,7 +143,7 @@ async def test_valid_bearer_binds_control_plane_capability_to_runner(monkeypatch
 async def test_insecure_dev_does_not_invent_capability_for_runner(monkeypatch) -> None:
     """An auth bypass never becomes an implicit production authority source."""
     factory = _RecordingRunnerFactory()
-    monkeypatch.delenv("ORAMA_CONTROL_PLANE_TOKEN", raising=False)
+    monkeypatch.delenv("ORAMASYS_CONTROL_PLANE_TOKEN", raising=False)
     monkeypatch.setenv("ORAMA_INSECURE_DEV", "1")
     monkeypatch.delenv("ORAMA_BIND_LAN", raising=False)
     monkeypatch.delenv("ORAMA_LISTEN_HOST", raising=False)
@@ -159,7 +159,7 @@ async def test_insecure_dev_does_not_invent_capability_for_runner(monkeypatch) -
 
 async def test_run_insecure_dev_loopback_skips_auth(monkeypatch):
     """Run insecure dev loopback skips auth."""
-    monkeypatch.delenv("ORAMA_CONTROL_PLANE_TOKEN", raising=False)
+    monkeypatch.delenv("ORAMASYS_CONTROL_PLANE_TOKEN", raising=False)
     monkeypatch.setenv("ORAMA_INSECURE_DEV", "1")
     monkeypatch.delenv("ORAMA_BIND_LAN", raising=False)
     monkeypatch.delenv("ORAMA_LISTEN_HOST", raising=False)
@@ -177,7 +177,7 @@ async def test_run_insecure_dev_loopback_skips_auth(monkeypatch):
 
 async def test_insecure_dev_ignored_when_lan_bound(monkeypatch, strong_token):
     """Insecure dev ignored when lan bound."""
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", strong_token)
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", strong_token)
     monkeypatch.setenv("ORAMA_INSECURE_DEV", "1")
     monkeypatch.setenv("ORAMA_BIND_LAN", "1")
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -188,7 +188,7 @@ async def test_insecure_dev_ignored_when_lan_bound(monkeypatch, strong_token):
 def test_lan_bind_rejects_weak_token(monkeypatch):
     """Lan bind rejects weak token."""
     monkeypatch.setenv("ORAMA_BIND_LAN", "1")
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", "changeme")
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", "changeme")
     with pytest.raises(LanBindError):
         resolve_bind_host()
 
@@ -196,7 +196,7 @@ def test_lan_bind_rejects_weak_token(monkeypatch):
 def test_lan_bind_rejects_missing_token(monkeypatch):
     """Lan bind rejects missing token."""
     monkeypatch.setenv("ORAMA_BIND_LAN", "1")
-    monkeypatch.delenv("ORAMA_CONTROL_PLANE_TOKEN", raising=False)
+    monkeypatch.delenv("ORAMASYS_CONTROL_PLANE_TOKEN", raising=False)
     with pytest.raises(LanBindError):
         resolve_bind_host()
 
@@ -204,7 +204,7 @@ def test_lan_bind_rejects_missing_token(monkeypatch):
 def test_lan_bind_ok_with_strong_token(monkeypatch, strong_token):
     """Lan bind ok with strong token."""
     monkeypatch.setenv("ORAMA_BIND_LAN", "1")
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", strong_token)
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", strong_token)
     host = resolve_bind_host()
     assert host == ".".join(["0"] * 4)
 
@@ -259,7 +259,7 @@ def test_assert_host_allows_loopback_without_lan(monkeypatch):
 def test_assert_host_rejects_explicit_non_loopback_without_lan(monkeypatch, strong_token):
     """Assert host rejects explicit non loopback without lan."""
     monkeypatch.delenv("ORAMA_BIND_LAN", raising=False)
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", strong_token)
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", strong_token)
     with pytest.raises(LanBindError):
         assert_host_allowed(".".join(["0"] * 4))
 
@@ -267,14 +267,14 @@ def test_assert_host_rejects_explicit_non_loopback_without_lan(monkeypatch, stro
 def test_assert_host_allows_non_loopback_with_lan_and_strong_token(monkeypatch, strong_token):
     """Assert host allows non loopback with lan and strong token."""
     monkeypatch.setenv("ORAMA_BIND_LAN", "1")
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", strong_token)
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", strong_token)
     host = ".".join(["0"] * 4)
     assert assert_host_allowed(host) == host
 
 
 def test_insecure_dev_still_enforced_when_listen_host_not_loopback(monkeypatch, strong_token):
     """Insecure dev still enforced when listen host not loopback."""
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", strong_token)
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", strong_token)
     monkeypatch.setenv("ORAMA_INSECURE_DEV", "1")
     monkeypatch.delenv("ORAMA_BIND_LAN", raising=False)
     monkeypatch.setenv("ORAMA_LISTEN_HOST", ".".join(["0"] * 4))
@@ -292,7 +292,7 @@ def test_insecure_dev_loopback_listen_not_enforced(monkeypatch):
 
 def test_insecure_dev_honors_uvicorn_host_when_listen_unset(monkeypatch, strong_token):
     """Insecure dev honors uvicorn host when listen unset."""
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", strong_token)
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", strong_token)
     monkeypatch.setenv("ORAMA_INSECURE_DEV", "1")
     monkeypatch.delenv("ORAMA_BIND_LAN", raising=False)
     monkeypatch.delenv("ORAMA_LISTEN_HOST", raising=False)
@@ -316,7 +316,7 @@ async def test_insecure_dev_bypass_is_closed_when_process_bound_non_loopback_wit
     truth for the interface the connection arrived on -- and keep auth on
     when that disagrees with the (absent) declared intent.
     """
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", strong_token)
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", strong_token)
     monkeypatch.setenv("ORAMA_INSECURE_DEV", "1")
     monkeypatch.delenv("ORAMA_BIND_LAN", raising=False)
     monkeypatch.delenv("ORAMA_LISTEN_HOST", raising=False)
@@ -349,7 +349,7 @@ def test_auth_enforced_scope_ground_truth_overrides_stale_loopback_declaration(
     monkeypatch, strong_token
 ):
     """Auth enforced scope ground truth overrides stale loopback declaration."""
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", strong_token)
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", strong_token)
     monkeypatch.setenv("ORAMA_INSECURE_DEV", "1")
     monkeypatch.delenv("ORAMA_BIND_LAN", raising=False)
     monkeypatch.delenv("ORAMA_LISTEN_HOST", raising=False)

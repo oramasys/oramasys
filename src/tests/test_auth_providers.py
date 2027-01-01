@@ -47,7 +47,7 @@ def test_optional_providers_disabled_by_default(monkeypatch):
     monkeypatch.delenv("ORAMA_AUTH_TWITTER_X", raising=False)
     monkeypatch.delenv("ORAMA_AUTH_BUZZ_NIP98", raising=False)
     monkeypatch.delenv("ORAMA_AUTH_BITCHAT_PROXIMITY", raising=False)
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", "test-control-plane-token-32b")
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", "test-control-plane-token-32b")
     mgr = build_default_auth_manager()
     configured = [p.name for p in mgr.providers if p.is_configured()]
     assert configured == ["bearer"]
@@ -234,7 +234,7 @@ def test_nip98_replay(nostr_key):
 
 def test_nip98_absent_falls_through_to_bearer(monkeypatch):
     monkeypatch.setenv("ORAMA_AUTH_BUZZ_NIP98", "1")
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", "test-control-plane-token-32b")
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", "test-control-plane-token-32b")
     mgr = AuthManager([BuzzNostrProvider(), BearerTokenProvider()])
     result = mgr.authenticate_request(
         {"Authorization": "Bearer test-control-plane-token-32b"}
@@ -412,7 +412,7 @@ def test_nip98_replay_cache_purges_expired_regardless_of_insertion_order():
 
 def test_buzz_empty_url_does_not_fallback_to_localhost(monkeypatch, nostr_key):
     monkeypatch.setenv("ORAMA_AUTH_BUZZ_NIP98", "1")
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", "test-control-plane-token-32b")
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", "test-control-plane-token-32b")
     now = int(time.time())
     event = _sign_event(
         nostr_key,
@@ -479,7 +479,7 @@ def test_twitter_user_id_header_alone_is_not_auth(monkeypatch):
     monkeypatch.setenv("ORAMA_AUTH_TWITTER_X", "1")
     monkeypatch.setenv("ORAMA_TWITTER_CLIENT_ID", "twitter-client")
     monkeypatch.setenv("ORAMA_TWITTER_ARTIFACT_SECRET", "twitter-artifact-hmac-secret-32b")
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", "test-control-plane-token-32b")
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", "test-control-plane-token-32b")
     provider = TwitterXOauthProvider()
     assert provider.authenticate_request({"X-Twitter-User-Id": "12345"}) is None
     artifact = issue_twitter_oauth_artifact("12345")
@@ -500,7 +500,7 @@ def test_twitter_short_artifact_secret_fails_closed(monkeypatch):
     monkeypatch.setenv("ORAMA_AUTH_TWITTER_X", "1")
     monkeypatch.setenv("ORAMA_TWITTER_CLIENT_ID", "twitter-client")
     monkeypatch.setenv("ORAMA_TWITTER_ARTIFACT_SECRET", "too-short")
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", "test-control-plane-token-32b")
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", "test-control-plane-token-32b")
     assert issue_twitter_oauth_artifact("12345") is None
     assert (
         TwitterXOauthProvider().authenticate_request(

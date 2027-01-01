@@ -140,7 +140,7 @@ def test_capability_inventory_is_explicit_about_current_limits(client):
 def test_control_plane_auth_remains_required(client, monkeypatch):
     """Show that control-plane authentication is still required."""
     monkeypatch.setenv("ORAMA_INSECURE_DEV", "0")
-    monkeypatch.setenv("ORAMA_CONTROL_PLANE_TOKEN", "fixture-operator-capability-12345")
+    monkeypatch.setenv("ORAMASYS_CONTROL_PLANE_TOKEN", "fixture-operator-capability-12345")
     response = client.post("/api/workspace/run", json=FIXTURE)
     assert response.status_code == 401
     response = client.post("/api/workspace/run", json=FIXTURE,

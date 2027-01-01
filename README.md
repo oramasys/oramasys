@@ -46,6 +46,8 @@ Source lives under `src/` (PyPA src-layout); imports stay `import orama` via
 
 PR reporting (v2): prefer `scripts/reporting/report_pr.py` (comment-first). Body append for the `## Summary` convention: `scripts/reporting/append_pr_summary.py`. `gh` is a local trusted subprocess — not Telos. See `docs/reporting/text-metadata-integrity-and-review-completeness.md`.
 
+**2027-01-01:** the body-append operator grant is v2's own: key in Keychain service `oramasys.pr_body_grant.hmac` (elsewhere `~/.oramasys/secrets/pr_body_grant_hmac`; tests set `ORAMASYS_PR_BODY_GRANT_HMAC_SECRET`), acknowledgement and nonce ledger under `~/.oramasys/`. `python3 scripts/reporting/grant_lib.py mint --repo <owner/repo> --pr <n> --file <note.md>` creates the key on first use. v1 keys and grants are not accepted, and v2 grants are not accepted by v1.
+
 
 ```bash
 make dev-install                    # venv + editable installs
@@ -66,12 +68,14 @@ Inbound HTTP on the glass window is capability-declared and bearer-authorized:
 
 | Env | Role |
 |-----|------|
-| `ORAMA_CONTROL_PLANE_TOKEN` | Shared Bearer for non-public routes (`POST /run`, knowledge search/MCP/A2A). **503** if unset on protected routes. |
+| `ORAMASYS_CONTROL_PLANE_TOKEN` | Shared Bearer for non-public routes (`POST /run`, knowledge search/MCP/A2A). **503** if unset on protected routes. |
 | `ORAMA_INSECURE_DEV` | Skip auth only when the **actual listen host** is loopback (`ORAMA_LISTEN_HOST` from `bin/serve`, else `UVICORN_HOST`, else `ORAMA_BIND_HOST`). Never skipped when `ORAMA_BIND_LAN` is set or the listen address is non-loopback (`0.0.0.0`, `::`, …). |
 | `ORAMA_BIND_LAN` | Bind all-interfaces; requires a non-weak control-plane token (fail-closed). |
 | `ORAMA_BIND_HOST` | Loopback host override (default `127.0.0.1`). Non-loopback values require LAN policy. |
 | `ORAMA_LISTEN_HOST` | Set by `bin/serve` to the validated Uvicorn host so runtime auth matches the bind. |
 | `ORAMA_LAN_BIND_HOST` | LAN host override when `ORAMA_BIND_LAN` is set. |
+
+**2027-01-01:** v2 has its own token. v1's `ORAMA_CONTROL_PLANE_TOKEN` is not read, so a host that set only that one now answers **503** (and refuses a LAN bind) until the v2 value exists. Create one with `python3 -c 'import secrets; print(secrets.token_hex(32))'` and do not reuse v1's value. Leave v1's variable in place for v1.
 
 `GET /health` stays public. The Knowledge Portal agent card (`GET /.well-known/agent-card.json`, metadata only) is public and advertises that `/api/a2a` requires Bearer. `GET /knowledge` is a **data-free** HTML shell (PUBLIC; needs reviewer sign-off — see below). All documentation **data** routes stay `READ`. Auth is **Bearer header only** (no cookie / S-Session in this release). CORS is deferred to S-Network.
 
